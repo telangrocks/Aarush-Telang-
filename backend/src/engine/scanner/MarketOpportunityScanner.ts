@@ -21,6 +21,52 @@ import { ExecutionEligibilityGate } from './ExecutionEligibilityGate';
 import { MetricsEngine } from '../../telemetry/MetricsEngine';
 import { StructuredLogger } from '../../infrastructure/telemetry/Telemetry';
 import { isExcludedAsset } from '../../domain/trading/AssetClassification';
+import { emitStageSpan } from '../../infrastructure/monitoring/PipelineTelemetry';
+
+function emitStage2TickerDecision(input: {
+  symbol: string;
+  eligible: boolean;
+  gate: string;
+  rejectionCode?: string;
+  rejectionReasonCount?: number;
+}): void {
+  emitStageSpan({
+    stage: 2,
+    eventType: input.eligible ? 'TICKER_ELIGIBLE' : 'TICKER_REJECTED',
+    status: input.eligible ? 'PASS' : 'FAIL',
+    severity: input.eligible ? 'INFO' : 'WARNING',
+    component: 'MarketOpportunityScanner',
+    symbol: input.symbol.slice(0, 40),
+    errorCode: input.rejectionCode,
+    message: input.eligible
+      ? 'Ticker passed Stage 2 screening.'
+      : 'Ticker did not pass Stage 2 screening.',
+    outputSummary: {
+      eligible: input.eligible,
+      gate: input.gate,
+      ...(input.rejectionCode ? { rejectionCode: input.rejectionCode } : {}),
+      ...(input.rejectionReasonCount !== undefined
+        ? { rejectionReasonCount: input.rejectionReasonCount }
+        : {}),
+    },
+  });
+}
+
+function emitStage4SkippedAnalysis(symbol: string, errorCode: string): void {
+  emitStageSpan({
+    stage: 4,
+    eventType: 'STAGE4_TA_ANALYSIS',
+    status: 'SKIPPED',
+    component: 'MarketOpportunityScanner',
+    symbol: symbol.slice(0, 40),
+    errorCode,
+    message: 'Technical analysis skipped because the required candle data was unavailable.',
+    outputSummary: {
+      rsi: null,
+      ema21: null,
+    },
+  });
+}
 
 export interface ScannerScanResult {
   readonly timestamp: number;
@@ -154,13 +200,32 @@ export class MarketOpportunityScanner {
     // STAGE 2: Broad Market Quality Screening
     // ─────────────────────────────────────────────────────────────────────────
     const qualityCandidates: Array<{ market: any; ticker: any; quality: MarketQualityAssessment }> = [];
+    let stage2RejectedCount = 0;
 
     for (const m of eligibleMarkets) {
       const t = tickerMap.get(m.symbol) || tickerMap.get(m.id) || tickerMap.get(m.base);
-      if (!t) continue;
+      if (!t) {
+        emitStage2TickerDecision({
+          symbol: String(m.symbol || m.id || ''),
+          eligible: false,
+          gate: 'MARKET_QUALITY',
+          rejectionCode: 'MISSING_TICKER',
+        });
+        stage2RejectedCount++;
+        continue;
+      }
 
       const px = typeof t.last?.toNumber === 'function' ? t.last.toNumber() : Number(t.last ?? t.price ?? 0);
-      if (px <= 0 || isNaN(px)) continue;
+      if (px <= 0 || isNaN(px)) {
+        emitStage2TickerDecision({
+          symbol: String(m.symbol || m.id || ''),
+          eligible: false,
+          gate: 'MARKET_QUALITY',
+          rejectionCode: 'INVALID_PRICE',
+        });
+        stage2RejectedCount++;
+        continue;
+      }
 
       const bid = typeof t.bid?.toNumber === 'function' ? t.bid.toNumber() : Number(t.bid ?? px);
       const ask = typeof t.ask?.toNumber === 'function' ? t.ask.toNumber() : Number(t.ask ?? px);
@@ -290,6 +355,15 @@ export class MarketOpportunityScanner {
 
       if (grade === 'PRIME' || grade === 'ACCEPTABLE') {
         qualityCandidates.push({ market: m, ticker: t, quality });
+      } else {
+        emitStage2TickerDecision({
+          symbol: String(m.symbol || m.id || ''),
+          eligible: false,
+          gate: 'MARKET_QUALITY',
+          rejectionCode: 'MARKET_QUALITY_REJECTED',
+          rejectionReasonCount: rejectionReasons.length,
+        });
+        stage2RejectedCount++;
       }
     }
 
@@ -306,8 +380,18 @@ export class MarketOpportunityScanner {
     if (options?.tradeAmountUsdt !== undefined) {
       if (typeof options.tradeAmountUsdt !== 'number' || !Number.isFinite(options.tradeAmountUsdt) || options.tradeAmountUsdt <= 0) {
         affordableCandidates = [];
+        for (const { market } of qualityCandidates) {
+          emitStage2TickerDecision({
+            symbol: String(market.symbol || market.id || ''),
+            eligible: false,
+            gate: 'EXECUTION_ELIGIBILITY',
+            rejectionCode: 'INVALID_TRADE_AMOUNT',
+          });
+          stage2RejectedCount++;
+        }
       } else {
-        affordableCandidates = qualityCandidates.filter(({ market, ticker, quality }) => {
+        const eligibilityResults = qualityCandidates.map((candidate) => {
+          const { ticker, quality } = candidate;
           const px = typeof ticker.last?.toNumber === 'function' ? ticker.last.toNumber() : Number(ticker.last ?? ticker.price ?? 0);
           const eligibility = ExecutionEligibilityGate.evaluate({
             tradeAmountUsdt: options.tradeAmountUsdt!,
@@ -317,12 +401,45 @@ export class MarketOpportunityScanner {
             minNotional: quality.minNotionalUsdt,
             maxOrderQty: quality.maxOrderQty,
           });
-          return eligibility.isExecutable;
+          return { candidate, isExecutable: eligibility.isExecutable };
         });
+        affordableCandidates = eligibilityResults.filter(({ isExecutable }) => isExecutable).map(({ candidate }) => candidate);
+        for (const { candidate, isExecutable } of eligibilityResults) {
+          emitStage2TickerDecision({
+            symbol: String(candidate.market.symbol || candidate.market.id || ''),
+            eligible: isExecutable,
+            gate: 'EXECUTION_ELIGIBILITY',
+            ...(!isExecutable ? { rejectionCode: 'EXECUTION_INELIGIBLE' } : {}),
+          });
+          if (!isExecutable) stage2RejectedCount++;
+        }
       }
     } else {
       affordableCandidates = qualityCandidates;
+      for (const { market } of affordableCandidates) {
+        emitStage2TickerDecision({
+          symbol: String(market.symbol || market.id || ''),
+          eligible: true,
+          gate: 'MARKET_QUALITY',
+        });
+      }
     }
+
+    emitStageSpan({
+      stage: 2,
+      eventType: 'STAGE2_FILTER_SUMMARY',
+      status: affordableCandidates.length > 0 ? 'PASS' : 'WARN',
+      severity: affordableCandidates.length > 0 ? 'INFO' : 'WARNING',
+      component: 'MarketOpportunityScanner',
+      message: 'Stage 2 market screening completed.',
+      outputSummary: {
+        candidateCount: eligibleMarkets.length,
+        qualityCandidateCount: qualityCandidates.length,
+        acceptedCount: affordableCandidates.length,
+        rejectedCount: stage2RejectedCount,
+        tradeAmountProvided: options?.tradeAmountUsdt !== undefined,
+      },
+    });
 
     // ─────────────────────────────────────────────────────────────────────────
     // STAGE 3 & 4: Staged Multi-Timeframe Retrieval & Technical Analysis
@@ -344,6 +461,7 @@ export class MarketOpportunityScanner {
             // Retrieve tiered candles across 4h, 1h, 15m, 5m (candle store respects TTLs)
             const mtfSnapshot = await this.candleStore.getMultiTimeframeSnapshot(symbol, ['4h', '1h', '15m', '5m']);
             if (mtfSnapshot.isFullyDegraded) {
+              emitStage4SkippedAnalysis(symbol, 'DATA_FULLY_DEGRADED');
               return null;
             }
 
@@ -353,6 +471,7 @@ export class MarketOpportunityScanner {
             const candles4h = mtfSnapshot.timeframes['4h']?.candles || [];
 
             if (candles1h.length < 20 || candles15m.length < 20 || candles5m.length < 20) {
+              emitStage4SkippedAnalysis(symbol, 'INSUFFICIENT_CANDLE_HISTORY');
               return null;
             }
 
@@ -389,6 +508,20 @@ export class MarketOpportunityScanner {
             const ema21_5m = this.calculateEMASimple(closes5m, 21);
             const rsi14_5m = this.calculateRSISimple(closes5m, 14);
             const atr14_5m = this.calculateATRSimple(candles5m, 14);
+
+            emitStageSpan({
+              stage: 4,
+              eventType: 'STAGE4_TA_ANALYSIS',
+              status: 'PASS',
+              component: 'MarketOpportunityScanner',
+              symbol: symbol.slice(0, 40),
+              message: 'Technical indicators computed from the available candle data.',
+              outputSummary: {
+                indicatorEngine: 'SCANNER_SIMPLE',
+                rsi: rsi14_5m,
+                ema21: ema21_5m,
+              },
+            });
 
             // Volume Surge on 5m
             const currentVol5m = volumes5m[volumes5m.length - 1] || 0;

@@ -13,6 +13,13 @@ import { CandleValidator } from '../exchange/CandleValidator';
 import { StructuredLogger } from '../telemetry/Telemetry';
 import { RetryPolicy } from '../orchestrator/RetryPolicy';
 import { SymbolResolver } from '../../utils/SymbolResolver';
+import {
+  createScopedTelemetryEmitter,
+  emitBackendErrorSpan,
+  flushTelemetry,
+  resolveRequestTraceId,
+  runWithTelemetryContext,
+} from '../monitoring/PipelineTelemetry';
 
 function tryNormalizeTickerCacheKey(symbol: string): string | null {
   try {
@@ -109,6 +116,32 @@ export class PublicMarketDataCoordinator {
     this.candleStore = new MultiTimeframeCandleStore(dummyProvider as any, 205, this.scheduler);
   }
 
+  private getSafeTelemetryWaitUntil(): ((promise: Promise<unknown>) => void) | undefined {
+    try {
+      if (this.state && typeof (this.state as any).waitUntil === 'function') {
+        return (promise: Promise<unknown>) => (this.state as any).waitUntil(promise);
+      }
+    } catch {
+      // ignore in unit test harnesses
+    }
+    return undefined;
+  }
+
+  private reportTelemetryError(error: unknown, path: string): void {
+    emitBackendErrorSpan(
+      {
+        error,
+        eventType: 'PUBLIC_MARKET_COORDINATOR_REQUEST_FAILED',
+        stage: 2,
+        component: 'PublicMarketDataCoordinator',
+        sourceFile: 'backend/src/infrastructure/market-data/PublicMarketDataCoordinator.ts',
+        environment: this.environment,
+        extraDetails: { path },
+      },
+      this.env
+    );
+  }
+
   private async getAdapter(): Promise<any> {
     if (!this.adapterPromise) {
       this.adapterPromise = ExchangeManager.getProvider(this.exchangeName, {
@@ -127,9 +160,36 @@ export class PublicMarketDataCoordinator {
   }
 
   public async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname;
+    const traceId = resolveRequestTraceId(request.headers);
+    const emitter = createScopedTelemetryEmitter('public-market-coordinator', this.env);
+    const waitUntil = this.getSafeTelemetryWaitUntil();
 
+    return runWithTelemetryContext(
+      {
+        // D2: Never inherit deployment env (this.env.ENVIRONMENT) as per-event trading environment.
+        environment: this.environment,
+        traceId,
+        emitter,
+        waitUntil,
+      },
+      async () => {
+        let path = 'unknown';
+        try {
+          const url = new URL(request.url);
+          path = url.pathname;
+          return await this.handleTelemetryScopedFetch(request, url, path);
+        } catch (err: any) {
+          this.logger.error(`[PublicMarketDataCoordinator] Error handling ${path}:`, err);
+          this.reportTelemetryError(err, path);
+          return Response.json({ error: err?.message || String(err) }, { status: 500 });
+        } finally {
+          flushTelemetry(waitUntil, emitter);
+        }
+      }
+    );
+  }
+
+  private async handleTelemetryScopedFetch(request: Request, url: URL, path: string): Promise<Response> {
     // Optional environment overrides via headers or query params (fail-closed if explicitly provided and invalid)
     const hasEnvQuery = url.searchParams.has('environment');
     const hasEnvHeader = request.headers.has('x-exchange-environment');
@@ -156,68 +216,63 @@ export class PublicMarketDataCoordinator {
       this.region = resolveCanonicalRoutingRegion(regionParam);
     }
 
-    try {
-      switch (path) {
-        case '/markets': {
-          const markets = await this.getMarkets();
-          return Response.json(markets);
-        }
-
-        case '/tickers': {
-          const tickers = await this.getTickers();
-          return Response.json(tickers);
-        }
-
-        case '/ticker': {
-          const symbol = url.searchParams.get('symbol');
-          if (!symbol) {
-            return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
-          }
-          const ticker = await this.getSingleTicker(symbol);
-          if (!ticker) {
-            return Response.json({ error: `Ticker for ${symbol} not found` }, { status: 404 });
-          }
-          return Response.json(ticker);
-        }
-
-        case '/klines': {
-          const symbol = url.searchParams.get('symbol');
-          const interval = url.searchParams.get('interval') || url.searchParams.get('timeframe') || '5m';
-          const limitStr = url.searchParams.get('limit') || '100';
-          const limit = Math.min(parseInt(limitStr, 10) || 100, 205);
-
-          if (!symbol) {
-            return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
-          }
-          const klines = await this.getKlines(symbol, interval, limit);
-          return Response.json(klines);
-        }
-
-        case '/opportunities': {
-          const opportunities = await this.getOpportunities();
-          return Response.json(opportunities);
-        }
-
-        case '/stats': {
-          return Response.json({
-            exchangeName: this.exchangeName,
-            environment: this.environment,
-            region: this.region,
-            marketsCached: this.cachedMarkets !== null,
-            tickersCached: this.cachedTickers !== null,
-            klineCacheSize: this.klineCache.size(),
-            candleStoreSize: this.candleStore.size(),
-            opportunitiesCached: this.cachedOpportunities !== null,
-            coalescerStats: this.coalescer.getStats(),
-          });
-        }
-
-        default:
-          return new Response('Not Found', { status: 404 });
+    switch (path) {
+      case '/markets': {
+        const markets = await this.getMarkets();
+        return Response.json(markets);
       }
-    } catch (err: any) {
-      this.logger.error(`[PublicMarketDataCoordinator] Error handling ${path}:`, err);
-      return Response.json({ error: err?.message || String(err) }, { status: 500 });
+
+      case '/tickers': {
+        const tickers = await this.getTickers();
+        return Response.json(tickers);
+      }
+
+      case '/ticker': {
+        const symbol = url.searchParams.get('symbol');
+        if (!symbol) {
+          return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
+        }
+        const ticker = await this.getSingleTicker(symbol);
+        if (!ticker) {
+          return Response.json({ error: `Ticker for ${symbol} not found` }, { status: 404 });
+        }
+        return Response.json(ticker);
+      }
+
+      case '/klines': {
+        const symbol = url.searchParams.get('symbol');
+        const interval = url.searchParams.get('interval') || url.searchParams.get('timeframe') || '5m';
+        const limitStr = url.searchParams.get('limit') || '100';
+        const limit = Math.min(parseInt(limitStr, 10) || 100, 205);
+
+        if (!symbol) {
+          return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
+        }
+        const klines = await this.getKlines(symbol, interval, limit);
+        return Response.json(klines);
+      }
+
+      case '/opportunities': {
+        const opportunities = await this.getOpportunities();
+        return Response.json(opportunities);
+      }
+
+      case '/stats': {
+        return Response.json({
+          exchangeName: this.exchangeName,
+          environment: this.environment,
+          region: this.region,
+          marketsCached: this.cachedMarkets !== null,
+          tickersCached: this.cachedTickers !== null,
+          klineCacheSize: this.klineCache.size(),
+          candleStoreSize: this.candleStore.size(),
+          opportunitiesCached: this.cachedOpportunities !== null,
+          coalescerStats: this.coalescer.getStats(),
+        });
+      }
+
+      default:
+        return new Response('Not Found', { status: 404 });
     }
   }
 

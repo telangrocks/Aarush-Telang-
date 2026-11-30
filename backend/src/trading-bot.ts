@@ -32,6 +32,14 @@ import {
   ShadowComparisonEngine,
 } from './engine/signal-lifecycle';
 import { normalizeEnvironment as normalizeCanonicalEnvironment } from './utils/environment';
+import {
+  createScopedTelemetryEmitter,
+  emitStageSpan,
+  flushTelemetry,
+  resolveRequestTraceId,
+  runWithTelemetryContext,
+} from './infrastructure/monitoring/PipelineTelemetry';
+import { generateTraceId, PipelineJourney } from '../../shared/monitoring';
 
 /**
  * Normalize an untrusted environment value into a valid ExchangeEnvironment,
@@ -1586,7 +1594,7 @@ export class TradingBot {
     this.orchestrator = new StrategyOrchestrator();
     this.engineApi = new EngineAPIService();
 
-    this.telemetrySink = new BackendDiagnosticSink({
+    const diagnosticSink = new BackendDiagnosticSink({
       db: env.DB,
       waitUntil: (p) => {
         try {
@@ -1596,6 +1604,18 @@ export class TradingBot {
         } catch (_) {}
       },
       disableTelemetry: (env as any)?.DISABLE_BACKEND_TELEMETRY === 'true'
+    });
+    this.telemetrySink = new Proxy(diagnosticSink, {
+      get: (target, property, receiver) => {
+        if (property === 'emit') {
+          return (event: any) => {
+            target.emit(event);
+            this.bridgeDiagnosticSinkToPipelineTelemetry(event);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
     });
     
     // Feature 5: DO Recovery
@@ -1622,7 +1642,103 @@ export class TradingBot {
     });
   }
 
+  private getSafeTelemetryWaitUntil(): ((p: Promise<unknown>) => void) | undefined {
+    try {
+      if (this.state && typeof this.state.waitUntil === 'function') {
+        return (p: Promise<unknown>) => this.state.waitUntil(p);
+      }
+    } catch {
+      // ignore in unit test harnesses
+    }
+    return undefined;
+  }
+
+  private resolveActiveTradingEnvironment(): string | undefined {
+    return (
+      normalizeEnvironment(this.runtimeState.approvedCandidateRecord?.environment) ||
+      normalizeEnvironment(this.cachedCredentials?.environment) ||
+      undefined
+    );
+  }
+
+  private runWithPipelineTelemetry<T>(
+    traceId: string,
+    operation: () => Promise<T>,
+    journey?: PipelineJourney
+  ): Promise<T> {
+    const emitter = createScopedTelemetryEmitter('trading-bot-do', this.env);
+    const waitUntil = this.getSafeTelemetryWaitUntil();
+    return runWithTelemetryContext(
+      {
+        journey,
+        // D2: Never inherit infrastructure deployment environment (this.env.ENVIRONMENT).
+        environment: this.resolveActiveTradingEnvironment(),
+        traceId,
+        emitter,
+        waitUntil,
+      },
+      async () => {
+        try {
+          return await operation();
+        } finally {
+          flushTelemetry(waitUntil, emitter);
+        }
+      }
+    );
+  }
+
+  private bridgeDiagnosticSinkToPipelineTelemetry(event: any): void {
+    try {
+      const category = event?.category;
+      const severity = event?.severity || 'INFO';
+      const spanSeverity = severity === 'WARN' ? 'WARNING' : severity === 'DEBUG' ? 'INFO' : severity;
+      const stage = category === 'ALERT' ? 7 : category === 'SAFETY' ? 6 : category === 'EXECUTION' ? 8 : 4;
+      const eventType =
+        event?.eventName === 'STRATEGY_EVALUATION' && (severity === 'ERROR' || severity === 'CRITICAL')
+          ? 'STRATEGY_EVALUATION_ERROR'
+          : event?.eventName;
+      emitStageSpan(
+        {
+          spanId: event?.id,
+          stage,
+          tier: stage >= 7 || spanSeverity === 'ERROR' || spanSeverity === 'CRITICAL' ? 'TIER_1' : 'TIER_2',
+          eventType,
+          status:
+            severity === 'ERROR' || severity === 'CRITICAL'
+              ? 'FAIL'
+              : severity === 'WARN'
+                ? 'WARN'
+                : 'PASS',
+          severity: spanSeverity,
+          environment: this.resolveActiveTradingEnvironment(),
+          component: event?.component || 'TradingBot',
+          sourceFile: 'backend/src/trading-bot.ts',
+          cycleId: event?.cycleId || event?.correlationId || undefined,
+          symbol: event?.symbol || undefined,
+          strategyId: event?.strategyId || undefined,
+          message: `${category}: ${event?.eventName}`,
+        },
+        this.env
+      );
+    } catch {
+      // Strictly fail-open
+    }
+  }
+
   async fetch(request: Request): Promise<Response> {
+    const traceId = resolveRequestTraceId(request.headers);
+    let journey: PipelineJourney | undefined;
+    try {
+      if (new URL(request.url).pathname === '/execute-trade') {
+        journey = 'JOURNEY_B_AUTONOMOUS';
+      }
+    } catch {
+      // ignore invalid URLs
+    }
+    return this.runWithPipelineTelemetry(traceId, () => this.handleTelemetryScopedFetch(request), journey);
+  }
+
+  private async handleTelemetryScopedFetch(request: Request): Promise<Response> {
     await this.ensureInitialized();
     const url = new URL(request.url);
 
@@ -6455,6 +6571,15 @@ export class TradingBot {
   }
 
   async alarm() {
+    const traceId = generateTraceId();
+    return this.runWithPipelineTelemetry(
+      traceId,
+      () => this.handleTelemetryScopedAlarm(),
+      'JOURNEY_B_AUTONOMOUS'
+    );
+  }
+
+  private async handleTelemetryScopedAlarm() {
     // Feature 11: Background Monitoring Fail-Safe (Immortal Alarm)
     let recoveryWorkExecuted = false;
     try {
@@ -6839,6 +6964,32 @@ export class TradingBot {
             ? rawCycleGen
             : undefined;
 
+          emitStageSpan(
+            {
+              stage: 1,
+              tier: 'TIER_2',
+              journey: 'JOURNEY_B_AUTONOMOUS',
+              eventType: 'AUTONOMOUS_CYCLE_START',
+              status: 'PASS',
+              severity: 'INFO',
+              environment: this.resolveActiveTradingEnvironment(),
+              component: 'TradingBot',
+              sourceFile: 'backend/src/trading-bot.ts',
+              userId,
+              cycleId,
+              parentApprovalGeneration: this.runtimeState.approvedCandidateRecord?.approvalGeneration,
+              message: `Autonomous cycle ${cycleId} started for ${symbolsToMonitor.length} symbols`,
+              outputSummary: {
+                channel: 'ALARM_CYCLE',
+                symbolsCount: symbolsToMonitor.length,
+                monitoredSymbols: symbolsToMonitor.slice(0, 25),
+                alarmGeneration: cycleGeneration ?? null,
+                strategy: strategy || null,
+              },
+            },
+            this.env
+          );
+
           // Periodic 5-minute cycle heartbeat telemetry (low-volume monitoring)
           const now = Date.now();
           if (userId && now - this.lastHeartbeatTimestamp >= 300_000) {
@@ -6960,6 +7111,44 @@ export class TradingBot {
                   }
                 } catch (_) {}
               }
+
+              const handoffErrorCode = !approvedCandidateRecord
+                ? 'ACTIVE_SESSION_AUTHORIZATION_INVALID'
+                : !isApprovalValid
+                  ? 'APPROVED_CANDIDATE_RECORD_INVALID'
+                  : !isFingerprintValid
+                    ? 'ACCOUNT_FINGERPRINT_MISMATCH'
+                    : undefined;
+              emitStageSpan(
+                {
+                  stage: 2,
+                  tier: 'TIER_2',
+                  journey: 'JOURNEY_B_AUTONOMOUS',
+                  eventType: 'DISCOVERY_HANDOFF_CONSUMED',
+                  status: handoffErrorCode ? 'FAIL' : 'PASS',
+                  severity: handoffErrorCode ? 'WARNING' : 'INFO',
+                  environment:
+                    normalizeEnvironment(approvedCandidateRecord?.environment) ||
+                    cycleEnv ||
+                    this.resolveActiveTradingEnvironment(),
+                  component: 'TradingBot',
+                  sourceFile: 'backend/src/trading-bot.ts',
+                  userId,
+                  cycleId,
+                  approvalGeneration: approvedCandidateRecord?.approvalGeneration,
+                  errorCode: handoffErrorCode,
+                  message: handoffErrorCode
+                    ? `Autonomous cycle ${cycleId} halted: ${handoffErrorCode}`
+                    : `Autonomous cycle ${cycleId} accepted its approved candidate record`,
+                  outputSummary: {
+                    authorizationMode: handoffErrorCode ? 'DENIED' : 'APPROVED_CANDIDATE_RECORD',
+                    isApprovalValid: Boolean(isApprovalValid),
+                    isFingerprintValid,
+                    approvedSymbols: approvedCandidateRecord?.approvedSymbols ?? [],
+                  },
+                },
+                this.env
+              );
 
               if (!isApprovalValid || !isFingerprintValid) {
                 console.warn(`[BUDGET GATE: EXPIRED / MISSING] Approval record is expired, missing, or mismatched. Halting strategy evaluation. Open positions monitoring remains active.`);

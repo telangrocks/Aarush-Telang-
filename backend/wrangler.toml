@@ -57,3 +57,23 @@ crons = []
 [vars]
 ENVIRONMENT = "production"
 SIGNAL_MANAGER_MODE = "SHADOW"
+TELEMETRY_SINK_MODE = "grafana"
+GRAFANA_OTLP_PROTOCOL = "http/protobuf"
+TELEMETRY_DEPLOYMENT_ENVIRONMENT = "production"
+TELEMETRY_FALLBACK_ON_ERROR = "false"
+TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR = "true"
+
+# Built-in Grafana OTLP telemetry pipeline with already-bound Cloudflare Queue fallback.
+# Direct OTLP/HTTP protobuf delivery is primary; retryable failures fall back to
+# TELEMETRY_QUEUE and are replayed by this Worker's queue() consumer with DLQ protection.
+# All telemetry paths are strictly fail-open (trading never depends on telemetry).
+[[queues.producers]]
+binding = "TELEMETRY_QUEUE"
+queue = "cryptopulse-telemetry-production"
+
+[[queues.consumers]]
+queue = "cryptopulse-telemetry-production"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+dead_letter_queue = "cryptopulse-telemetry-production-dlq"

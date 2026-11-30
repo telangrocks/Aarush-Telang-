@@ -10,6 +10,7 @@ import { CandleValidator } from '../exchange/CandleValidator';
 import { StructuredLogger } from '../telemetry/Telemetry';
 import { RetryPolicy } from '../orchestrator/RetryPolicy';
 import { buildTickerLookupMap, findTickerBySymbol } from './PublicMarketDataCoordinator';
+import { emitStageSpan, fetchWithTraceContext } from '../monitoring/PipelineTelemetry';
 
 /**
  * PublicMarketDataService:
@@ -141,7 +142,10 @@ export class PublicMarketDataService {
         try {
           const doId = env.PUBLIC_MARKET_COORDINATOR.idFromName(`${exchange}:${environment}:${region}`);
           const coordinator = env.PUBLIC_MARKET_COORDINATOR.get(doId);
-          const resp = await coordinator.fetch(new Request(this.buildCoordinatorUrl('/markets', environment, region)));
+          const resp = await fetchWithTraceContext(
+            coordinator,
+            new Request(this.buildCoordinatorUrl('/markets', environment, region))
+          );
           if (resp.ok) {
             const data = await resp.json() as any[];
             this.marketsCache.set(l1Key, data);
@@ -172,6 +176,19 @@ export class PublicMarketDataService {
 
     // Tier 1: L1 Memory
     const l1Cached = this.tickersCache.get(l1Key);
+    emitStageSpan({
+      stage: 1,
+      environment,
+      eventType: 'PUBLIC_MARKET_DATA_CACHE',
+      status: 'PASS',
+      component: 'PublicMarketDataService',
+      message: l1Cached ? 'Ticker L1 cache hit.' : 'Ticker L1 cache miss.',
+      outputSummary: {
+        resource: 'tickers',
+        cacheLayer: 'L1',
+        cacheHit: Boolean(l1Cached),
+      },
+    });
     if (l1Cached) return l1Cached;
 
     return this.coalescer.do(l1Key, async () => {
@@ -197,7 +214,10 @@ export class PublicMarketDataService {
         const coordinator = env.PUBLIC_MARKET_COORDINATOR!.get(doId);
         let resp: Response;
         try {
-          resp = await coordinator.fetch(new Request(this.buildCoordinatorUrl('/tickers', environment, region)));
+          resp = await fetchWithTraceContext(
+            coordinator,
+            new Request(this.buildCoordinatorUrl('/tickers', environment, region))
+          );
         } catch (err: any) {
           this.logger.warn('[PublicMarketDataService] Coordinator /tickers RPC failed', { error: err?.message || String(err) });
           throw err;
@@ -290,7 +310,8 @@ export class PublicMarketDataService {
         try {
           const doId = env.PUBLIC_MARKET_COORDINATOR.idFromName(`${exchange}:${environment}:${region}`);
           const coordinator = env.PUBLIC_MARKET_COORDINATOR.get(doId);
-          const resp = await coordinator.fetch(
+          const resp = await fetchWithTraceContext(
+            coordinator,
             new Request(this.buildCoordinatorUrl('/klines', environment, region, { symbol, interval, limit: 205 }))
           );
           if (resp.ok) {
@@ -344,7 +365,10 @@ export class PublicMarketDataService {
         try {
           const doId = env.PUBLIC_MARKET_COORDINATOR.idFromName(`${exchange}:${environment}:${region}`);
           const coordinator = env.PUBLIC_MARKET_COORDINATOR.get(doId);
-          const resp = await coordinator.fetch(new Request(this.buildCoordinatorUrl('/opportunities', environment, region)));
+          const resp = await fetchWithTraceContext(
+            coordinator,
+            new Request(this.buildCoordinatorUrl('/opportunities', environment, region))
+          );
           if (resp.ok) {
             const data = await resp.json() as ScannerScanResult;
             if (data && data.screenedCount > 0) {

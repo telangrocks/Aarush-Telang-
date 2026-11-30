@@ -18,6 +18,7 @@ data class Stage9TelemetryEvent(
     val eventType: String,
     val status: String,
     val severity: String,
+    val environment: String? = null,
     val alertId: String? = null,
     val fcmMessageId: String? = null,
     val symbol: String? = null,
@@ -121,6 +122,20 @@ internal object Stage9Json {
         }
     }
 
+    /**
+     * Canonicalizes per-event trading session environment to `demo`, `realnet`, or `unknown`.
+     * Safely maps legacy persisted `mainnet` -> `realnet`, while ensuring missing, invalid,
+     * `testnet`, or infrastructure values (`production`, `staging`) fail closed to `unknown`
+     * and never default to `demo`.
+     */
+    fun normalizeSessionEnvironment(raw: String?): String {
+        return when (raw?.trim()?.lowercase(Locale.US)) {
+            "demo" -> "demo"
+            "realnet", "mainnet" -> "realnet"
+            else -> "unknown"
+        }
+    }
+
     fun encodeEvent(event: Stage9TelemetryEvent): String {
         val map = LinkedHashMap<String, Any?>()
         map["schemaVersion"] = Stage9TelemetryEvent.SCHEMA_VERSION
@@ -134,6 +149,7 @@ internal object Stage9Json {
         map["eventType"] = event.eventType
         map["status"] = event.status
         map["severity"] = event.severity
+        map["environment"] = normalizeSessionEnvironment(event.environment)
         event.alertId?.takeIf { it.isNotBlank() }?.let { map["alertId"] = redactString(it) }
         event.fcmMessageId?.takeIf { it.isNotBlank() }?.let { map["fcmMessageId"] = redactString(it) }
         event.symbol?.takeIf { it.isNotBlank() }?.let { map["symbol"] = it.uppercase(Locale.US).take(32) }

@@ -73,7 +73,11 @@ export function isForbiddenKey(key: string): boolean {
 export function scrubSensitiveString(input: string): string {
   let out = input
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/key=[A-Za-z0-9\-._~+/=]{8,}/gi, 'key=[REDACTED]')
+    .replace(/Basic\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Basic [REDACTED]')
+    .replace(
+      /\b((?:api[_-]?|private[_-]?|encryption[_-]?|fcm[_-]?|x-bapi-api-)?key|(?:api[_-]?)?secret|(?:access[_-]?|refresh[_-]?|session[_-]?|fcm[_-]?|api[_-]?)?token|password|passphrase|x-bapi-sign|signature)\s*([=:])\s*[A-Za-z0-9\-._~+/=]{6,}/gi,
+      '$1$2[REDACTED]'
+    )
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]');
   if (out.length > MAX_STRING_CHARS) {
@@ -148,12 +152,52 @@ export function sanitizeAndBoundObject(
   return bounded;
 }
 
+/**
+ * Canonicalizes per-event trading session environment to `demo`, `realnet`, or `unknown`.
+ * Safely maps legacy persisted `mainnet` -> `realnet`, while rejecting infrastructure labels
+ * (`production`, `staging`), `testnet`, ambiguous aliases, and missing/invalid values to `unknown`.
+ */
 export function normalizeEnvironmentMode(env?: string | null): EnvironmentMode {
   const lower = String(env || '').trim().toLowerCase();
-  if (lower === 'mainnet' || lower === 'live' || lower === 'production') return 'mainnet';
-  if (lower === 'testnet') return 'testnet';
-  if (lower === 'demo' || lower === 'paper' || lower === 'sandbox') return 'demo';
+  if (lower === 'demo') return 'demo';
+  if (lower === 'realnet' || lower === 'mainnet') return 'realnet';
   return 'unknown';
+}
+
+function generateHexId(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+  } catch {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function normalizeOtelTraceId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return /^[0-9a-f]{32}$/.test(normalized) && !/^0{32}$/.test(normalized) ? normalized : null;
+}
+
+export function normalizeOtelSpanId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return /^[0-9a-f]{16}$/.test(normalized) && !/^0{16}$/.test(normalized) ? normalized : null;
+}
+
+export function generateTraceId(): string {
+  const id = generateHexId(16);
+  return id === '0'.repeat(32) ? `${id.slice(0, -1)}1` : id;
+}
+
+export function generateOtelSpanId(): string {
+  const id = generateHexId(8);
+  return id === '0'.repeat(16) ? `${id.slice(0, -1)}1` : id;
 }
 
 export function generateSpanId(prefix = 'spn'): string {
@@ -247,13 +291,30 @@ export function sanitizeTelemetryEvent(
     MAX_MESSAGE_CHARS
   );
 
+  const spanId =
+    typeof raw.spanId === 'string' && raw.spanId.trim() ? raw.spanId.trim().slice(0, 64) : generateSpanId();
+  const otelSpanId =
+    raw.otelSpanId !== undefined
+      ? normalizeOtelSpanId(raw.otelSpanId) ?? undefined
+      : normalizeOtelSpanId(spanId) ?? generateOtelSpanId();
+  const rawEventId = typeof raw.eventId === 'string' ? raw.eventId.trim() : '';
+  const eventId =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(rawEventId)
+      ? rawEventId.toLowerCase()
+      : /^legacy:[A-Za-z0-9._:-]{1,80}$/.test(rawEventId)
+        ? rawEventId
+        : crypto.randomUUID().toLowerCase();
+
   return {
     schemaVersion: 2,
     contractVersion:
       typeof raw.contractVersion === 'number' && Number.isFinite(raw.contractVersion)
         ? Math.trunc(raw.contractVersion)
         : undefined,
-    spanId: typeof raw.spanId === 'string' && raw.spanId.trim() ? raw.spanId.trim().slice(0, 64) : generateSpanId(),
+    eventId,
+    spanId,
+    otelSpanId,
+    parentSpanId: raw.parentSpanId ? scrubSensitiveString(String(raw.parentSpanId)).slice(0, 64) : undefined,
     spanGroupId: raw.spanGroupId ? scrubSensitiveString(String(raw.spanGroupId)).slice(0, 64) : undefined,
     attemptNumber: typeof raw.attemptNumber === 'number' && Number.isFinite(raw.attemptNumber) ? raw.attemptNumber : undefined,
     journey:
