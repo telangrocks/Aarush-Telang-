@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  GrafanaOtlpConfig,
   HttpIngestServiceBinding,
   PipelineJourney,
   PipelineStage,
@@ -8,10 +9,22 @@ import {
   SpanSeverity,
   SpanStatus,
   TelemetryEmitter,
+  TelemetryFlushResult,
   TelemetryIngestBinding,
+  TelemetrySelfDiagnosticTracker,
+  TelemetrySinkMode,
   TelemetryTier,
+  createEmptyProducerDeliveryStats,
+  mergeProducerDeliveryStats,
   normalizeEnvironmentMode,
+  scrubSensitiveString,
 } from '../../../../shared/monitoring';
+
+export {
+  TelemetrySelfDiagnosticTracker,
+  createEmptyProducerDeliveryStats,
+  mergeProducerDeliveryStats,
+};
 
 export type BackendProducerName =
   | 'crypto-pulse-backend'
@@ -31,7 +44,14 @@ export interface PipelineTraceContext {
   traceId?: string;
   candleDatasetId?: string;
   emitter?: TelemetryEmitter;
+  waitUntil?: (p: Promise<unknown>) => void;
   disabled?: boolean;
+}
+
+export interface ScopedTelemetryEmitterOptions {
+  selfDiagnosticTracker?: TelemetrySelfDiagnosticTracker | null;
+  includeSelfDiagnostic?: boolean;
+  onFlushComplete?: (delta: ProducerDeliveryStats, result: TelemetryFlushResult) => void;
 }
 
 export type StageSpanInput = Omit<
@@ -48,13 +68,140 @@ export type StageSpanInput = Omit<
   severity?: SpanSeverity;
 };
 
-const traceStorage = new AsyncLocalStorage<PipelineTraceContext>();
-const fallbackEmitters = new Map<BackendProducerName, TelemetryEmitter>();
+export interface TelemetryBindingEnv {
+  TELEMETRY_QUEUE?: unknown;
+  MONITOR_INGEST_SERVICE?: unknown;
+  INTERNAL_INGEST_SECRET?: unknown;
+  GRAFANA_OTLP_ENDPOINT?: unknown;
+  GRAFANA_INSTANCE_ID?: unknown;
+  GRAFANA_API_TOKEN?: unknown;
+  GRAFANA_OTLP_PROTOCOL?: unknown;
+  TELEMETRY_SINK_MODE?: unknown;
+  TELEMETRY_FALLBACK_ON_ERROR?: unknown;
+  ENVIRONMENT?: string;
+  DISABLE_MONITORING_TELEMETRY?: string;
+}
 
-let defaultQueue: TelemetryIngestBinding | null = null;
-let defaultHttpFallback: HttpIngestServiceBinding | null = null;
-let defaultIngestSecret: string | null = null;
-let defaultEnvironment: string | undefined;
+const traceStorage = new AsyncLocalStorage<PipelineTraceContext>();
+/**
+ * Local in-memory fallback buffers used ONLY when emitStageSpan() is invoked outside
+ * runWithTelemetryContext(). Never holds secrets, Grafana credentials, or request-scoped
+ * Cloudflare Fetcher/Queue bindings across requests.
+ */
+const fallbackEmitters = new Map<BackendProducerName, TelemetryEmitter>();
+/**
+ * Concurrency-safe, counter-only self-diagnostic trackers for stateless HTTP Worker producers.
+ * Stores ONLY integer failure/overflow counters, timestamps, stable diagnostic `spanId`, and
+ * scrubbed error summaries — NEVER secrets, headers, request payloads, or bindings.
+ */
+const workerSelfDiagnosticTrackers = new Map<BackendProducerName, TelemetrySelfDiagnosticTracker>();
+const warnedUnboundSites = new Set<string>();
+const MAX_WARNED_UNBOUND_SITES = 100;
+
+const SAFE_TRACE_ID_REGEX = /^[A-Za-z0-9._:-]{1,80}$/;
+
+/**
+ * Validates and bounds an incoming trace / correlation identifier.
+ * Rejects control characters (including CR/LF), whitespace, and values > 80 chars.
+ */
+export function sanitizeTraceId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 80) return null;
+  if (!SAFE_TRACE_ID_REGEX.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Resolves a validated, bounded traceId from incoming HTTP headers (`X-Trace-Id`,
+ * `X-Correlation-Id`, `cf-ray`), generating a fresh `trc_<uuid>` if absent or invalid.
+ */
+export function resolveRequestTraceId(headers?: Headers | null): string {
+  if (headers && typeof headers.get === 'function') {
+    for (const key of ['x-trace-id', 'x-correlation-id', 'cf-ray']) {
+      const valid = sanitizeTraceId(headers.get(key));
+      if (valid) return valid;
+    }
+  }
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `trc_${crypto.randomUUID()}`;
+    }
+  } catch {}
+  return `trc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Attaches validated `X-Trace-Id` and `X-Correlation-Id` headers from the active
+ * `PipelineTraceContext` onto an outbound Request or `(url, init)` pair while strictly
+ * preserving all existing HTTP methods, headers, and unread request bodies.
+ */
+export function withTraceHeaders(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): { input: RequestInfo | URL; init?: RequestInit } {
+  const traceId = sanitizeTraceId(getTelemetryContext()?.traceId);
+  if (!traceId) {
+    return { input, init };
+  }
+
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    const mergedHeaders = new Headers(input.headers);
+    if (init?.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        mergedHeaders.set(key, value);
+      });
+    }
+    if (!mergedHeaders.has('x-trace-id')) {
+      mergedHeaders.set('X-Trace-Id', traceId);
+    }
+    if (!mergedHeaders.has('x-correlation-id')) {
+      mergedHeaders.set('X-Correlation-Id', traceId);
+    }
+    return {
+      input: new Request(input, { ...(init ?? {}), headers: mergedHeaders }),
+      init: undefined,
+    };
+  }
+
+  const mergedHeaders = new Headers(init?.headers);
+  if (!mergedHeaders.has('x-trace-id')) {
+    mergedHeaders.set('X-Trace-Id', traceId);
+  }
+  if (!mergedHeaders.has('x-correlation-id')) {
+    mergedHeaders.set('X-Correlation-Id', traceId);
+  }
+  return {
+    input,
+    init: { ...(init ?? {}), headers: mergedHeaders },
+  };
+}
+
+/**
+ * Executes an outbound Durable Object or Service stub `.fetch()` with active trace context
+ * propagated via validated `X-Trace-Id` / `X-Correlation-Id` headers.
+ */
+export function fetchWithTraceContext(
+  stub: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> },
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<Response> {
+  const prepared = withTraceHeaders(input, init);
+  return prepared.init !== undefined
+    ? stub.fetch(prepared.input, prepared.init)
+    : stub.fetch(prepared.input);
+}
+
+export function getWorkerSelfDiagnosticTracker(
+  producer: BackendProducerName = 'crypto-pulse-backend'
+): TelemetrySelfDiagnosticTracker {
+  let tracker = workerSelfDiagnosticTrackers.get(producer);
+  if (!tracker) {
+    tracker = new TelemetrySelfDiagnosticTracker(producer);
+    workerSelfDiagnosticTrackers.set(producer, tracker);
+  }
+  return tracker;
+}
 
 export function isTelemetryDisabled(env?: { DISABLE_MONITORING_TELEMETRY?: string } | null): boolean {
   return env?.DISABLE_MONITORING_TELEMETRY === 'true';
@@ -65,14 +212,53 @@ function readIngestSecret(env?: { INTERNAL_INGEST_SECRET?: unknown } | null): st
   return typeof s === 'string' && s.length > 0 ? s : null;
 }
 
+function readGrafanaOtlpConfig(env?: TelemetryBindingEnv | null): GrafanaOtlpConfig | null {
+  if (!env) return null;
+  const endpoint = typeof env.GRAFANA_OTLP_ENDPOINT === 'string' ? env.GRAFANA_OTLP_ENDPOINT.trim() : '';
+  const instanceId = typeof env.GRAFANA_INSTANCE_ID === 'string' ? env.GRAFANA_INSTANCE_ID.trim() : '';
+  const apiToken = typeof env.GRAFANA_API_TOKEN === 'string' ? env.GRAFANA_API_TOKEN.trim() : '';
+  const protocol = typeof env.GRAFANA_OTLP_PROTOCOL === 'string' ? env.GRAFANA_OTLP_PROTOCOL.trim() : undefined;
+
+  if (!endpoint && !instanceId && !apiToken) {
+    return null;
+  }
+
+  return {
+    endpoint: endpoint || null,
+    instanceId: instanceId || null,
+    apiToken: apiToken || null,
+    protocol: protocol || undefined,
+    environment: env.ENVIRONMENT,
+  };
+}
+
+function readTelemetrySinkMode(env?: TelemetryBindingEnv | null): TelemetrySinkMode | undefined {
+  const raw = typeof env?.TELEMETRY_SINK_MODE === 'string' ? env.TELEMETRY_SINK_MODE.trim().toLowerCase() : '';
+  if (raw === 'grafana' || raw === 'worker' || raw === 'both') {
+    return raw;
+  }
+  return undefined;
+}
+
+function readFallbackOnError(env?: TelemetryBindingEnv | null): boolean | undefined {
+  if (!env || !('TELEMETRY_FALLBACK_ON_ERROR' in env)) return undefined;
+  const raw = typeof env.TELEMETRY_FALLBACK_ON_ERROR === 'string' ? env.TELEMETRY_FALLBACK_ON_ERROR.trim().toLowerCase() : '';
+  if (raw === 'false' || raw === '0') return false;
+  if (raw === 'true' || raw === '1') return true;
+  return undefined;
+}
+
 function getOrCreateFallbackEmitter(producer: BackendProducerName): TelemetryEmitter {
   let existing = fallbackEmitters.get(producer);
   if (!existing) {
     existing = new TelemetryEmitter({
       producer,
-      queue: defaultQueue,
-      httpFallback: defaultHttpFallback,
-      httpIngestSecret: defaultIngestSecret,
+      queue: null,
+      httpFallback: null,
+      httpIngestSecret: null,
+      grafanaOtlp: null,
+      sinkMode: undefined,
+      fallbackOnError: false,
       maxBufferSize: 200,
       maxBatchSize: 50,
     });
@@ -81,61 +267,84 @@ function getOrCreateFallbackEmitter(producer: BackendProducerName): TelemetryEmi
   return existing;
 }
 
+/**
+ * Constructs a strictly request-/DO-scoped TelemetryEmitter exclusively from the supplied `env`.
+ * Never inherits secrets, Grafana tokens, or Cloudflare Fetcher/Queue bindings from any prior
+ * request or module-global state in the V8 isolate.
+ */
 export function createScopedTelemetryEmitter(
   producer: BackendProducerName,
-  env?: {
-    TELEMETRY_QUEUE?: unknown;
-    MONITOR_INGEST_SERVICE?: unknown;
-    INTERNAL_INGEST_SECRET?: unknown;
-    ENVIRONMENT?: string;
-    DISABLE_MONITORING_TELEMETRY?: string;
-  } | null
+  env?: TelemetryBindingEnv | null,
+  options?: ScopedTelemetryEmitterOptions
 ): TelemetryEmitter {
   const isDisabled = isTelemetryDisabled(env);
-  const hasExplicitBindings = Boolean(env && ('TELEMETRY_QUEUE' in env || 'MONITOR_INGEST_SERVICE' in env));
-  const queue = isDisabled
+  if (!env || isDisabled) {
+    return new TelemetryEmitter({
+      producer,
+      queue: null,
+      httpFallback: null,
+      httpIngestSecret: null,
+      grafanaOtlp: null,
+      sinkMode: undefined,
+      fallbackOnError: false,
+      maxBufferSize: 200,
+      maxBatchSize: 50,
+      disabled: isDisabled,
+    });
+  }
+
+  // Strictly exclude Android Stage 9 strict synchronous batches from backend self-diagnostics.
+  const isAndroidClient = producer === 'android-app';
+  const resolvedTracker = isAndroidClient
     ? null
-    : hasExplicitBindings
-      ? ((env?.TELEMETRY_QUEUE as TelemetryIngestBinding | undefined) ?? null)
-      : defaultQueue;
-  const httpFallback = isDisabled
-    ? null
-    : hasExplicitBindings
-      ? ((env?.MONITOR_INGEST_SERVICE as HttpIngestServiceBinding | undefined) ?? null)
-      : defaultHttpFallback;
+    : options?.selfDiagnosticTracker !== undefined
+      ? options.selfDiagnosticTracker
+      : producer === 'crypto-pulse-backend'
+        ? getWorkerSelfDiagnosticTracker('crypto-pulse-backend')
+        : null;
+  const resolvedIncludeDiag =
+    !isAndroidClient &&
+    Boolean(resolvedTracker) &&
+    options?.includeSelfDiagnostic !== false;
+
   return new TelemetryEmitter({
     producer,
-    queue,
-    httpFallback,
-    httpIngestSecret: readIngestSecret(env) ?? defaultIngestSecret,
+    queue: (env.TELEMETRY_QUEUE as TelemetryIngestBinding | undefined) ?? null,
+    httpFallback: (env.MONITOR_INGEST_SERVICE as HttpIngestServiceBinding | undefined) ?? null,
+    httpIngestSecret: readIngestSecret(env),
+    grafanaOtlp: readGrafanaOtlpConfig(env),
+    sinkMode: readTelemetrySinkMode(env),
+    fallbackOnError: readFallbackOnError(env),
     maxBufferSize: 200,
     maxBatchSize: 50,
-    disabled: isDisabled,
+    disabled: false,
+    selfDiagnosticTracker: resolvedTracker,
+    includeSelfDiagnostic: resolvedIncludeDiag,
+    onFlushComplete: options?.onFlushComplete,
   });
 }
 
+/**
+ * Isolate-safe no-op binder retained for caller compatibility.
+ * Deliberately does NOT cache Grafana API tokens, INTERNAL_INGEST_SECRET, or request-scoped
+ * Cloudflare Fetcher/Queue bindings in module-global isolate state. When telemetry is disabled,
+ * clears any unbound fallback emitters and self-diagnostic counters as defense-in-depth.
+ */
 export function bindTelemetryEnv(
-  env?: {
-    TELEMETRY_QUEUE?: unknown;
-    MONITOR_INGEST_SERVICE?: unknown;
-    INTERNAL_INGEST_SECRET?: unknown;
-    ENVIRONMENT?: string;
-    DISABLE_MONITORING_TELEMETRY?: string;
-  } | null,
-  producer: BackendProducerName = 'crypto-pulse-backend'
+  env?: TelemetryBindingEnv | null,
+  _producer: BackendProducerName = 'crypto-pulse-backend'
 ): void {
   try {
-    if (!env || isTelemetryDisabled(env)) return;
-    if (env.ENVIRONMENT) defaultEnvironment = env.ENVIRONMENT;
-    const queue = (env.TELEMETRY_QUEUE as TelemetryIngestBinding | undefined) ?? null;
-    const httpFallback = (env.MONITOR_INGEST_SERVICE as HttpIngestServiceBinding | undefined) ?? null;
-    const secret = readIngestSecret(env);
-    if (queue) defaultQueue = queue;
-    if (httpFallback) defaultHttpFallback = httpFallback;
-    if (secret) defaultIngestSecret = secret;
-
-    const emitter = getOrCreateFallbackEmitter(producer);
-    emitter.updateBindings(queue ?? defaultQueue, httpFallback ?? defaultHttpFallback, secret ?? defaultIngestSecret);
+    if (isTelemetryDisabled(env)) {
+      for (const emitter of fallbackEmitters.values()) {
+        emitter.updateBindings(null, null, null, null, undefined, false);
+      }
+      fallbackEmitters.clear();
+      for (const tracker of workerSelfDiagnosticTrackers.values()) {
+        tracker.reset();
+      }
+      workerSelfDiagnosticTrackers.clear();
+    }
   } catch {
     // Strictly fail-open
   }
@@ -144,7 +353,17 @@ export function bindTelemetryEnv(
 export function runWithTelemetryContext<T>(ctx: PipelineTraceContext, fn: () => T): T {
   try {
     const parent = traceStorage.getStore();
-    const merged: PipelineTraceContext = parent ? { ...parent, ...ctx } : ctx;
+    if (!parent) {
+      return traceStorage.run(ctx, fn);
+    }
+    const merged: PipelineTraceContext = { ...parent };
+    for (const [key, value] of Object.entries(ctx) as Array<
+      [keyof PipelineTraceContext, PipelineTraceContext[keyof PipelineTraceContext]]
+    >) {
+      if (value !== undefined) {
+        (merged as any)[key] = value;
+      }
+    }
     return traceStorage.run(merged, fn);
   } catch {
     return fn();
@@ -159,31 +378,50 @@ export function getTelemetryContext(): PipelineTraceContext | undefined {
   }
 }
 
+export function resetTelemetryBindingsForTesting(): void {
+  fallbackEmitters.clear();
+  for (const tracker of workerSelfDiagnosticTrackers.values()) {
+    tracker.reset();
+  }
+  workerSelfDiagnosticTrackers.clear();
+  warnedUnboundSites.clear();
+}
+
 export function emitStageSpan(
   input: StageSpanInput,
-  overrideEnv?: {
-    TELEMETRY_QUEUE?: unknown;
-    MONITOR_INGEST_SERVICE?: unknown;
-    ENVIRONMENT?: string;
-    DISABLE_MONITORING_TELEMETRY?: string;
-  } | null
+  overrideEnv?: TelemetryBindingEnv | null
 ): PipelineTelemetryEvent | null {
   try {
     const ctx = getTelemetryContext();
     if (ctx?.disabled || isTelemetryDisabled(overrideEnv)) {
       return null;
     }
-    if (overrideEnv) {
-      bindTelemetryEnv(overrideEnv);
-    }
 
-    const emitter = ctx?.emitter ?? getOrCreateFallbackEmitter('crypto-pulse-backend');
+    let emitter = ctx?.emitter;
+    if (!emitter) {
+      // Never spawn a floating detached fetch outside context; surface missing context visibly.
+      const siteKey = `${input.component}:${input.eventType}`;
+      if (!warnedUnboundSites.has(siteKey) && warnedUnboundSites.size < MAX_WARNED_UNBOUND_SITES) {
+        warnedUnboundSites.add(siteKey);
+        try {
+          console.warn(
+            '[TELEMETRY_UNBOUND_CONTEXT]',
+            JSON.stringify({
+              stage: input.stage,
+              component: input.component,
+              eventType: input.eventType,
+            })
+          );
+        } catch {}
+      }
+      emitter = getOrCreateFallbackEmitter('crypto-pulse-backend');
+    }
     if (emitter.isDisabled()) {
       return null;
     }
     const resolvedEnv = input.environment
       ? input.environment
-      : normalizeEnvironmentMode(ctx?.environment ?? overrideEnv?.ENVIRONMENT ?? defaultEnvironment);
+      : normalizeEnvironmentMode(ctx?.environment ?? overrideEnv?.ENVIRONMENT);
 
     return emitter.emit({
       ...input,
@@ -204,6 +442,238 @@ export function emitStageSpan(
   }
 }
 
+const reportedErrors = new WeakSet<object>();
+const REPORTED_ERROR_SYMBOL = Symbol.for('cryptopulse.telemetry.errorReported');
+let isEmittingBackendErrorSpan = false;
+
+const EXPECTED_BUSINESS_REJECTION_CODES = new Set([
+  'SYMBOL_NOT_APPROVED',
+  'SYMBOL_INELIGIBLE_AT_CURRENT_PRICE',
+  'SYMBOL_NOT_ELIGIBLE_FOR_BUDGET',
+  'INVALID_BUDGET',
+  'INVALID_TIMEFRAME',
+  'INVALID_SYMBOLS',
+  'STALE_APPROVAL_GENERATION',
+  'STALE_AUTONOMOUS_GENERATION',
+  'STALE_EMPTY_GENERATION',
+  'POSITION_SIZE_BUDGET_MISMATCH',
+  'DUPLICATE_ORDER',
+  'PRICE_BREACHED_STOP_LOSS',
+  'PRICE_BREACHED_TAKE_PROFIT',
+  'BUDGET_EXCEEDED_AT_EXECUTION',
+  'BOT_INACTIVE_AUTONOMOUS_REJECTED',
+  'ALERT_CONCURRENTLY_INVALIDATED',
+  'FENCE_B_ABORTED',
+  'MOCK_TRADING_DISABLED',
+  'NO_EXCHANGE_CONNECTED',
+]);
+
+export function markErrorAsReported(err: unknown): void {
+  try {
+    if (err && typeof err === 'object') {
+      reportedErrors.add(err);
+      try {
+        (err as any)[REPORTED_ERROR_SYMBOL] = true;
+      } catch {
+        // Frozen error objects are tracked via WeakSet
+      }
+    }
+  } catch {
+    // Fail-open
+  }
+}
+
+export function isErrorAlreadyReported(err: unknown): boolean {
+  try {
+    if (!err || typeof err !== 'object') return false;
+    return reportedErrors.has(err) || Boolean((err as any)[REPORTED_ERROR_SYMBOL]);
+  } catch {
+    return false;
+  }
+}
+
+export function isExpectedBusinessOrSafetyRejection(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as Record<string, any>;
+  if (anyErr.isFenceBAbort === true || anyErr.__isExpectedBusinessRejection === true) {
+    return true;
+  }
+  const code = typeof anyErr.code === 'string' ? anyErr.code.trim().toUpperCase() : '';
+  if (code && EXPECTED_BUSINESS_REJECTION_CODES.has(code)) {
+    return true;
+  }
+  const status = Number(anyErr.status ?? anyErr.httpStatus ?? 0);
+  if ((status === 400 || status === 404 || status === 409) && !code.includes('AUTH') && !code.includes('PERMISSION')) {
+    if (anyErr.name === 'HTTPException') return true;
+  }
+  return false;
+}
+
+export interface BackendErrorSpanOptions {
+  error?: unknown;
+  component: string;
+  sourceFile: string;
+  eventType?: string;
+  stage?: PipelineStage;
+  tier?: TelemetryTier;
+  severity?: SpanSeverity;
+  journey?: PipelineJourney;
+  errorCategory?:
+    | 'WORKER_UNHANDLED'
+    | 'DURABLE_OBJECT'
+    | 'MARKET_DATA_COORDINATOR'
+    | 'MARKET_DATA_SERVICE'
+    | 'EXCHANGE_ADAPTER'
+    | 'EXCHANGE_ORCHESTRATOR'
+    | 'MARKET_DATA_ENGINE'
+    | 'RECONCILIATION'
+    | 'AUTH_SECURITY'
+    | 'HANDLER';
+  errorCode?: string;
+  exchange?: string;
+  environment?: string;
+  statusCode?: number;
+  extraDetails?: Record<string, unknown>;
+  symbol?: string;
+  timeframe?: string;
+  strategyId?: string;
+  userId?: string;
+  botId?: string;
+  cycleId?: string;
+  discoveryCycleId?: string;
+  alertId?: string;
+  intentId?: string;
+  orderId?: string;
+  durationMs?: number;
+  inputSummary?: Record<string, unknown>;
+  outputSummary?: Record<string, unknown>;
+  allowExpectedRejection?: boolean;
+}
+
+function extractSafeStackPreview(stack: unknown): string | undefined {
+  if (typeof stack !== 'string' || !stack.trim()) return undefined;
+  const lines = stack
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 5)
+    .join(' | ');
+  return scrubSensitiveString(lines).slice(0, 480);
+}
+
+/**
+ * Shared, recursion-free, deduplicated backend operational error emitter.
+ *
+ * Guarantees:
+ * - Never reports expected trading safety gate blocks or business rejections as software failures.
+ * - Deduplicates errors across nested catch boundaries via WeakSet so an error crossing
+ *   BybitAdapter -> PublicMarketDataService -> Handler -> app.onError emits at most ONE span.
+ * - Scrubs credentials, tokens, headers, and query strings from message, code, and stack trace.
+ * - Strictly fail-open and non-recursive.
+ */
+export function emitBackendErrorSpan(
+  errOrOptions: unknown,
+  optionsOrEnv?: BackendErrorSpanOptions | TelemetryBindingEnv | null,
+  maybeOverrideEnv?: TelemetryBindingEnv | null
+): PipelineTelemetryEvent | null {
+  if (isEmittingBackendErrorSpan) return null;
+  isEmittingBackendErrorSpan = true;
+  try {
+    const isSingleObjectCall =
+      Boolean(
+        errOrOptions &&
+          typeof errOrOptions === 'object' &&
+          'component' in (errOrOptions as Record<string, unknown>) &&
+          'sourceFile' in (errOrOptions as Record<string, unknown>) &&
+          !(errOrOptions instanceof Error)
+      );
+    const options: BackendErrorSpanOptions = isSingleObjectCall
+      ? (errOrOptions as BackendErrorSpanOptions)
+      : (optionsOrEnv as BackendErrorSpanOptions);
+    if (!options || typeof options !== 'object') {
+      return null;
+    }
+    const err: unknown = isSingleObjectCall ? options.error : errOrOptions;
+    const overrideEnv: TelemetryBindingEnv | null | undefined = isSingleObjectCall
+      ? (optionsOrEnv as TelemetryBindingEnv | null | undefined)
+      : maybeOverrideEnv;
+
+    if (isErrorAlreadyReported(err)) {
+      return null;
+    }
+    if (!options.allowExpectedRejection && isExpectedBusinessOrSafetyRejection(err)) {
+      return null;
+    }
+
+    const anyErr = err && typeof err === 'object' ? (err as Record<string, any>) : null;
+    const rawName = (anyErr && typeof anyErr.name === 'string' && anyErr.name) || 'Error';
+    const rawMsg =
+      (anyErr && typeof anyErr.message === 'string' && anyErr.message) ||
+      (typeof err === 'string' ? err : 'Unexpected backend error');
+    const rawCode =
+      options.errorCode ||
+      (anyErr && typeof anyErr.code === 'string' && anyErr.code) ||
+      (anyErr && typeof anyErr.rawCode !== 'undefined' && `EXCHANGE_${String(anyErr.rawCode)}`) ||
+      'BACKEND_OPERATIONAL_ERROR';
+
+    const safeName = scrubSensitiveString(rawName).slice(0, 80);
+    const safeMsg = scrubSensitiveString(rawMsg).slice(0, 300);
+    const safeCode = scrubSensitiveString(String(rawCode)).slice(0, 80);
+    const safeStack = extractSafeStackPreview(anyErr?.stack);
+    const httpStatus =
+      Number(options.statusCode ?? anyErr?.httpStatus ?? anyErr?.rawStatus ?? anyErr?.status ?? 0) || undefined;
+
+    markErrorAsReported(err);
+
+    return emitStageSpan(
+      {
+        stage: options.stage ?? 1,
+        tier: options.tier ?? 'TIER_1',
+        journey: options.journey,
+        eventType: options.eventType ?? 'BACKEND_OPERATIONAL_ERROR',
+        status: 'FAIL',
+        severity: options.severity ?? (httpStatus === 429 ? 'CRITICAL' : 'ERROR'),
+        component: options.component,
+        sourceFile: options.sourceFile,
+        errorCode: safeCode,
+        symbol: options.symbol,
+        timeframe: options.timeframe,
+        strategyId: options.strategyId,
+        userId: options.userId,
+        botId: options.botId,
+        cycleId: options.cycleId,
+        discoveryCycleId: options.discoveryCycleId,
+        alertId: options.alertId,
+        intentId: options.intentId,
+        orderId: options.orderId,
+        durationMs: options.durationMs,
+        message: `${options.component} [${safeCode}]: ${safeMsg}`,
+        inputSummary: options.inputSummary,
+        outputSummary: {
+          errorName: safeName,
+          errorCode: safeCode,
+          errorCategory: options.errorCategory ?? 'HANDLER',
+          ...(httpStatus ? { httpStatus } : {}),
+          ...(options.exchange ? { exchange: options.exchange } : {}),
+          ...(options.environment ? { exchangeEnvironment: options.environment } : {}),
+          ...(options.extraDetails ?? {}),
+          ...(options.outputSummary ?? {}),
+        },
+        metadata: {
+          errorName: safeName,
+          errorCategory: options.errorCategory ?? 'HANDLER',
+          ...(safeStack ? { errorStack: safeStack } : {}),
+        },
+      },
+      overrideEnv
+    );
+  } catch {
+    return null;
+  } finally {
+    isEmittingBackendErrorSpan = false;
+  }
+}
+
 export function flushTelemetry(
   waitUntilFn?: (p: Promise<unknown>) => void,
   explicitEmitter?: TelemetryEmitter
@@ -213,9 +683,43 @@ export function flushTelemetry(
     const target = explicitEmitter ?? ctx?.emitter ?? fallbackEmitters.get('crypto-pulse-backend');
     if (!target || target.isDisabled()) return;
     if (ctx?.disabled && !explicitEmitter) return;
-    target.scheduleFlush(waitUntilFn);
+    const effectiveWaitUntil = waitUntilFn ?? ctx?.waitUntil;
+    target.scheduleFlush(effectiveWaitUntil);
   } catch {
     // Strictly fail-open
+  }
+}
+
+/**
+ * Bounded single-flight flush for fatal crash paths or runtimes lacking `waitUntil`.
+ * Shares the exact same single-flight promise with `waitUntilFn` (if provided) so
+ * there is zero duplicate delivery, zero concurrent draining, and zero blocking past `timeoutMs`.
+ */
+export async function flushTelemetryBounded(
+  timeoutMs = 1000,
+  waitUntilFn?: (p: Promise<unknown>) => void,
+  explicitEmitter?: TelemetryEmitter
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const ctx = getTelemetryContext();
+    const target = explicitEmitter ?? ctx?.emitter ?? fallbackEmitters.get('crypto-pulse-backend');
+    if (!target || target.isDisabled()) return;
+    if (ctx?.disabled && !explicitEmitter) return;
+    const effectiveWaitUntil = waitUntilFn ?? ctx?.waitUntil;
+    const flushPromise = target.flushSingleFlight(effectiveWaitUntil);
+    if (!flushPromise) return;
+    const clampedMs = Math.max(50, Math.min(timeoutMs, 5000));
+    await Promise.race([
+      flushPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, clampedMs);
+      }),
+    ]);
+  } catch {
+    // Strictly fail-open
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

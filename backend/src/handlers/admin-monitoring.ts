@@ -18,7 +18,11 @@ import {
   IncidentStatus,
   validateMonitoringEvent
 } from '../infrastructure/monitoring/MonitoringEvent';
-import { createScopedTelemetryEmitter, validateStagingIsolationEnv } from '../infrastructure/monitoring/PipelineTelemetry';
+import {
+  createScopedTelemetryEmitter,
+  fetchWithTraceContext,
+  validateStagingIsolationEnv,
+} from '../infrastructure/monitoring/PipelineTelemetry';
 import { PipelineTelemetryEvent, normalizeEnvironmentMode } from '../../../shared/monitoring';
 
 /**
@@ -407,7 +411,7 @@ export async function handleGetComponentHealth(c: Context<{ Bindings: Env }>) {
         const statsUrl = stagingCfg.isStaging
           ? `http://coordinator/stats?environment=${coordEnv}&region=${coordRegion}`
           : 'http://coordinator/stats';
-        const res = await coordStub.fetch(statsUrl);
+        const res = await fetchWithTraceContext(coordStub, statsUrl);
         if (res.ok) {
           coordinatorStats = await res.json();
         }
@@ -427,7 +431,7 @@ export async function handleGetComponentHealth(c: Context<{ Bindings: Env }>) {
       try {
         const botId = c.env.TRADING_BOTS.idFromName(probeUserId);
         const botStub = c.env.TRADING_BOTS.get(botId);
-        const res = await botStub.fetch('http://do/internal/monitor-state', { method: 'GET' });
+        const res = await fetchWithTraceContext(botStub, 'http://do/internal/monitor-state', { method: 'GET' });
         if (res.ok) {
           tradingBotState = await res.json();
         }
@@ -718,28 +722,69 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
       }
 
       let deliveryMilestone: string = 'EVENT_CREATED';
+      let deliveryStatus: string = 'ACCEPTED_NO_SINK';
+      let deliveryTarget: string = 'none';
+      let delivered = false;
+      let storedInFallback = false;
+      let deliveredCount = 0;
+      let storedCount = 0;
+      let failedCount = 0;
+      let deliveryProtocol: string | undefined;
+      let deliveryError: string | null = null;
+      let success = true;
+
       const safeWaitUntil = getSafeWaitUntil(c);
       try {
-        const flushRes = await emitter.flush();
-        const stats = emitter.getHealthStats();
-        deliveryMilestone =
-          stats.queueAccepted > 0 || stats.httpFallbackSucceeded > 0 || flushRes.sentEvents > 0
-            ? 'QUEUE_ACCEPTED'
-            : stats.queueSendAttempted > 0
-              ? 'QUEUE_SEND_ATTEMPTED'
-              : 'EVENT_CREATED';
+        const flushRes = await emitter.flushWithDetails();
+        deliveryMilestone = flushRes.deliveryMilestone;
+        deliveryStatus = flushRes.deliveryStatus;
+        deliveryTarget = flushRes.deliveryTarget;
+        deliveredCount = flushRes.deliveredEvents;
+        storedCount = flushRes.storedEvents;
+        failedCount = flushRes.failedEvents;
+        deliveryProtocol = flushRes.deliveryProtocol;
+        deliveryError = flushRes.lastError;
+        delivered = flushRes.deliveryStatus === 'DELIVERED';
+        storedInFallback = flushRes.deliveryStatus === 'STORED_FOR_FORWARDING';
+        success = delivered || storedInFallback;
       } catch {
         emitter.scheduleFlush(safeWaitUntil);
+        deliveryStatus = 'ACCEPTED_ASYNC';
+        deliveryTarget = 'async_background';
+        deliveryMilestone = 'EVENT_CREATED';
+        delivered = false;
+        storedInFallback = false;
+        deliveryError = 'synchronous_flush_failed_scheduled_async';
+        success = false;
       }
+
+      // Existing Android APKs treat every HTTP 2xx response as Sent and immediately delete
+      // the persisted batch from disk. Only synchronously confirmed DELIVERED or durably
+      // confirmed STORED_FOR_FORWARDING may return HTTP 202. ACCEPTED_ASYNC (unconfirmed
+      // waitUntil), ACCEPTED_NO_SINK, DELIVERY_FAILED, and PARTIAL_FAILURE return HTTP 503
+      // so existing APKs retain and retry their telemetry.
+      const httpStatus =
+        deliveryStatus === 'DELIVERED' || deliveryStatus === 'STORED_FOR_FORWARDING'
+          ? 202
+          : 503;
 
       return c.json(
         {
-          success: true,
+          success,
           accepted: acceptedIds.length,
           ids: acceptedIds,
-          deliveryMilestone
+          delivered,
+          storedInFallback,
+          deliveryStatus,
+          deliveryMilestone,
+          deliveryTarget,
+          deliveredCount,
+          storedCount,
+          failedCount,
+          ...(deliveryProtocol ? { deliveryProtocol } : {}),
+          ...(deliveryError ? { error: deliveryError } : {})
         },
-        202
+        httpStatus
       );
     }
 

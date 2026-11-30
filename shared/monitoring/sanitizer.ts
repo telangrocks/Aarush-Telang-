@@ -73,7 +73,11 @@ export function isForbiddenKey(key: string): boolean {
 export function scrubSensitiveString(input: string): string {
   let out = input
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/key=[A-Za-z0-9\-._~+/=]{8,}/gi, 'key=[REDACTED]')
+    .replace(/Basic\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Basic [REDACTED]')
+    .replace(
+      /\b((?:api[_-]?|private[_-]?|encryption[_-]?|fcm[_-]?|x-bapi-api-)?key|(?:api[_-]?)?secret|(?:access[_-]?|refresh[_-]?|session[_-]?|fcm[_-]?|api[_-]?)?token|password|passphrase|x-bapi-sign|signature)\s*([=:])\s*[A-Za-z0-9\-._~+/=]{6,}/gi,
+      '$1$2[REDACTED]'
+    )
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]');
   if (out.length > MAX_STRING_CHARS) {

@@ -77,7 +77,10 @@ import {
   bindTelemetryEnv,
   checkStagingExchangeEnvironment,
   createScopedTelemetryEmitter,
+  emitBackendErrorSpan,
   flushTelemetry,
+  getTelemetryContext,
+  resolveRequestTraceId,
   runWithTelemetryContext,
   validateStagingIsolationEnv,
 } from "./infrastructure/monitoring/PipelineTelemetry";
@@ -110,6 +113,14 @@ export interface Env {
   MONITORING_SERVICE?: Fetcher;
   /** Shared secret for queue-free service-binding telemetry ingest (staging/monitoring only). */
   INTERNAL_INGEST_SECRET?: string;
+  /** Direct Grafana Cloud OTLP configuration (staging-only secrets/vars; unset in production). */
+  GRAFANA_OTLP_ENDPOINT?: string;
+  GRAFANA_INSTANCE_ID?: string;
+  GRAFANA_API_TOKEN?: string;
+  GRAFANA_OTLP_PROTOCOL?: string;
+  TELEMETRY_SINK_MODE?: string;
+  TELEMETRY_FALLBACK_ON_ERROR?: string;
+  DISABLE_MONITORING_TELEMETRY?: string;
 }
 
 function validateEnv(env: Env): void {
@@ -159,10 +170,46 @@ function ensureEnvValidated(env: Env): void {
   }
 }
 
+function getSafeExecutionWaitUntil(c: { executionCtx?: { waitUntil?: (p: Promise<unknown>) => void } }): ((p: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    if (ctx && typeof ctx.waitUntil === "function") {
+      return (p: Promise<unknown>) => ctx.waitUntil!(p);
+    }
+  } catch {
+    // Hono throws when accessing c.executionCtx outside Cloudflare Workers runtime (e.g., unit tests)
+  }
+  return undefined;
+}
+
 const app = new Hono<{ Bindings: Env }>();
 
-// Apply security headers and CORS middleware to all routes
+// Apply security headers, outermost request telemetry context, and CORS middleware to all routes
 app.use("*", secureHeaders());
+app.use("*", async (c, next) => {
+  const traceId = resolveRequestTraceId(c.req.raw.headers);
+  c.set("correlationId" as any, traceId);
+  c.header("X-Correlation-Id", traceId);
+  c.header("X-Trace-Id", traceId);
+  bindTelemetryEnv(c.env, "crypto-pulse-backend");
+  const reqEmitter = createScopedTelemetryEmitter("crypto-pulse-backend", c.env);
+  const waitUntil = getSafeExecutionWaitUntil(c);
+  return runWithTelemetryContext(
+    {
+      environment: c.env?.ENVIRONMENT,
+      traceId,
+      emitter: reqEmitter,
+      waitUntil,
+    },
+    async () => {
+      try {
+        await next();
+      } finally {
+        flushTelemetry(waitUntil, reqEmitter);
+      }
+    }
+  );
+});
 app.use("*", async (c, next) => {
   ensureEnvValidated(c.env);
   const allowedOrigins = c.env.ALLOWED_ORIGINS.split(",")
@@ -245,22 +292,7 @@ app.use("*", async (c, next) => {
       });
     }
   }
-  bindTelemetryEnv(c.env, "crypto-pulse-backend");
-  const reqEmitter = createScopedTelemetryEmitter("crypto-pulse-backend", c.env);
-  return runWithTelemetryContext(
-    { environment: c.env?.ENVIRONMENT, emitter: reqEmitter },
-    async () => {
-      try {
-        await next();
-      } finally {
-        flushTelemetry((p) => {
-          try {
-            c.executionCtx.waitUntil(p);
-          } catch {}
-        }, reqEmitter);
-      }
-    }
-  );
+  return next();
 });
 
 const DB_STATUS_CACHE = new LruTtlCache<string, { status: string; message: string; tablesChecked: string[] }>(5, 60_000);
@@ -359,9 +391,11 @@ const PUBLIC_AUTH_PATHS = new Set([
 ]);
 
 api.use("*", async (c, next) => {
-  const incomingCorrId = c.req.header("x-correlation-id") || c.req.header("cf-ray") || crypto.randomUUID();
+  const incomingCorrId =
+    getTelemetryContext()?.traceId || resolveRequestTraceId(c.req.raw.headers);
   c.set("correlationId" as any, incomingCorrId);
   c.header("X-Correlation-Id", incomingCorrId);
+  c.header("X-Trace-Id", incomingCorrId);
   await next();
 });
 
@@ -404,6 +438,22 @@ api.use("*", async (c, next) => {
     }
   } catch (_err) {
     if (isHighStakes) {
+      emitBackendErrorSpan(
+        {
+          error: _err,
+          eventType: "HIGH_STAKES_AUTH_REVOCATION_CHECK_ERROR",
+          stage: 1,
+          component: "authRevocationMiddleware",
+          sourceFile: "backend/src/index.ts",
+          userId: payload?.sub,
+          statusCode: 503,
+          extraDetails: {
+            path: c.req.path,
+            method: c.req.method,
+          },
+        },
+        c.env
+      );
       c.status(503);
       return c.json({ error: "Authentication verification service temporarily unavailable. Operation locked for safety." });
     }
@@ -713,9 +763,38 @@ export default app;
 // Generic error handler
 app.onError((err, c) => {
   console.error(`${err}`);
-  if (err instanceof HTTPException) {
-    return err.getResponse();
+  const traceId = getTelemetryContext()?.traceId || resolveRequestTraceId(c.req.raw.headers);
+  const status = err instanceof HTTPException ? err.status : 500;
+  if (status >= 500) {
+    emitBackendErrorSpan(
+      {
+        error: err,
+        eventType: "UNHANDLED_WORKER_EXCEPTION",
+        stage: 1,
+        component: "app.onError",
+        sourceFile: "backend/src/index.ts",
+        statusCode: status,
+        extraDetails: {
+          path: c.req.path,
+          method: c.req.method,
+        },
+      },
+      c.env
+    );
   }
+  if (err instanceof HTTPException) {
+    const res = err.getResponse();
+    const headers = new Headers(res.headers);
+    if (!headers.has("X-Trace-Id")) headers.set("X-Trace-Id", traceId);
+    if (!headers.has("X-Correlation-Id")) headers.set("X-Correlation-Id", traceId);
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  }
+  c.header("X-Trace-Id", traceId);
+  c.header("X-Correlation-Id", traceId);
   c.status(500);
   return c.json({ error: "Internal Server Error", message: err.message });
 });

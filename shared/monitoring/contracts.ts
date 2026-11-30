@@ -26,7 +26,29 @@ export type TelemetryDeliveryMilestone =
   | 'D1_COMMITTED'
   | 'QUEUE_SEND_FAILED'
   | 'ROUTED_TO_DLQ'
-  | 'OVERFLOW_SHED';
+  | 'OVERFLOW_SHED'
+  | 'GRAFANA_OTLP_DELIVERED'
+  | 'GRAFANA_OTLP_FAILED';
+
+export type TelemetrySinkMode = 'grafana' | 'worker' | 'both';
+
+export type GrafanaOtlpProtocol = 'http/protobuf' | 'http/json';
+
+export type TelemetryDeliveryStatus =
+  | 'DELIVERED'
+  | 'STORED_FOR_FORWARDING'
+  | 'ACCEPTED_ASYNC'
+  | 'ACCEPTED_NO_SINK'
+  | 'PARTIAL_FAILURE'
+  | 'DELIVERY_FAILED';
+
+export type TelemetryDeliveryTarget =
+  | 'grafana_direct'
+  | 'monitoring_worker'
+  | 'monitoring_worker_fallback'
+  | 'async_background'
+  | 'partial'
+  | 'none';
 
 export const STAGE9_CONTRACT_VERSION = 1 as const;
 
@@ -137,6 +159,9 @@ export interface ProducerDeliveryStats {
   queueSendFailed: number;
   httpFallbackSucceeded: number;
   httpFallbackFailed: number;
+  grafanaDirectAttempted?: number;
+  grafanaDirectSucceeded?: number;
+  grafanaDirectFailed?: number;
   tier3ShedCount: number;
   overflowDropCount: number;
   lastEventCreatedAtMs: number | null;
