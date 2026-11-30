@@ -74,6 +74,7 @@ import { isTokenRevoked } from "./handlers/auth";
 import { chatWithKimiK3 } from "./services/kimi";
 import { LruTtlCache } from "./infrastructure/cache/LruTtlCache";
 import {
+  BackendProducerName,
   bindTelemetryEnv,
   checkStagingExchangeEnvironment,
   createScopedTelemetryEmitter,
@@ -84,6 +85,7 @@ import {
   runWithTelemetryContext,
   validateStagingIsolationEnv,
 } from "./infrastructure/monitoring/PipelineTelemetry";
+import { TelemetryQueueEnvelope, scrubSensitiveString } from "../../shared/monitoring";
 
 export interface Env {
   DB: D1Database;
@@ -113,13 +115,15 @@ export interface Env {
   MONITORING_SERVICE?: Fetcher;
   /** Shared secret for queue-free service-binding telemetry ingest (staging/monitoring only). */
   INTERNAL_INGEST_SECRET?: string;
-  /** Direct Grafana Cloud OTLP configuration (staging-only secrets/vars; unset in production). */
+  /** Direct Grafana Cloud OTLP configuration (built-in telemetry pipeline). */
   GRAFANA_OTLP_ENDPOINT?: string;
   GRAFANA_INSTANCE_ID?: string;
   GRAFANA_API_TOKEN?: string;
   GRAFANA_OTLP_PROTOCOL?: string;
   TELEMETRY_SINK_MODE?: string;
+  TELEMETRY_DEPLOYMENT_ENVIRONMENT?: string;
   TELEMETRY_FALLBACK_ON_ERROR?: string;
+  TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR?: string;
   DISABLE_MONITORING_TELEMETRY?: string;
 }
 
@@ -196,7 +200,7 @@ app.use("*", async (c, next) => {
   const waitUntil = getSafeExecutionWaitUntil(c);
   return runWithTelemetryContext(
     {
-      environment: c.env?.ENVIRONMENT,
+      // Keep infrastructure deployment environment separate from per-event trading session environment.
       traceId,
       emitter: reqEmitter,
       waitUntil,
@@ -758,8 +762,6 @@ adminApi.all("/monitor/v2/*", (c) => {
 
 app.route("/api/admin", adminApi);
 
-export default app;
-
 // Generic error handler
 app.onError((err, c) => {
   console.error(`${err}`);
@@ -807,6 +809,150 @@ app.notFound((c) => {
     message: `Endpoint '${c.req.path}' not found.`,
   });
 });
+
+// Named Hono app export preserved for unit tests using app.request(...)
+export { app };
+
+const ALLOWED_TELEMETRY_QUEUE_PRODUCERS: readonly BackendProducerName[] = [
+  "crypto-pulse-backend",
+  "trading-bot-do",
+  "public-market-coordinator",
+  "android-app",
+];
+
+const worker = {
+  fetch: app.fetch,
+  async queue(
+    batch: MessageBatch<TelemetryQueueEnvelope>,
+    env: Env,
+    _ctx?: ExecutionContext
+  ): Promise<void> {
+    for (const message of batch.messages) {
+      const exponentialDelay = Math.min(300, 2 ** Math.min(message.attempts, 8));
+      try {
+        const envelope = message.body as Partial<TelemetryQueueEnvelope> | null | undefined;
+        let malformedReason: string | null = null;
+        if (!envelope || typeof envelope !== "object") {
+          malformedReason = "missing_or_non_object_envelope";
+        } else if (!Array.isArray(envelope.events) || envelope.events.length === 0) {
+          malformedReason = "missing_or_empty_events";
+        } else if (!ALLOWED_TELEMETRY_QUEUE_PRODUCERS.includes(envelope.producer as BackendProducerName)) {
+          malformedReason = "disallowed_producer";
+        }
+
+        if (malformedReason) {
+          const safeProducer =
+            typeof envelope?.producer === "string"
+              ? scrubSensitiveString(envelope.producer).slice(0, 64)
+              : null;
+          // Scrubbed diagnostic only — never emit recursive telemetry from the queue consumer.
+          // Fast retry (delaySeconds: 0) routes malformed payloads promptly to the configured DLQ
+          // once max_retries is reached without silently discarding them via ack().
+          console.error(
+            "[TELEMETRY_QUEUE_MALFORMED_MESSAGE]",
+            JSON.stringify({
+              messageId: message.id,
+              attempts: message.attempts,
+              reason: malformedReason,
+              producer: safeProducer,
+              eventCount: Array.isArray(envelope?.events) ? envelope.events.length : 0,
+            })
+          );
+          message.retry({ delaySeconds: 0 });
+          continue;
+        }
+
+        const validEnvelope = envelope as TelemetryQueueEnvelope;
+        const producer = validEnvelope.producer as BackendProducerName;
+        // Disable all queue/HTTP fallback and self-diagnostics inside consumer to prevent recursion.
+        const emitter = createScopedTelemetryEmitter(
+          producer,
+          {
+            ...env,
+            TELEMETRY_SINK_MODE: "grafana",
+            TELEMETRY_FALLBACK_ON_ERROR: "false",
+            TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR: "false",
+            TELEMETRY_QUEUE: undefined,
+            MONITOR_INGEST_SERVICE: undefined,
+          },
+          { selfDiagnosticTracker: null, includeSelfDiagnostic: false }
+        );
+        const acceptedCount = validEnvelope.events.reduce(
+          (count, event) => count + (emitter.emit(event) ? 1 : 0),
+          0
+        );
+        if (acceptedCount !== validEnvelope.events.length) {
+          console.error(
+            "[TELEMETRY_QUEUE_MALFORMED_MESSAGE]",
+            JSON.stringify({
+              messageId: message.id,
+              attempts: message.attempts,
+              reason: "partial_event_sanitization_rejection",
+              producer,
+              eventCount: validEnvelope.events.length,
+              acceptedCount,
+            })
+          );
+          message.retry({ delaySeconds: 0 });
+          continue;
+        }
+
+        const result = await emitter.flushWithDetails();
+        if (result.failedEvents === 0 && result.deliveredEvents === validEnvelope.events.length) {
+          message.ack();
+          continue;
+        }
+
+        const safeError = result.lastError ? scrubSensitiveString(result.lastError).slice(0, 200) : null;
+        if (result.retryable === false) {
+          // Permanent Grafana 4xx / config failure: do not sleep exponential backoff or silently drop;
+          // retry immediately so Cloudflare Queues routes to DLQ cleanly after bounded max_retries.
+          console.error(
+            "[TELEMETRY_QUEUE_FORWARD_PERMANENT_FAILURE]",
+            JSON.stringify({
+              messageId: message.id,
+              attempts: message.attempts,
+              producer,
+              eventCount: validEnvelope.events.length,
+              deliveryStatus: result.deliveryStatus,
+              error: safeError,
+            })
+          );
+          message.retry({ delaySeconds: 0 });
+          continue;
+        }
+
+        console.error(
+          "[TELEMETRY_QUEUE_FORWARD_FAILED]",
+          JSON.stringify({
+            messageId: message.id,
+            attempts: message.attempts,
+            producer,
+            eventCount: validEnvelope.events.length,
+            deliveryStatus: result.deliveryStatus,
+            retryAfterSeconds: result.retryAfterSeconds ?? null,
+            error: safeError,
+          })
+        );
+        message.retry({
+          delaySeconds: result.retryAfterSeconds ?? exponentialDelay,
+        });
+      } catch (err: any) {
+        console.error(
+          "[TELEMETRY_QUEUE_CONSUMER_ERROR]",
+          JSON.stringify({
+            messageId: message.id,
+            attempts: message.attempts,
+            error: scrubSensitiveString(err?.message || "unexpected_queue_error").slice(0, 200),
+          })
+        );
+        message.retry({ delaySeconds: exponentialDelay });
+      }
+    }
+  },
+} satisfies ExportedHandler<Env, TelemetryQueueEnvelope>;
+
+export default worker;
 
 export { TradingBot } from "./trading-bot";
 export { PublicMarketDataCoordinator } from "./infrastructure/market-data/PublicMarketDataCoordinator";

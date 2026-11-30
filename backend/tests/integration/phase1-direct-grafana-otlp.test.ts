@@ -251,7 +251,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       expect(resAttrs.get('service.namespace')?.string_value).toBe('cryptopulse');
       expect(resAttrs.get('deployment.environment')?.string_value).toBe('demo');
       expect(resAttrs.get('deployment.environment.name')?.string_value).toBe('demo');
-      expect(resAttrs.get('service.instance.id')?.string_value).toBe('trading-bot-do');
+      expect(resAttrs.get('cryptopulse.producer')?.string_value).toBe('trading-bot-do');
 
       const scopeLogs = obj.resource_logs[0].scope_logs[0];
       expect(scopeLogs.scope.name).toBe('cryptopulse.monitoring.pipeline');
@@ -710,7 +710,8 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       const resAttrs = new Map<string, any>(
         decoded.resource_logs[0].resource.attributes.map((a: any) => [a.key, a.value])
       );
-      expect(resAttrs.get('service.instance.id')?.string_value).toBe('android-app');
+      expect(resAttrs.get('service.name')?.string_value).toBe('cryptopulse-android');
+      expect(resAttrs.get('cryptopulse.producer')?.string_value).toBe('android-app');
       const recAttrs = new Map<string, any>(
         decoded.resource_logs[0].scope_logs[0].log_records[0].attributes.map((a: any) => [a.key, a.value])
       );

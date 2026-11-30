@@ -21,6 +21,9 @@ import {
 import {
   createScopedTelemetryEmitter,
   fetchWithTraceContext,
+  getTelemetryContext,
+  resolveRequestTraceId,
+  sanitizeTraceId,
   validateStagingIsolationEnv,
 } from '../infrastructure/monitoring/PipelineTelemetry';
 import { PipelineTelemetryEvent, normalizeEnvironmentMode } from '../../../shared/monitoring';
@@ -517,7 +520,7 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
     // 1. Strict payload size limit (max 4KB legacy incident, 32KB bounded Stage 9 batch)
     const rawString = JSON.stringify(rawBody);
     const maxBytes = isStage9Batch ? STAGE9_MAX_BODY_BYTES : 4096;
-    if (rawString.length > maxBytes) {
+    if (new TextEncoder().encode(rawString).length > maxBytes) {
       return c.json(
         {
           error: 'Payload Too Large',
@@ -607,6 +610,7 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
         isClientReport ? 'android-app' : 'crypto-pulse-backend',
         c.env
       );
+      const requestTraceId = getTelemetryContext()?.traceId ?? resolveRequestTraceId(c.req.raw.headers);
       const acceptedIds: string[] = [];
 
       for (const rawItem of items) {
@@ -664,8 +668,26 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
           outputSummaryObj.errorMessage = item.errorMessage.slice(0, 300);
         }
 
+        const incomingTraceId =
+          typeof item.traceId === 'string' ? sanitizeTraceId(item.traceId.slice(0, 80)) : null;
+        const eventTraceId = incomingTraceId ?? requestTraceId;
+
         const emitted = emitter.emit({
+          eventId:
+            typeof item.eventId === 'string' && item.eventId.trim()
+              ? item.eventId.trim().slice(0, 100)
+              : typeof item.spanId === 'string' && item.spanId.trim()
+                ? `legacy:${item.spanId.trim().slice(0, 80)}`
+                : undefined,
           spanId: typeof item.spanId === 'string' && item.spanId.trim() ? item.spanId.trim().slice(0, 80) : undefined,
+          otelSpanId:
+            typeof item.otelSpanId === 'string' && item.otelSpanId.trim()
+              ? item.otelSpanId.trim().slice(0, 80)
+              : undefined,
+          parentSpanId:
+            typeof item.parentSpanId === 'string' && item.parentSpanId.trim()
+              ? item.parentSpanId.trim().slice(0, 80)
+              : undefined,
           contractVersion:
             typeof item.contractVersion === 'number' && Number.isFinite(item.contractVersion)
               ? Math.trunc(item.contractVersion)
@@ -673,12 +695,13 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
           journey,
           stage,
           tier: stage === 7 || stage >= 8 ? 'TIER_1' : 'TIER_2',
+          // Never fall back to infrastructure c.env.ENVIRONMENT; missing/invalid becomes 'unknown'.
           environment: normalizeEnvironmentMode(
-            (typeof item.environment === 'string' ? item.environment : undefined) ?? c.env.ENVIRONMENT
+            typeof item.environment === 'string' ? item.environment : undefined
           ),
           userId: verifiedUserId,
           botId: derivedBotId,
-          traceId: typeof item.traceId === 'string' ? item.traceId.slice(0, 80) : undefined,
+          traceId: eventTraceId,
           cycleId: typeof item.cycleId === 'string' ? item.cycleId.slice(0, 80) : undefined,
           alertId: typeof item.alertId === 'string' ? item.alertId.slice(0, 100) : undefined,
           orderId: typeof item.orderId === 'string' ? item.orderId.slice(0, 100) : undefined,

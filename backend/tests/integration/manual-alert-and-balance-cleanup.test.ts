@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Hono } from 'hono';
 import { sign } from 'hono/jwt';
 import BigNumber from 'bignumber.js';
-import app, { Env } from '../../src/index';
+import { app, Env } from '../../src/index';
 import { TradingBot, TradeAlert } from '../../src/trading-bot';
 import { handleGetTechnicalAnalysis } from '../../src/handlers/exchange';
 import { ExchangeManager } from '../../src/exchanges';

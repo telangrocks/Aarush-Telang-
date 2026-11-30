@@ -18,7 +18,6 @@ import {
 } from './grafana-otlp';
 import {
   generateSpanId,
-  normalizeEnvironmentMode,
   sanitizeTelemetryEvent,
   scrubSensitiveString,
 } from './sanitizer';
@@ -341,6 +340,8 @@ export interface TelemetryEmitterOptions {
    * Original `spanId` and `batchId` are preserved across retry and fallback for deduplication.
    */
   fallbackOnError?: boolean;
+  /** When direct Grafana OTLP fails with a retryable error, fall back to TELEMETRY_QUEUE with bounded retries if bound (default: false). */
+  queueFallbackOnError?: boolean;
   maxBufferSize?: number;
   maxBatchSize?: number;
   disabled?: boolean;
@@ -369,6 +370,9 @@ export interface TelemetryFlushResult {
   deliveryTarget: TelemetryDeliveryTarget;
   deliveryMilestone: TelemetryDeliveryMilestone;
   deliveryProtocol?: GrafanaOtlpProtocol;
+  retryAfterSeconds?: number;
+  /** True when at least one failed chunk encountered a retryable error; false for permanent 4xx/config failures or full success. */
+  retryable?: boolean;
   lastError: string | null;
 }
 
@@ -395,6 +399,7 @@ export class TelemetryEmitter {
   private grafanaOtlp: GrafanaOtlpConfig | null;
   private sinkMode: TelemetrySinkMode | undefined;
   private fallbackOnError: boolean;
+  private queueFallbackOnError: boolean;
   private readonly maxBufferSize: number;
   private readonly maxBatchSize: number;
   private readonly disabled: boolean;
@@ -424,6 +429,7 @@ export class TelemetryEmitter {
     this.grafanaOtlp = options.grafanaOtlp ?? null;
     this.sinkMode = options.sinkMode;
     this.fallbackOnError = options.fallbackOnError !== false;
+    this.queueFallbackOnError = options.queueFallbackOnError === true;
     this.maxBufferSize = options.maxBufferSize ?? 100;
     this.maxBatchSize = options.maxBatchSize ?? 25;
     this.disabled = options.disabled === true;
@@ -444,7 +450,8 @@ export class TelemetryEmitter {
     httpIngestSecret?: string | null,
     grafanaOtlp?: GrafanaOtlpConfig | null,
     sinkMode?: TelemetrySinkMode,
-    fallbackOnError?: boolean
+    fallbackOnError?: boolean,
+    queueFallbackOnError?: boolean
   ): void {
     if (queue !== undefined) this.queue = queue;
     if (httpFallback !== undefined) this.httpFallback = httpFallback;
@@ -452,6 +459,7 @@ export class TelemetryEmitter {
     if (grafanaOtlp !== undefined) this.grafanaOtlp = grafanaOtlp;
     if (sinkMode !== undefined) this.sinkMode = sinkMode;
     if (fallbackOnError !== undefined) this.fallbackOnError = fallbackOnError;
+    if (queueFallbackOnError !== undefined) this.queueFallbackOnError = queueFallbackOnError;
   }
 
   public nextSeq(): number {
@@ -608,7 +616,8 @@ export class TelemetryEmitter {
       eventType: 'TELEMETRY_SELF_DIAGNOSTIC',
       status: 'WARN',
       severity: 'WARNING',
-      environment: normalizeEnvironmentMode(this.grafanaOtlp?.environment),
+      // Infrastructure self-diagnostic span: never inherit trading session environment from deployment config.
+      environment: 'unknown',
       stageSeq: this.nextSeq(),
       emittedAtMs: attemptTs,
       deliveryMilestone: 'QUEUE_SEND_ATTEMPTED',
@@ -993,8 +1002,11 @@ export class TelemetryEmitter {
     let asyncAcceptedEvents = 0;
     let failedEvents = 0;
     let usedFallback = false;
+    let usedQueueFallback = false;
     let attemptedGrafana = false;
+    let hasRetryableFailure = false;
     let deliveryProtocol: GrafanaOtlpProtocol | undefined;
+    let retryAfterSeconds: number | undefined;
     let lastError: string | null = null;
 
     for (let i = 0; i < drained.length; i += this.maxBatchSize) {
@@ -1007,6 +1019,7 @@ export class TelemetryEmitter {
           this.requeueUnprocessed(remaining);
           this.selfDiagnosticTracker?.recordDeadlineRequeue(remaining.length, 'flush_deadline_exceeded');
           failedEvents += remaining.length;
+          hasRetryableFailure = true;
           lastError = 'flush_deadline_exceeded';
           this.stats.lastError = lastError;
           break;
@@ -1107,6 +1120,9 @@ export class TelemetryEmitter {
 
           const gRes = await forwardToGrafana(envelope, this.grafanaOtlp, grafanaTimeoutMs);
           deliveryProtocol = gRes.protocol;
+          if (gRes.retryAfterSeconds !== undefined) {
+            retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, gRes.retryAfterSeconds);
+          }
 
           if (gRes.ok && !gRes.skipped) {
             this.stats.grafanaDirectSucceeded = (this.stats.grafanaDirectSucceeded ?? 0) + chunk.length;
@@ -1130,8 +1146,35 @@ export class TelemetryEmitter {
           // Direct Grafana OTLP failed
           this.stats.grafanaDirectFailed = (this.stats.grafanaDirectFailed ?? 0) + chunk.length;
           const gErr = gRes.error || 'grafana_otlp_failed';
+          const isRetryableError = gRes.retryable !== false;
           this.stats.lastError = gErr;
           lastError = gErr;
+
+          // Durable queue fallback on retryable Grafana failures only (network/timeout/408/429/5xx).
+          // Permanent 4xx errors (400/401/403/413/415) must NOT flood the queue or retry indefinitely.
+          if (isRetryableError && this.queueFallbackOnError && this.queue) {
+            const queuedEnvelope: TelemetryQueueEnvelope = {
+              ...envelope,
+              events: envelope.events.map((event) => ({
+                ...event,
+                deliveryMilestone: 'QUEUE_ACCEPTED' as const,
+              })),
+            };
+            const queueResult = await this.trySendQueueWithRetry(
+              queuedEnvelope,
+              flushDeadlineAtMs - Date.now()
+            );
+            if (queueResult.ok) {
+              this.stats.queueAccepted += chunk.length;
+              this.stats.lastQueueAcceptedAtMs = Date.now();
+              storedEvents += chunk.length;
+              sentEvents += chunk.length;
+              usedQueueFallback = true;
+              settleDiagConfirmed();
+              continue;
+            }
+            lastError = `${gErr}; queue_fallback_failed: ${queueResult.error || 'queue_send_failed'}`;
+          }
 
           // Error-only fallback to Monitoring Worker (at-least-once; requires confirmed durable D1 commit)
           if ((effectiveMode === 'both' || this.fallbackOnError) && this.httpFallback) {
@@ -1166,6 +1209,9 @@ export class TelemetryEmitter {
           }
 
           failedEvents += chunk.length;
+          if (isRetryableError) {
+            hasRetryableFailure = true;
+          }
           settleDiagFailed(lastError);
           this.selfDiagnosticTracker?.recordDeliveryFailure(chunk.length, lastError);
           continue;
@@ -1209,6 +1255,7 @@ export class TelemetryEmitter {
         }
 
         failedEvents += chunk.length;
+        hasRetryableFailure = true;
         if (this.queue) this.stats.queueSendFailed += chunk.length;
         if (this.httpFallback) this.stats.httpFallbackFailed += chunk.length;
         lastError = fbRes.error || this.stats.lastError;
@@ -1239,7 +1286,11 @@ export class TelemetryEmitter {
       deliveryMilestone = 'GRAFANA_OTLP_DELIVERED';
     } else if (storedEvents > 0 && asyncAcceptedEvents === 0 && deliveredEvents + storedEvents === drained.length) {
       deliveryStatus = 'STORED_FOR_FORWARDING';
-      deliveryTarget = usedFallback ? 'monitoring_worker_fallback' : 'monitoring_worker';
+      deliveryTarget = usedQueueFallback
+        ? 'cloudflare_queue'
+        : usedFallback
+          ? 'monitoring_worker_fallback'
+          : 'monitoring_worker';
       deliveryMilestone = 'QUEUE_ACCEPTED';
     } else if (asyncAcceptedEvents > 0) {
       deliveryStatus = 'ACCEPTED_ASYNC';
@@ -1260,6 +1311,8 @@ export class TelemetryEmitter {
       deliveryTarget,
       deliveryMilestone,
       deliveryProtocol,
+      retryAfterSeconds,
+      retryable: failedEvents > 0 ? hasRetryableFailure : false,
       lastError: lastError ? scrubSensitiveString(lastError).slice(0, 200) : null,
     };
   }
@@ -1270,9 +1323,34 @@ export class TelemetryEmitter {
       await this.queue.send(envelope);
       return true;
     } catch (err: any) {
-      this.stats.lastError = err?.message || 'queue_send_failed';
+      this.stats.lastError = scrubSensitiveString(err?.message || 'queue_send_failed').slice(0, 200);
       return false;
     }
+  }
+
+  private async trySendQueueWithRetry(
+    envelope: TelemetryQueueEnvelope,
+    budgetMs: number
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.queue) return { ok: false, error: 'queue_unbound' };
+    let lastErr = 'queue_send_failed';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await this.queue.send(envelope);
+        return { ok: true };
+      } catch (err: any) {
+        lastErr = scrubSensitiveString(err?.message || 'queue_send_failed').slice(0, 120);
+        if (attempt === 2) break;
+        const delayMs = 100 * 2 ** attempt;
+        if (budgetMs - delayMs < 250) break;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        budgetMs -= delayMs;
+      }
+    }
+    // Increment failed event counter exactly once after all retry attempts are exhausted
+    this.stats.queueSendFailed += envelope.events.length;
+    this.stats.lastError = lastErr;
+    return { ok: false, error: lastErr };
   }
 
   /**

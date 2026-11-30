@@ -4,7 +4,11 @@ import {
   SpanSeverity,
   TelemetryQueueEnvelope,
 } from './contracts';
-import { scrubSensitiveString } from './sanitizer';
+import {
+  normalizeOtelSpanId,
+  normalizeOtelTraceId,
+  scrubSensitiveString,
+} from './sanitizer';
 
 export interface GrafanaOtlpConfig {
   endpoint?: string | null;
@@ -25,6 +29,9 @@ export interface GrafanaDeliveryResult {
   protocol: GrafanaOtlpProtocol;
   skipped?: boolean;
   statusCode?: number;
+  retryAfterSeconds?: number;
+  /** True for transient network/timeout/408/429/5xx failures; false for permanent 4xx/config errors or success. */
+  retryable?: boolean;
   error?: string;
 }
 
@@ -247,18 +254,20 @@ export function buildOtlpLogsPayload(
   producer?: string,
   batchId?: string
 ): OtlpLogsPayload {
-  const environment = (config?.environment || '').trim() || 'demo';
+  // Missing/blank deployment environment must never silently default to 'demo'.
+  const environment = (config?.environment || '').trim() || 'unknown';
   const observedTimeNano = msToUnixNanoString(Date.now());
+  const isAndroidProducer = producer === 'android-app';
 
   const resourceAttributes: OtlpKeyValue[] = [
-    { key: 'service.name', value: { stringValue: 'cryptopulse-backend' } },
+    { key: 'service.name', value: { stringValue: isAndroidProducer ? 'cryptopulse-android' : 'cryptopulse-backend' } },
     { key: 'service.namespace', value: { stringValue: 'cryptopulse' } },
     { key: 'deployment.environment', value: { stringValue: environment } },
     { key: 'deployment.environment.name', value: { stringValue: environment } },
   ];
   if (producer) {
     resourceAttributes.push({
-      key: 'service.instance.id',
+      key: 'cryptopulse.producer',
       value: { stringValue: scrubSensitiveString(producer).slice(0, 120) },
     });
   }
@@ -284,6 +293,7 @@ export function buildOtlpLogsPayload(
     };
 
     addStr('event.type', ev.eventType);
+    addStr('cryptopulse.event_id', ev.eventId);
     addInt('stage', ev.stage);
     addStr('journey', ev.journey);
     addStr('status', ev.status);
@@ -291,6 +301,8 @@ export function buildOtlpLogsPayload(
     addStr('tier', ev.tier);
     addStr('component', ev.component);
     addStr('span.id', ev.spanId);
+    addStr('otel.span_id', ev.otelSpanId);
+    addStr('parent.span.id', ev.parentSpanId);
     addStr('span.group_id', ev.spanGroupId);
     addStr('batch.id', batchId);
     addInt('stage_seq', ev.stageSeq);
@@ -336,11 +348,13 @@ export function buildOtlpLogsPayload(
       attributes,
     };
 
-    if (ev.traceId && /^[0-9a-fA-F]{32}$/.test(ev.traceId)) {
-      logRecord.traceId = ev.traceId.toLowerCase();
+    const traceId = normalizeOtelTraceId(ev.traceId);
+    if (traceId) {
+      logRecord.traceId = traceId;
     }
-    if (ev.spanId && /^[0-9a-fA-F]{16}$/.test(ev.spanId)) {
-      logRecord.spanId = ev.spanId.toLowerCase();
+    const spanId = normalizeOtelSpanId(ev.otelSpanId) ?? normalizeOtelSpanId(ev.spanId);
+    if (spanId) {
+      logRecord.spanId = spanId;
     }
 
     return logRecord;
@@ -616,6 +630,22 @@ async function readErrorTextAndCleanup(res: Response): Promise<string> {
   }
 }
 
+export function isRetryableGrafanaStatus(status?: number): boolean {
+  if (typeof status !== 'number' || !Number.isFinite(status)) return true;
+  return status === 408 || status === 429 || status >= 500;
+}
+
+export function parseRetryAfterSeconds(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const asSeconds = Number(value.trim());
+  if (Number.isFinite(asSeconds) && asSeconds >= 0) {
+    return Math.max(1, Math.min(300, Math.ceil(asSeconds)));
+  }
+  const asDate = Date.parse(value);
+  if (!Number.isFinite(asDate)) return undefined;
+  return Math.max(1, Math.min(300, Math.ceil((asDate - Date.now()) / 1000)));
+}
+
 /**
  * Forwards a telemetry envelope directly to Grafana Cloud OTLP Gateway using Workers-native fetch().
  *
@@ -639,7 +669,7 @@ export async function forwardToGrafana(
   const protocol = resolveGrafanaOtlpProtocol(config?.protocol);
   const rawEvents = Array.isArray(envelope?.events) ? envelope.events : [];
   if (rawEvents.length === 0) {
-    return { ok: true, delivered: 0, failed: 0, durationMs: 0, protocol, skipped: true };
+    return { ok: true, delivered: 0, failed: 0, durationMs: 0, protocol, skipped: true, retryable: false };
   }
 
   const configError = getGrafanaOtlpConfigError(config);
@@ -654,6 +684,7 @@ export async function forwardToGrafana(
       durationMs: Date.now() - startMs,
       protocol,
       skipped: true,
+      retryable: false,
       error: configError || 'Incomplete Grafana OTLP configuration',
     };
   }
@@ -715,11 +746,12 @@ export async function forwardToGrafana(
         durationMs: Date.now() - startMs,
         protocol,
         statusCode: response.status,
+        retryable: false,
       };
     }
 
-    // Retry at most once total on 5xx or 429 only; non-retryable 4xx (400/401/403/415) return immediately
-    if (!alreadyRetried && (response.status >= 500 || response.status === 429)) {
+    // Retry at most once total on 408/429/5xx only; permanent 4xx (400/401/403/413/415) return immediately
+    if (!alreadyRetried && isRetryableGrafanaStatus(response.status)) {
       await cancelResponseBody(response);
       await new Promise((res) => setTimeout(res, retryDelayMs));
       const retryResponse = await sendOnce();
@@ -732,6 +764,7 @@ export async function forwardToGrafana(
           durationMs: Date.now() - startMs,
           protocol,
           statusCode: retryResponse.status,
+          retryable: false,
         };
       }
       const errText = await readErrorTextAndCleanup(retryResponse);
@@ -742,6 +775,8 @@ export async function forwardToGrafana(
         durationMs: Date.now() - startMs,
         protocol,
         statusCode: retryResponse.status,
+        retryAfterSeconds: parseRetryAfterSeconds(retryResponse.headers.get('Retry-After')),
+        retryable: isRetryableGrafanaStatus(retryResponse.status),
         error: `Grafana OTLP HTTP ${retryResponse.status}: ${scrubSensitiveString(errText).slice(0, 200)}`,
       };
     }
@@ -754,6 +789,8 @@ export async function forwardToGrafana(
       durationMs: Date.now() - startMs,
       protocol,
       statusCode: response.status,
+      retryAfterSeconds: parseRetryAfterSeconds(response.headers.get('Retry-After')),
+      retryable: isRetryableGrafanaStatus(response.status),
       error: `Grafana OTLP HTTP ${response.status}: ${scrubSensitiveString(errText).slice(0, 200)}`,
     };
   } catch (err: any) {
@@ -763,6 +800,7 @@ export async function forwardToGrafana(
       failed: rawEvents.length,
       durationMs: Date.now() - startMs,
       protocol,
+      retryable: true,
       error: scrubSensitiveString(err?.message || 'Network error').slice(0, 200),
     };
   }

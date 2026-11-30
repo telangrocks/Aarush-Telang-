@@ -56,7 +56,7 @@ export interface ScopedTelemetryEmitterOptions {
 
 export type StageSpanInput = Omit<
   Partial<PipelineTelemetryEvent>,
-  'schemaVersion' | 'journey' | 'stage' | 'eventType' | 'status' | 'component' | 'message'
+  'schemaVersion' | 'journey' | 'stage' | 'eventType' | 'status' | 'component' | 'message' | 'environment'
 > & {
   stage: PipelineStage;
   eventType: string;
@@ -66,6 +66,8 @@ export type StageSpanInput = Omit<
   journey?: PipelineJourney;
   tier?: TelemetryTier;
   severity?: SpanSeverity;
+  /** Accepts canonical EnvironmentMode or raw/legacy exchange environment string; normalized in emitStageSpan(). */
+  environment?: string | null;
 };
 
 export interface TelemetryBindingEnv {
@@ -77,7 +79,9 @@ export interface TelemetryBindingEnv {
   GRAFANA_API_TOKEN?: unknown;
   GRAFANA_OTLP_PROTOCOL?: unknown;
   TELEMETRY_SINK_MODE?: unknown;
+  TELEMETRY_DEPLOYMENT_ENVIRONMENT?: unknown;
   TELEMETRY_FALLBACK_ON_ERROR?: unknown;
+  TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR?: unknown;
   ENVIRONMENT?: string;
   DISABLE_MONITORING_TELEMETRY?: string;
 }
@@ -228,7 +232,10 @@ function readGrafanaOtlpConfig(env?: TelemetryBindingEnv | null): GrafanaOtlpCon
     instanceId: instanceId || null,
     apiToken: apiToken || null,
     protocol: protocol || undefined,
-    environment: env.ENVIRONMENT,
+    environment:
+      (typeof env.TELEMETRY_DEPLOYMENT_ENVIRONMENT === 'string'
+        ? env.TELEMETRY_DEPLOYMENT_ENVIRONMENT.trim()
+        : '') || env.ENVIRONMENT,
   };
 }
 
@@ -246,6 +253,10 @@ function readFallbackOnError(env?: TelemetryBindingEnv | null): boolean | undefi
   if (raw === 'false' || raw === '0') return false;
   if (raw === 'true' || raw === '1') return true;
   return undefined;
+}
+
+function readQueueFallbackOnGrafanaError(env?: TelemetryBindingEnv | null): boolean {
+  return String(env?.TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR ?? '').trim().toLowerCase() === 'true';
 }
 
 function getOrCreateFallbackEmitter(producer: BackendProducerName): TelemetryEmitter {
@@ -315,6 +326,7 @@ export function createScopedTelemetryEmitter(
     grafanaOtlp: readGrafanaOtlpConfig(env),
     sinkMode: readTelemetrySinkMode(env),
     fallbackOnError: readFallbackOnError(env),
+    queueFallbackOnError: readQueueFallbackOnGrafanaError(env),
     maxBufferSize: 200,
     maxBatchSize: 50,
     disabled: false,
@@ -419,9 +431,11 @@ export function emitStageSpan(
     if (emitter.isDisabled()) {
       return null;
     }
+    // Keep infrastructure deployment environment separate from per-event trading session environment:
+    // never fall back to overrideEnv.ENVIRONMENT (e.g. "production"). Missing/invalid becomes "unknown".
     const resolvedEnv = input.environment
-      ? input.environment
-      : normalizeEnvironmentMode(ctx?.environment ?? overrideEnv?.ENVIRONMENT);
+      ? normalizeEnvironmentMode(input.environment)
+      : normalizeEnvironmentMode(ctx?.environment);
 
     return emitter.emit({
       ...input,

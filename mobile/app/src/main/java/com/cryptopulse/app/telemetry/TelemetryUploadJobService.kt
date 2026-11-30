@@ -50,20 +50,57 @@ class TelemetryUploadJobService : JobService() {
         serviceScope.cancel()
     }
 
+    internal data class JobScheduleSpec(
+        val jobId: Int,
+        val requiredNetworkType: Int,
+        val minLatencyMs: Long,
+        val initialBackoffMs: Long,
+        val backoffPolicy: Int,
+        val overrideDeadlineMs: Long? = null
+    )
+
     companion object {
-        private const val JOB_ID = 9091
+        internal const val JOB_ID = 9091
+
+        internal fun createScheduleSpec(
+            minLatencyMs: Long = 1_500L,
+            initialBackoffMs: Long = 15_000L
+        ): JobScheduleSpec = JobScheduleSpec(
+            jobId = JOB_ID,
+            requiredNetworkType = JobInfo.NETWORK_TYPE_ANY,
+            minLatencyMs = minLatencyMs.coerceAtLeast(0L),
+            initialBackoffMs = initialBackoffMs.coerceAtLeast(10_000L),
+            backoffPolicy = JobInfo.BACKOFF_POLICY_EXPONENTIAL,
+            overrideDeadlineMs = null
+        )
+
+        internal fun scheduleIfNotPending(
+            hasPendingJob: () -> Boolean,
+            minLatencyMs: Long = 1_500L,
+            initialBackoffMs: Long = 15_000L,
+            enqueue: (JobScheduleSpec) -> Unit
+        ): Boolean {
+            if (hasPendingJob()) return false
+            enqueue(createScheduleSpec(minLatencyMs, initialBackoffMs))
+            return true
+        }
 
         fun schedule(context: Context, minLatencyMs: Long = 1_500L, initialBackoffMs: Long = 15_000L) {
             try {
                 val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
-                val component = ComponentName(context, TelemetryUploadJobService::class.java)
-                val info = JobInfo.Builder(JOB_ID, component)
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setMinimumLatency(minLatencyMs.coerceAtLeast(0L))
-                    .setOverrideDeadline((minLatencyMs + 120_000L).coerceAtLeast(15_000L))
-                    .setBackoffCriteria(initialBackoffMs.coerceAtLeast(10_000L), JobInfo.BACKOFF_POLICY_EXPONENTIAL)
-                    .build()
-                scheduler.schedule(info)
+                scheduleIfNotPending(
+                    hasPendingJob = { scheduler.getPendingJob(JOB_ID) != null },
+                    minLatencyMs = minLatencyMs,
+                    initialBackoffMs = initialBackoffMs
+                ) { spec ->
+                    val component = ComponentName(context, TelemetryUploadJobService::class.java)
+                    val info = JobInfo.Builder(spec.jobId, component)
+                        .setRequiredNetworkType(spec.requiredNetworkType)
+                        .setMinimumLatency(spec.minLatencyMs)
+                        .setBackoffCriteria(spec.initialBackoffMs, spec.backoffPolicy)
+                        .build()
+                    scheduler.schedule(info)
+                }
             } catch (_: Throwable) {
                 // Strictly fail-open: never impact foreground app startup or alert UX
             }

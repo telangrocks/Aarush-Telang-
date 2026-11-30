@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import app from "../../src/index";
+import { app } from "../../src/index";
 import { handleMockTrade } from "../../src/handlers/exchange";
 
 describe("CP-004: Production Mock-Trade Hardening Guard", () => {

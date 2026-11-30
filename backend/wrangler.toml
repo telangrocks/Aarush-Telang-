@@ -57,19 +57,26 @@ crons = []
 [vars]
 ENVIRONMENT = "production"
 SIGNAL_MANAGER_MODE = "SHADOW"
+TELEMETRY_SINK_MODE = "grafana"
+GRAFANA_OTLP_PROTOCOL = "http/protobuf"
+TELEMETRY_DEPLOYMENT_ENVIRONMENT = "production"
+TELEMETRY_FALLBACK_ON_ERROR = "false"
+TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR = "true"
 
-# Monitoring integration (Cloudflare Free plan, QUEUE-FREE):
-# telemetry is delivered best-effort via the MONITOR_INGEST_SERVICE service binding inside
-# ctx.waitUntil(); no Cloudflare Queues are used. Bindings below are fail-open (trading never
-# depends on them). Production monitoring bindings stay disabled until a production monitoring
-# worker is deliberately provisioned; only [env.staging] is wired today.
-# [[services]]
-# binding = "MONITOR_INGEST_SERVICE"
-# service = "cryptopulse-monitoring-worker"
-#
-# [[services]]
-# binding = "MONITORING_SERVICE"
-# service = "cryptopulse-monitoring-worker"
+# Built-in Grafana OTLP telemetry pipeline with already-bound Cloudflare Queue fallback.
+# Direct OTLP/HTTP protobuf delivery is primary; retryable failures fall back to
+# TELEMETRY_QUEUE and are replayed by this Worker's queue() consumer with DLQ protection.
+# All telemetry paths are strictly fail-open (trading never depends on telemetry).
+[[queues.producers]]
+binding = "TELEMETRY_QUEUE"
+queue = "cryptopulse-telemetry-production"
+
+[[queues.consumers]]
+queue = "cryptopulse-telemetry-production"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+dead_letter_queue = "cryptopulse-telemetry-production-dlq"
 
 # ---------------------------------------------------------------------------
 # ISOLATED STAGING (Cloudflare Free plan only). Never shares production D1, DO state or secrets.

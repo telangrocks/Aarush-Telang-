@@ -2619,7 +2619,7 @@ export class TradingBot {
             environment:
               normalizeEnvironment(this.runtimeState.approvedCandidateRecord?.environment) ||
               normalizeEnvironment(this.cachedCredentials?.environment) ||
-              this.env.ENVIRONMENT,
+              undefined,
             userId: this.runtimeState.userId,
             botId: this.state?.id?.toString?.(),
             cycleId: `exec_${Date.now()}`,
@@ -5711,7 +5711,6 @@ export class TradingBot {
             environment:
               normalizeEnvironment(this.runtimeState.approvedCandidateRecord?.environment) ||
               normalizeEnvironment(this.cachedCredentials?.environment) ||
-              this.env.ENVIRONMENT ||
               'unknown',
             monitoredSymbolsCount: Array.isArray(this.runtimeState.monitoredSymbols)
               ? this.runtimeState.monitoredSymbols.length
@@ -7380,7 +7379,7 @@ export class TradingBot {
               environment:
                 normalizeEnvironment(storedApproval?.environment) ||
                 normalizeEnvironment(this.cachedCredentials?.environment) ||
-                this.env.ENVIRONMENT,
+                undefined,
               userId,
               botId: this.state?.id?.toString?.(),
               cycleId,

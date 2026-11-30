@@ -6,8 +6,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -25,12 +28,16 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object AndroidStage9Observer {
 
+    private const val COLD_START_ENV_TIMEOUT_MS = 1_500L
+
     private val stageSeq = AtomicLong(0L)
     private val consecutiveFailures = AtomicInteger(0)
     private val nextAllowedUploadAtMs = AtomicLong(0L)
     private val flushInFlight = AtomicBoolean(false)
     private val telemetryFailureRecorded = AtomicBoolean(false)
     private val recordedPopupAlertIds = java.util.Collections.synchronizedSet(java.util.LinkedHashSet<String>())
+    private val coldStartEmitQueue = ConcurrentLinkedQueue<Stage9TelemetryEvent>()
+    private val asyncEmitDrainInFlight = AtomicBoolean(false)
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -44,15 +51,33 @@ object AndroidStage9Observer {
     private var client: AndroidTelemetryClient? = null
 
     @Volatile
+    private var environmentProvider: (() -> String?)? = null
+
+    @Volatile
+    private var suspendEnvironmentProvider: (suspend () -> String?)? = null
+
+    @Volatile
     internal var testEventListener: ((Stage9TelemetryEvent) -> Unit)? = null
 
     @Volatile
     internal var clockMs: () -> Long = { System.currentTimeMillis() }
 
-    fun init(context: Context, okHttpClient: OkHttpClient, tokenManager: TokenManager) {
+    fun init(
+        context: Context,
+        okHttpClient: OkHttpClient,
+        tokenManager: TokenManager,
+        environmentProvider: (() -> String?)? = null,
+        suspendEnvironmentProvider: (suspend () -> String?)? = null
+    ) {
         try {
             val safeContext = context.applicationContext ?: context
             appContext = safeContext
+            if (environmentProvider != null) {
+                this.environmentProvider = environmentProvider
+            }
+            if (suspendEnvironmentProvider != null) {
+                this.suspendEnvironmentProvider = suspendEnvironmentProvider
+            }
             if (queueStore == null) {
                 queueStore = AndroidTelemetryQueueStore(
                     queueFile = File(safeContext.filesDir, AndroidTelemetryQueueStore.QUEUE_FILENAME)
@@ -77,11 +102,15 @@ object AndroidStage9Observer {
     internal fun configureForTest(
         store: AndroidTelemetryQueueStore? = null,
         telemetryClient: AndroidTelemetryClient? = null,
-        listener: ((Stage9TelemetryEvent) -> Unit)? = null
+        listener: ((Stage9TelemetryEvent) -> Unit)? = null,
+        environmentProvider: (() -> String?)? = null,
+        suspendEnvironmentProvider: (suspend () -> String?)? = null
     ) {
         appContext = null
         queueStore = store
         client = telemetryClient
+        this.environmentProvider = environmentProvider
+        this.suspendEnvironmentProvider = suspendEnvironmentProvider
         testEventListener = listener
         stageSeq.set(0L)
         consecutiveFailures.set(0)
@@ -89,11 +118,50 @@ object AndroidStage9Observer {
         flushInFlight.set(false)
         telemetryFailureRecorded.set(false)
         recordedPopupAlertIds.clear()
+        coldStartEmitQueue.clear()
+        asyncEmitDrainInFlight.set(false)
         clockMs = { System.currentTimeMillis() }
     }
 
     internal fun resetForTest() {
-        configureForTest(store = null, telemetryClient = null, listener = null)
+        configureForTest(
+            store = null,
+            telemetryClient = null,
+            listener = null,
+            environmentProvider = null,
+            suspendEnvironmentProvider = null
+        )
+    }
+
+    internal fun resolveCachedEnvironmentOrNull(): String? {
+        return try {
+            environmentProvider?.invoke()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal suspend fun resolveSessionEnvironmentSuspend(): String {
+        val cached = resolveCachedEnvironmentOrNull()
+        if (cached != null) {
+            return Stage9Json.normalizeSessionEnvironment(cached)
+        }
+        val asyncProvider = suspendEnvironmentProvider ?: return "unknown"
+        val resolved = try {
+            withTimeoutOrNull(COLD_START_ENV_TIMEOUT_MS) {
+                asyncProvider.invoke()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        return Stage9Json.normalizeSessionEnvironment(resolved)
+    }
+
+    internal suspend fun awaitPendingEmissionsForTest(timeoutMs: Long = 3_000L) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while ((!coldStartEmitQueue.isEmpty() || asyncEmitDrainInFlight.get()) && System.currentTimeMillis() < deadline) {
+            yield()
+        }
     }
 
     fun pendingCount(): Int = try {
@@ -357,9 +425,49 @@ object AndroidStage9Observer {
 
     private fun emit(event: Stage9TelemetryEvent) {
         try {
-            testEventListener?.invoke(event)
+            val cached = if (event.environment != null) event.environment else resolveCachedEnvironmentOrNull()
+            val mustDeferForColdStart = cached == null && suspendEnvironmentProvider != null
+            if (mustDeferForColdStart || !coldStartEmitQueue.isEmpty() || asyncEmitDrainInFlight.get()) {
+                // Non-blocking, strictly FIFO cold-start path: resolves local session env on Dispatchers.IO
+                // without ever blocking the main thread or making exchange API calls.
+                coldStartEmitQueue.add(event)
+                scheduleAsyncEmitDrain()
+                return
+            }
+            enqueueEnrichedEvent(
+                event.copy(environment = Stage9Json.normalizeSessionEnvironment(cached))
+            )
+        } catch (_: Throwable) {
+            // Strictly fail-open
+        }
+    }
+
+    private fun scheduleAsyncEmitDrain() {
+        if (!asyncEmitDrainInFlight.compareAndSet(false, true)) return
+        ioScope.launch {
+            try {
+                while (true) {
+                    val next = coldStartEmitQueue.poll() ?: break
+                    val env = next.environment?.let { Stage9Json.normalizeSessionEnvironment(it) }
+                        ?: resolveSessionEnvironmentSuspend()
+                    enqueueEnrichedEvent(next.copy(environment = env))
+                }
+            } catch (_: Throwable) {
+                // Strictly fail-open
+            } finally {
+                asyncEmitDrainInFlight.set(false)
+                if (!coldStartEmitQueue.isEmpty()) {
+                    scheduleAsyncEmitDrain()
+                }
+            }
+        }
+    }
+
+    private fun enqueueEnrichedEvent(enriched: Stage9TelemetryEvent) {
+        try {
+            testEventListener?.invoke(enriched)
             val store = queueStore ?: return
-            if (!store.enqueue(event)) return
+            if (!store.enqueue(enriched)) return
             triggerAsyncFlush()
             appContext?.let { ctx ->
                 TelemetryUploadJobService.schedule(ctx, minLatencyMs = 2_000L)
@@ -441,6 +549,7 @@ object AndroidStage9Observer {
                                 eventType = Stage9TelemetryEvent.EventType.TELEMETRY_FAILED,
                                 status = "WARN",
                                 severity = "WARNING",
+                                environment = resolveSessionEnvironmentSuspend(),
                                 component = "AndroidTelemetryClient",
                                 message = "Stage 9 upload transiently failing (${outcome.reason}); backoff=${backoffMs}ms",
                                 errorCode = outcome.httpCode?.let { "HTTP_$it" } ?: "NETWORK_ERROR",

@@ -16,7 +16,7 @@ export type SpanStatus = 'PASS' | 'WARN' | 'FAIL' | 'SKIPPED' | 'UNKNOWN';
 
 export type SpanSeverity = 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL';
 
-export type EnvironmentMode = 'mainnet' | 'testnet' | 'demo' | 'unknown';
+export type EnvironmentMode = 'realnet' | 'demo' | 'unknown';
 
 export type TelemetryDeliveryMilestone =
   | 'EVENT_CREATED'
@@ -44,6 +44,7 @@ export type TelemetryDeliveryStatus =
 
 export type TelemetryDeliveryTarget =
   | 'grafana_direct'
+  | 'cloudflare_queue'
   | 'monitoring_worker'
   | 'monitoring_worker_fallback'
   | 'async_background'
@@ -103,7 +104,10 @@ export type AndroidHeadsUpState = (typeof ANDROID_HEADSUP_STATES)[keyof typeof A
 export interface PipelineTelemetryEvent {
   schemaVersion: 2;
   contractVersion?: number;
+  eventId?: string;
   spanId: string;
+  otelSpanId?: string;
+  parentSpanId?: string;
   spanGroupId?: string;
   attemptNumber?: number;
 
@@ -172,7 +176,7 @@ export interface ProducerDeliveryStats {
 
 export interface TelemetryQueueEnvelope {
   batchId: string;
-  producer: 'crypto-pulse-backend' | 'trading-bot-do' | 'public-market-coordinator' | 'android-client' | 'tail-worker' | string;
+  producer: 'crypto-pulse-backend' | 'trading-bot-do' | 'public-market-coordinator' | 'android-app' | 'android-client' | 'tail-worker' | string;
   producedAtMs: number;
   producerStats?: Partial<ProducerDeliveryStats>;
   events: PipelineTelemetryEvent[];
