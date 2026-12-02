@@ -140,6 +140,7 @@ describe('Stage 1 Integration Test Suite: Strategy Evaluation & Safe Fallback', 
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
             exchange_environment: 'demo',
+            exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'test_key',
             exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -178,6 +179,23 @@ describe('Stage 1 Integration Test Suite: Strategy Evaluation & Safe Fallback', 
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 10,
+      alarmGeneration: 10,
+      userId: 'user-test-1',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', symbol],
+      monitoredSymbols: [symbol],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -527,8 +545,8 @@ describe('Stage 1 Integration Test Suite: Strategy Evaluation & Safe Fallback', 
     expect(alerts).toHaveLength(0);
   });
 
-  // 21. Existing five-minute lockout blocks at 299 seconds and permits evaluation after expiration
-  it('21. preserves 5-minute lockout at 299s and allows signal at 301s', async () => {
+  // 21. Pure state-based lockout (zero wall-clock 5m timer): active alert blocks duplicates even past 301s, and live SL/TP breach releases the slot
+  it('21. preserves state-based lockout past 301s and allows signal once live price breaches SL/TP', async () => {
     const now = Date.now();
     const freshAlert: TradeAlert = {
       id: 'fresh-alert', symbol: 'BTC/USDT', signalPrice: 50000, entryPrice: 50000, stopLoss: 49000, takeProfit: 52000,
@@ -540,18 +558,29 @@ describe('Stage 1 Integration Test Suite: Strategy Evaluation & Safe Fallback', 
       { strategyId: 'ScalperV2', confidenceScore: 90, hasSignal: true, metadata: { signal: { type: 'BUY', signalPrice: 50000, stopLoss: 49500, takeProfit: 51000, timeframe: '5m', riskAssessment: { positionSizeRecommendation: 100, riskClassification: 'LOW' } } } }
     ]);
 
-    // Test at 299s: blocked
+    // Test at 299s: blocked by active pending alert
     await bot.alarm();
     expect(mockStorage.get('alerts')).toHaveLength(1);
 
-    // Update timestamp to 301s ago: unblocked
+    // Update timestamp to 301s ago: STILL blocked because there is no 5-minute wall-clock expiry
     freshAlert.timestamp = new Date(now - 301_000).toISOString();
     mockStorage.set('alerts', [freshAlert]);
     (bot as any).runtimeState.alerts = [freshAlert];
 
     await bot.alarm();
+    expect(mockStorage.get('alerts')).toHaveLength(1);
+
+    // Once live market price breaches SL (48900 <= 49000), stale alert is auto-retired and new signal succeeds
+    mockAdapter.fetchTicker.mockResolvedValueOnce({ symbol: 'BTC/USDT', last: 48900, bid: 48890, ask: 48910 });
+    vi.spyOn((bot as any).orchestrator, 'executeCycle').mockResolvedValueOnce([
+      { strategyId: 'ScalperV2', confidenceScore: 90, hasSignal: true, metadata: { signal: { type: 'BUY', signalPrice: 48900, stopLoss: 48000, takeProfit: 50500, timeframe: '5m', riskAssessment: { positionSizeRecommendation: 100, riskClassification: 'LOW' } } } }
+    ]);
+
+    await bot.alarm();
     const alerts = mockStorage.get('alerts') as TradeAlert[];
-    expect(alerts).toHaveLength(2); // new alert created!
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0].status).toBe('expired');
+    expect(alerts[1].status).toBe('pending');
   });
 
   // 22. Successful alert creation stops further strategy evaluation for that ticker
@@ -890,6 +919,7 @@ describe('Stage 1 Integration Test Suite: Strategy Evaluation & Safe Fallback', 
         timestamp: new Date().toISOString(),
         status: 'dismissed',
         timeframe: '5m',
+        candleTimestamp: FIXED_ANCHOR_TIME - 300_000,
       };
       const bot = setupBot('BTC/USDT', { alerts: [dismissedAlert] });
       vi.spyOn((bot as any).orchestrator, 'executeCycle').mockResolvedValue([

@@ -5,6 +5,7 @@ import { handleAcknowledgeAlert, handleGetTicker } from '../../src/handlers/exch
 import { ExchangeManager } from '../../src/exchanges/ExchangeManager';
 import { ReconciliationEngine } from '../../src/engine/reconciliation/ReconciliationEngine';
 import { TradingBot } from '../../src/trading-bot';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 vi.mock('../../src/crypto', () => ({
   decrypt: vi.fn().mockResolvedValue('test_decrypted_secret'),
@@ -206,7 +207,7 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
     let bot: TradingBot;
 
     beforeEach(() => {
-      mockStorage = new Map<string, any>();
+      mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
       mockState = {
         id: { toString: () => 'mock-trading-bot-f08' },
         storage: {
@@ -236,6 +237,7 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
             exchange_environment: 'demo',
+            exchange_connection_status: 'CONNECTED',
             exchange_api_key_encrypted: 'key',
             exchange_api_secret_encrypted: 'sec',
           }),
@@ -248,11 +250,14 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
 
       mockEnv = {
         DB: mockDb,
-        ENVIRONMENT: 'test',
+        ENVIRONMENT: 'demo',
         ENCRYPTION_KEY: 'test-encryption-key-32-chars-long!',
       };
 
       bot = new TradingBot(mockState, mockEnv);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
+      mockStorage.set('userId', 'user-f08-test');
       mockStorage.set('approvedCandidateRecord', {
         approvalGeneration: 1,
         userId: 'user-f08-test',
@@ -265,6 +270,23 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'user-f08-test',
+        budgetUsdt: 10,
+        approvedSymbols: ['ZEC', 'ZECUSDT', 'ZEC/USDT'],
+        monitoredSymbols: ['ZEC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:demo',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
       (bot as any).runtimeState = {
@@ -327,6 +349,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [targetAlert]);
       mockStorage.set(`intent:order:${alertId}`, {
@@ -358,6 +383,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [completedAlert]);
       mockStorage.set(`intent:order:${alertId}`, {
@@ -391,6 +419,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [targetAlert]);
       mockStorage.set(`intent:order:${alertId}`, {
@@ -422,6 +453,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [targetAlert]);
       // Attempt recently dispatched (e.g. 30s ago, within 15m RECON_WINDOW_MS)
@@ -459,6 +493,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [targetAlert]);
       // Attempt 1 failed
@@ -507,6 +544,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [targetAlert]);
       mockStorage.set(`intent:order:${alertId}`, {
@@ -517,24 +557,28 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         actualExecutedQuantity: 0,
       });
 
-      vi.spyOn(ReconciliationEngine, 'reconcile').mockResolvedValueOnce({
+      const reconSpy = vi.spyOn(ReconciliationEngine, 'reconcile').mockResolvedValueOnce({
         intentId: alertId,
         status: 'FILLED',
         actualOrderId: 'ord-discovered-1',
         actualExecutedQuantity: '0.16',
       } as any);
 
-      const req = new Request('http://bot/execute-trade', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ alertId, symbol: 'ZEC/USDT', side: 'BUY' }),
-      });
+      try {
+        const req = new Request('http://bot/execute-trade', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alertId, symbol: 'ZEC/USDT', side: 'BUY' }),
+        });
 
-      const response = await bot.fetch(req);
-      const json = await response.json<any>();
-      expect(response.status).toBe(409);
-      expect(json.code).toBe('DUPLICATE_DISPATCH_BLOCKED');
-      expect(json.error).toBe('ORDER_EXISTS_ON_EXCHANGE');
+        const response = await bot.fetch(req);
+        const json = await response.json<any>();
+        expect(response.status).toBe(409);
+        expect(json.code).toBe('DUPLICATE_DISPATCH_BLOCKED');
+        expect(json.error).toBe('ORDER_EXISTS_ON_EXCHANGE');
+      } finally {
+        reconSpy.mockRestore();
+      }
     });
 
     it('F-08: Dispatched FAILED intent blocks with 423 if exchange reconciliation query fails', async () => {
@@ -548,6 +592,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [targetAlert]);
       mockStorage.set(`intent:order:${alertId}`, {
@@ -558,18 +605,22 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         actualExecutedQuantity: 0,
       });
 
-      vi.spyOn(ReconciliationEngine, 'reconcile').mockRejectedValueOnce(new Error('Connection timed out to Bybit'));
+      const reconSpy = vi.spyOn(ReconciliationEngine, 'reconcile').mockRejectedValueOnce(new Error('Connection timed out to Bybit'));
 
-      const req = new Request('http://bot/execute-trade', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ alertId, symbol: 'ZEC/USDT', side: 'BUY' }),
-      });
+      try {
+        const req = new Request('http://bot/execute-trade', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alertId, symbol: 'ZEC/USDT', side: 'BUY' }),
+        });
 
-      const response = await bot.fetch(req);
-      const json = await response.json<any>();
-      expect(response.status).toBe(423);
-      expect(json.code).toBe('RECONCILIATION_REQUIRED');
+        const response = await bot.fetch(req);
+        const json = await response.json<any>();
+        expect(response.status).toBe(423);
+        expect(json.code).toBe('RECONCILIATION_REQUIRED');
+      } finally {
+        reconSpy.mockRestore();
+      }
     });
 
     it('F-08: Missing order in immediate query during delayed visibility window remains locked in RECONCILIATION_PENDING (HTTP 423)', async () => {
@@ -583,6 +634,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       };
       mockStorage.set('alerts', [targetAlert]);
       // Attempt recently dispatched (e.g. 30s ago, within 15m RECON_WINDOW_MS)
@@ -705,7 +759,7 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
 
   describe('F-08: Gate 1 — Exchange Reconciliation, Execution History & Partial Fill Safety', () => {
     it('blocks retry with HTTP 409 PARTIAL_FILL_LOCK when previous attempt had partial fill even if position is now closed', async () => {
-      const mockStorage = new Map<string, any>();
+      const mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
       const alertId = 'alert-partial-closed-1';
       const targetAlert = {
         id: alertId,
@@ -879,7 +933,7 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
     let fetchPositionsMock: any;
 
     beforeEach(async () => {
-      mockStorage = new Map<string, any>();
+      mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
       mockState = {
         id: { toString: () => 'f09-test-do-id' },
         storage: {
@@ -904,6 +958,7 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
               exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_api_key_encrypted: 'key',
               exchange_api_secret_encrypted: 'sec',
             }),
@@ -911,11 +966,14 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
             run: vi.fn().mockResolvedValue({ success: true }),
           }),
         },
-        ENVIRONMENT: 'test',
+        ENVIRONMENT: 'demo',
         ENCRYPTION_KEY: 'test-encryption-key-32-chars-long!',
       };
 
       bot = new TradingBot(mockState, mockEnv);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
+      mockStorage.set('userId', 'user-f09-test');
       mockStorage.set('approvedCandidateRecord', {
         approvalGeneration: 1,
         userId: 'user-f09-test',
@@ -928,6 +986,23 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'user-f09-test',
+        budgetUsdt: 10,
+        approvedSymbols: ['ZEC', 'ZECUSDT', 'ZEC/USDT'],
+        monitoredSymbols: ['ZEC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:demo',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
       (bot as any).runtimeState = {
@@ -994,6 +1069,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1026,6 +1104,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1058,6 +1139,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1087,6 +1171,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1119,6 +1206,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1151,6 +1241,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1184,6 +1277,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1214,6 +1310,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {
@@ -1245,6 +1344,9 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
+        source: 'AUTONOMOUS',
+        generation: 1,
+        approvalGeneration: 1,
       }]);
 
       const req = new Request('http://bot/execute-trade', {

@@ -13,6 +13,7 @@ import { TradeValidator } from '../../src/validation/TradeValidator';
 import { ExecutionEligibilityGate } from '../../src/engine/scanner/ExecutionEligibilityGate';
 import { ValidationErrorReason, SymbolTradingRules } from '../../src/exchanges/types';
 import BigNumber from 'bignumber.js';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
   let mockStorage: Map<string, any>;
@@ -21,7 +22,7 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
   let mockSink: any;
 
   beforeEach(() => {
-    mockStorage = new Map<string, any>();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
     mockState = {
       storage: {
         get: vi.fn(async (key: string) => mockStorage.get(key)),
@@ -47,7 +48,8 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
       first: vi.fn().mockResolvedValue({
         id: 'usr_test_1',
         exchange_name: 'bybit',
-        exchange_environment: 'testnet',
+        exchange_environment: 'demo',
+        exchange_connection_status: 'CONNECTED',
         exchange_api_key_encrypted: 'mock_key',
         exchange_api_secret_encrypted: 'mock_secret',
         fcm_token: 'valid_fcm_token_123',
@@ -67,7 +69,7 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
       },
       ENCRYPTION_KEY: 'test-encryption-key-must-be-32b!',
       FCM_SERVER_KEY: 'mock_server_key',
-      ENVIRONMENT: 'testing',
+      ENVIRONMENT: 'demo',
     };
 
     mockSink = new BackendDiagnosticSink({ db: null });
@@ -138,11 +140,28 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
         approvedSymbols: ['INIT/USDT', 'INITUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'testnet',
+        environment: 'demo',
         accountFingerprint: 'bybit:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'usr_test_1',
+        budgetUsdt: 10.0,
+        approvedSymbols: ['INIT/USDT', 'INITUSDT'],
+        monitoredSymbols: ['INIT/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:testnet',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -213,6 +232,7 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -308,6 +328,7 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -357,6 +378,7 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -404,6 +426,7 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -447,21 +470,20 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
         estimatedPnl: 1.37,
         positionSize: 10.0,
         requestedBudget: 10.0,
-        quantity: 40,
+        quantity: 35,
         effectiveNotional: 8.8,
         strategy: 'ScalperV2',
         side: 'BUY',
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
 
       // Price moves to or above Take Profit (0.251 >= 0.25)
-      // Note: 40 * 0.251 = 10.04 > 10, so let's make quantity 35 so budget is 35 * 0.251 = 8.785 <= 10.0
-      // That isolates the TP breach check
-      alert.quantity = 35;
+      // Note: 35 * 0.251 = 8.785 <= 10.0, isolating the TP breach check
       mockAdapter.fetchTicker.mockResolvedValue({ last: 0.251 });
 
       const req = new Request('http://bot/execute-trade', {
@@ -507,6 +529,7 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -540,3 +563,4 @@ describe('Budget-to-Execution Protection and Ticker Verification Gates', () => {
     });
   });
 });
+

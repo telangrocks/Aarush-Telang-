@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { TradingBot } from "../../src/trading-bot";
 import { FinalDispatchSafetyGate } from "../../src/engine/safety/FinalDispatchSafetyGate";
 import BigNumber from "bignumber.js";
+import { attachAutoExecutionGrantSeeding } from "../helpers/seedTestExecutionGrants";
 
 // Mock security crypto
 vi.mock("../../src/crypto", () => ({
@@ -56,7 +57,7 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
       executeIdempotentOrder: vi.fn().mockResolvedValue({ id: 'ord-123', status: 'closed', filled: { toNumber: () => 0.02 }, amount: { toNumber: () => 0.02 }, average: { toNumber: () => 50000 } }),
       executeIdempotentOcoOrder: vi.fn()
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -81,7 +82,7 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
   let dbPositions: any[];
 
   beforeEach(() => {
-    mockStorage = new Map();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map());
     dbPositions = [];
 
     mockState = {
@@ -166,7 +167,7 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'testnet',
+              exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'mock_api_key',
               exchange_api_secret_encrypted: 'mock_secret',
@@ -177,7 +178,7 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
           run: vi.fn().mockResolvedValue({ success: true }),
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'testnet',
+            exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'mock_api_key',
             exchange_api_secret_encrypted: 'mock_secret',
@@ -213,6 +214,8 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       }
     ]);
 
+    mockStorage.set('isActive', true);
+    mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('approvedCandidateRecord', {
       approvalGeneration: 1,
       userId: 'user-p1',
@@ -220,11 +223,28 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-p1',
+      budgetUsdt: 200,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT'],
+      monitoredSymbols: ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
   });
@@ -247,9 +267,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "scalper-v2"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
 
     // Existing active LONG position in D1
     dbPositions.push({
@@ -290,9 +311,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "scalper-v2"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
 
     // Existing active LONG position in runtime activePositions and D1
     dbPositions.push({
@@ -342,9 +364,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "breakout"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
 
     // Existing active SHORT position
     dbPositions.push({
@@ -385,9 +408,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "momentum"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
 
     dbPositions.push({
       id: "pos-existing-short-2",
@@ -430,9 +454,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "scalper-v2"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
 
     // In-flight intent in DO storage
     mockStorage.set("intent:order:inflight-1", {
@@ -579,9 +604,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "scalper-v2"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
     // Configured policy limit: $500 total exposure
     mockStorage.set("strategyConfig", { maxPortfolioExposureUsdt: 500 });
     mockStorage.set("lastAccountBalance", 5000);
@@ -626,9 +652,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "scalper-v2"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
     // Configured policy limit: $500 total exposure
     mockStorage.set("strategyConfig", { maxPortfolioExposureUsdt: 500 });
     mockStorage.set("lastAccountBalance", 5000);
@@ -747,9 +774,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
         status: "pending" as const,
         strategy: "scalper-v2"
       };
-      mockStorage.set("alerts", [alert]);
+      mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
       mockStorage.set("userId", "user-p1");
       mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+      mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
       mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
       mockStorage.set("lastAccountBalance", 100000);
 
@@ -788,9 +816,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
         status: "pending" as const,
         strategy: "scalper-v2"
       };
-      mockStorage.set("alerts", [alert]);
+      mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
       mockStorage.set("userId", "user-p1");
       mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+      mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
       mockStorage.set("lastAccountBalance", 20000);
 
       const req = new Request("http://bot/execute-trade", {
@@ -830,9 +859,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
         status: "pending" as const,
         strategy: "scalper-v2"
       };
-      mockStorage.set("alerts", [alert]);
+      mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
       mockStorage.set("userId", "user-p1");
       mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+      mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
       mockStorage.set("lastAccountBalance", 0);
 
       const req = new Request("http://bot/execute-trade", {
@@ -871,9 +901,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
         status: "pending" as const,
         strategy: "scalper-v2"
       };
-      mockStorage.set("alerts", [alert]);
+      mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
       mockStorage.set("userId", "user-p1");
       mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+      mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
       mockStorage.set("lastAccountBalance", 0);
       // Explicit limit attempted to bypass live zero balance
       mockStorage.set("strategyConfig", { maxPortfolioExposureUsdt: 50000 });
@@ -912,9 +943,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "scalper-v2"
     };
-    mockStorage.set("alerts", [alert]);
+    mockStorage.set("alerts", [{ ...alert, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: (alert as any).positionSize || 200 });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: (alert as any).positionSize || 200 });
     mockStorage.set("lastAccountBalance", 50000);
 
     const req = new Request("http://bot/execute-trade", {
@@ -967,9 +999,10 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
       status: "pending" as const,
       strategy: "scalper-v2"
     };
-    mockStorage.set("alerts", [alertEth]);
+    mockStorage.set("alerts", [{ ...alertEth, source: "AUTONOMOUS", generation: 1, approvalGeneration: 1 }]);
     mockStorage.set("userId", "user-p1");
     mockStorage.set("approvedCandidateRecord", { ...mockStorage.get("approvedCandidateRecord"), budgetUsdt: alertEth.positionSize });
+    mockStorage.set("activeSessionAuthorization", { ...mockStorage.get("activeSessionAuthorization"), budgetUsdt: alertEth.positionSize });
     mockStorage.set("lastAccountBalance", 10000);
 
     // Active position on BTC
@@ -1005,3 +1038,4 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
     expect(bot.normalizeSymbol("  SOL/USDT  ")).toBe("SOLUSDT");
   });
 });
+

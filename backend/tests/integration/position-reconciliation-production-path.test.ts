@@ -100,6 +100,7 @@ describe("Position Reconciliation Production Path Integration Tests", () => {
                 return {
                   exchange_name: 'bybit',
                   exchange_environment: 'demo',
+                  exchange_connection_status: 'CONNECTED',
                   exchange_region: 'global',
                   exchange_api_key: 'test_key',
                   exchange_api_secret_encrypted: 'mock_enc',
@@ -185,7 +186,10 @@ describe("Position Reconciliation Production Path Integration Tests", () => {
     positionSize: 25.00,
     quantity: 4180,
     timestamp: new Date().toISOString(),
-    status: "pending"
+    status: "pending",
+    source: "AUTONOMOUS" as const,
+    generation: 1,
+    approvalGeneration: 1
   };
 
   async function setupAndExecuteBot(initialD1Positions: any[]): Promise<Response> {
@@ -194,6 +198,8 @@ describe("Position Reconciliation Production Path Integration Tests", () => {
     }
 
     mockStorage.set("userId", userId);
+    mockStorage.set("isActive", true);
+    mockStorage.set("lock:alarmGeneration", 1);
     mockStorage.set("strategy", "ScalperV2");
     mockStorage.set("approvedCandidateRecord", {
       approvalGeneration: 1,
@@ -201,10 +207,56 @@ describe("Position Reconciliation Production Path Integration Tests", () => {
       userId,
       budgetUsdt: 25.00,
       approvedSymbols: ["SOPH", "SOPHUSDT", "SOPH/USDT"],
+      exchangeName: "bybit",
+      environment: "demo",
+      accountFingerprint: "bybit:demo",
+      orderType: "ALL",
+      approvedAt: Date.now(),
       timestamp: Date.now(),
-      expiresAt: Date.now() + 600000
+      expiresAt: Date.now() + 600000,
+      symbolMetadataSnapshot: {}
     });
-    mockStorage.set("alerts", [{ ...baseTradeAlert, approvalGeneration: 1 }]);
+    mockStorage.set("activeSessionAuthorization", {
+      state: "ACTIVE_SESSION_AUTHORIZED",
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId,
+      budgetUsdt: 25.00,
+      approvedSymbols: ["SOPH", "SOPHUSDT", "SOPH/USDT"],
+      monitoredSymbols: ["SOPH/USDT"],
+      exchangeName: "bybit",
+      environment: "demo",
+      accountFingerprint: "bybit:demo",
+      orderType: "ALL",
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set("alerts", [{ ...baseTradeAlert }]);
+    mockStorage.set(`executionAuth:${baseTradeAlert.id}`, {
+      grantId: `grant-${baseTradeAlert.id}`,
+      alertId: baseTradeAlert.id,
+      userId,
+      alarmGeneration: 1,
+      approvalGeneration: 1,
+      symbol: 'SOPHUSDT',
+      side: baseTradeAlert.side,
+      budgetUsdt: 25.00,
+      approvedQuantity: baseTradeAlert.quantity,
+      signalPrice: baseTradeAlert.signalPrice,
+      stopLoss: baseTradeAlert.stopLoss,
+      takeProfit: baseTradeAlert.takeProfit,
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
 
     // Instantiate REAL TradingBot Durable Object
     const bot = new TradingBot(mockState, mockEnv);

@@ -32,15 +32,22 @@ import {
   ShadowComparisonEngine,
 } from './engine/signal-lifecycle';
 import { normalizeEnvironment as normalizeCanonicalEnvironment } from './utils/environment';
+import { LruTtlCache } from './infrastructure/cache/LruTtlCache';
 import {
+  TelemetrySelfDiagnosticTracker,
   checkStagingExchangeEnvironment,
+  createEmptyProducerDeliveryStats,
   createScopedTelemetryEmitter,
   emitStageSpan,
+  emitBackendErrorSpan,
   flushTelemetry,
+  flushTelemetryBounded,
   getTelemetryContext,
+  mergeProducerDeliveryStats,
+  resolveRequestTraceId,
   runWithTelemetryContext,
 } from './infrastructure/monitoring/PipelineTelemetry';
-import type { TelemetryEmitter } from '../../shared/monitoring';
+import type { ProducerDeliveryStats, TelemetryEmitter } from '../../shared/monitoring';
 
 /**
  * Normalize an untrusted environment value into a valid ExchangeEnvironment,
@@ -94,6 +101,13 @@ export interface TradeAlert {
   dispatchedAt?: number;
   dispatchAttemptCount?: number;
   dispatchError?: string;
+  candleTimestamp?: number;
+}
+
+export const ALLOWED_CONNECTED_EXCHANGE_STATUSES: ReadonlySet<string> = new Set(['CONNECTED']);
+
+export function isAllowedExchangeConnectionStatus(status: unknown): boolean {
+  return typeof status === 'string' && ALLOWED_CONNECTED_EXCHANGE_STATUSES.has(status.trim().toUpperCase());
 }
 
 export interface ApprovedCandidateRecord {
@@ -107,7 +121,7 @@ export interface ApprovedCandidateRecord {
   readonly accountFingerprint: string;
   readonly orderType: string;
   readonly approvedAt: number;
-  readonly expiresAt: number;
+  readonly expiresAt?: number | null;
   readonly symbolMetadataSnapshot: Record<string, {
     priceAtApproval: number;
     qtyStep: number;
@@ -115,6 +129,49 @@ export interface ApprovedCandidateRecord {
     minNotional: number;
     maxOrderQty?: number;
   }>;
+}
+
+export interface ActiveSessionAuthorization {
+  readonly state: 'ACTIVE_SESSION_AUTHORIZED';
+  readonly authorizationScope?: 'ANALYSIS_SESSION';
+  readonly approvalGeneration: number;
+  readonly alarmGeneration: number;
+  readonly userId: string;
+  readonly budgetUsdt: number;
+  readonly approvedSymbols: string[];
+  readonly monitoredSymbols: string[];
+  readonly exchangeName: string;
+  readonly environment: string;
+  readonly accountFingerprint: string;
+  readonly orderType: string;
+  readonly approvedAt: number;
+  readonly activatedAt: number;
+  readonly authorizedAt: number;
+  readonly symbolMetadataSnapshot: ApprovedCandidateRecord['symbolMetadataSnapshot'];
+}
+
+export interface TradeExecutionAuthorization {
+  readonly grantId: string;
+  readonly alertId: string;
+  readonly userId: string;
+  readonly alarmGeneration: number;
+  readonly approvalGeneration: number;
+  readonly symbol: string;
+  readonly side: 'BUY' | 'SELL';
+  readonly budgetUsdt: number;
+  readonly approvedQuantity: number;
+  readonly signalPrice: number;
+  readonly stopLoss: number;
+  readonly takeProfit: number;
+  readonly exchangeName: string;
+  readonly environment: string;
+  readonly accountFingerprint: string;
+  readonly issuedAt: number;
+  readonly expiresAt: null;
+  status: 'ACTIVE' | 'CONSUMED' | 'REVOKED';
+  consumedAt?: number | null;
+  revokedAt?: number | null;
+  revocationReason?: string | null;
 }
 
 export function normalizeCanonicalSymbol(s: string | undefined | null): string {
@@ -132,6 +189,8 @@ export interface TradeSetupSnapshot {
   readonly activatedAt: string;
   readonly exchangeName?: string;
   readonly environment?: string;
+  readonly accountFingerprint?: string;
+  readonly orderType?: string;
   readonly approvedSymbols?: string[];
   readonly approvalGeneration?: number;
 }
@@ -612,6 +671,7 @@ export interface TradingBotRuntimeState {
   lastAccountBalance?: number;
   approvedCandidateRecord?: ApprovedCandidateRecord | null;
   discoveryApprovalRecord?: ApprovedCandidateRecord | null;
+  activeSessionAuthorization?: ActiveSessionAuthorization | null;
   candidateApprovalGeneration?: number;
   gateRejections?: GateRejectionState;
 }
@@ -624,6 +684,9 @@ export class TradingBot {
     activePositions: [], alerts: [], symbolCooldowns: {}, activeIntents: new Map(),
     pendingPositionSync: null,
     lastAccountBalance: undefined,
+    approvedCandidateRecord: null,
+    discoveryApprovalRecord: null,
+    activeSessionAuthorization: null,
     gateRejections: { strategyRejections: {}, symbolRejections: {} }
   };
   private isAlarmRunning: boolean = false;
@@ -691,10 +754,13 @@ export class TradingBot {
     loadedAt: number;
   } | null = null;
 
+  private readonly marketMetadataCache = new LruTtlCache<string, any>(100, 5 * 60 * 1000);
+
   public invalidateCredentialsCache(): void {
     this.cachedCredentials = null;
     this.lastAccountBalance = null;
     this.lastBalanceFetchedAt = 0;
+    this.marketMetadataCache.clear();
   }
 
   public getSignalLifecycleManager(): SignalLifecycleManager {
@@ -731,6 +797,8 @@ export class TradingBot {
     exchangeName: string;
     environment?: string;
     region?: string;
+    connectionStatus: string;
+    accountFingerprint: string;
     apiKey?: string;
     secret?: string;
     password?: string;
@@ -764,11 +832,13 @@ export class TradingBot {
         return null;
       }
 
-      if (user.exchange_connection_status === 'INVALID') {
-        console.warn(`[TradingBot] Exchange credentials marked INVALID in D1 for user=${userId}; skipping credential load while preserving open-position safety tracking.`);
+      if (!isAllowedExchangeConnectionStatus(user.exchange_connection_status)) {
+        console.warn(`[TradingBot] Exchange connection status '${String(user.exchange_connection_status ?? 'NULL')}' is not in CONNECTED allowlist for user=${userId}; failing closed while preserving open-position safety tracking.`);
         await invalidateStaleProviderIfNeeded();
         return null;
       }
+
+      const canonicalConnectionStatus = String(user.exchange_connection_status).trim().toUpperCase();
 
       const canonicalEnv = normalizeEnvironment(user.exchange_environment);
       if (!canonicalEnv || !checkStagingExchangeEnvironment(this.env, canonicalEnv).allowed) {
@@ -777,11 +847,19 @@ export class TradingBot {
         return null;
       }
 
+      const freshAccountFingerprint = await computeAccountFingerprint({
+        userId,
+        exchangeName: user.exchange_name,
+        environment: canonicalEnv,
+        accountIdentifier: user.exchange_api_key_encrypted || user.exchange_api_key || null,
+        serverSecret: this.env.ENCRYPTION_KEY,
+      });
+
       const d1CredentialFingerprint = [
         String(user.exchange_name || '').toLowerCase().trim(),
         canonicalEnv,
         String(user.exchange_region || '').toLowerCase().trim(),
-        String(user.exchange_connection_status || 'CONNECTED'),
+        canonicalConnectionStatus,
         String(user.exchange_api_key_iv || ''),
         String(user.exchange_api_key_encrypted || user.exchange_api_key || ''),
         String(user.exchange_api_secret_iv || ''),
@@ -797,7 +875,12 @@ export class TradingBot {
           this.cachedCredentials.credentialFingerprint === d1CredentialFingerprint &&
           this.cachedCredentials.apiKey
         ) {
-          return this.cachedCredentials;
+          return {
+            ...this.cachedCredentials,
+            connectionStatus: canonicalConnectionStatus,
+            accountFingerprint: freshAccountFingerprint,
+            loadedAt: Date.now(),
+          };
         }
         console.warn(`[TradingBot] Stale in-memory credentials detected for user=${userId} via D1 credential fingerprint mismatch. Invalidating cached credentials and reloading fresh credentials from D1.`);
         await invalidateStaleProviderIfNeeded();
@@ -842,6 +925,7 @@ export class TradingBot {
         } catch (_) {}
       }
 
+      const loadedNow = Date.now();
       this.cachedCredentials = {
         userId,
         exchangeName: user.exchange_name,
@@ -851,10 +935,15 @@ export class TradingBot {
         secret,
         password,
         credentialFingerprint: d1CredentialFingerprint,
-        loadedAt: Date.now()
+        loadedAt: loadedNow
       };
 
-      return this.cachedCredentials;
+      return {
+        ...this.cachedCredentials,
+        connectionStatus: canonicalConnectionStatus,
+        accountFingerprint: freshAccountFingerprint,
+        loadedAt: loadedNow,
+      };
     } catch (e) {
       console.error('[TradingBot] Failed to load exchange credentials from D1:', e);
       this.invalidateCredentialsCache();
@@ -865,7 +954,7 @@ export class TradingBot {
   private async ensureInitialized() {
     if (this.runtimeState.isInitialized) return;
     await this.state.blockConcurrencyWhile(async () => {
-      const keys = ['isActive', 'userId', 'strategy', 'strategyConfig', 'setupSnapshot', 'positionSize', 'coinId', 'monitoredSymbols', 'activePositions', 'alerts', 'symbolCooldowns', 'pendingPositionSync', 'lastAccountBalance', 'lock:alarmGeneration', 'lock:unprotectedExposure', 'approvedCandidateRecord', 'discoveryApprovalRecord', 'candidateApprovalGeneration', 'gateRejections'];
+      const keys = ['isActive', 'userId', 'strategy', 'strategyConfig', 'setupSnapshot', 'positionSize', 'coinId', 'monitoredSymbols', 'activePositions', 'alerts', 'symbolCooldowns', 'pendingPositionSync', 'lastAccountBalance', 'lock:alarmGeneration', 'lock:unprotectedExposure', 'approvedCandidateRecord', 'discoveryApprovalRecord', 'activeSessionAuthorization', 'candidateApprovalGeneration', 'gateRejections'];
       let vals: any = null;
       try {
         vals = await this.state.storage.get<any>(keys);
@@ -888,6 +977,7 @@ export class TradingBot {
       this.runtimeState.coinId = await getVal('coinId');
       this.runtimeState.approvedCandidateRecord = (await getVal('approvedCandidateRecord')) || null;
       this.runtimeState.discoveryApprovalRecord = (await getVal('discoveryApprovalRecord')) || null;
+      this.runtimeState.activeSessionAuthorization = (await getVal('activeSessionAuthorization')) || null;
       this.runtimeState.candidateApprovalGeneration = (await getVal('candidateApprovalGeneration')) || 0;
 
       const storedGen = await getVal('lock:alarmGeneration');
@@ -913,7 +1003,6 @@ export class TradingBot {
       this.runtimeState.symbolCooldowns = (await getVal('symbolCooldowns')) || {};
       this.runtimeState.pendingPositionSync = (await getVal('pendingPositionSync')) || null;
       this.runtimeState.lastAccountBalance = (await getVal('lastAccountBalance')) ?? undefined;
-      this.runtimeState.approvedCandidateRecord = (await getVal('approvedCandidateRecord')) || null;
       const storedGateRejections = await getVal('gateRejections');
       this.runtimeState.gateRejections = {
         strategyRejections: (storedGateRejections && typeof storedGateRejections.strategyRejections === 'object' && storedGateRejections.strategyRejections)
@@ -1170,7 +1259,7 @@ export class TradingBot {
         };
       }
 
-      // 2. Orphaned or expired DISPATCHING lease (20s lease timeout or recovery across DO restart)
+      // 2. Orphaned or expired DISPATCHING lease (20s crash-recovery lease across DO restart)
       if (alert.dispatchState === 'DISPATCHING') {
         const leaseAge = nowMs - (alert.dispatchStartedAt || 0);
         if (leaseAge >= 20_000 || !alert.dispatchAttemptId) {
@@ -1183,20 +1272,7 @@ export class TradingBot {
         }
       }
 
-      // 3. Unsent alert that has exceeded MAX_SIGNAL_AGE_MS (300,000 ms)
-      if (alert.dispatchState === 'UNSENT') {
-        const parsedTime = Date.parse(alert.timestamp);
-        const ageMs = !isNaN(parsedTime) ? nowMs - parsedTime : Infinity;
-        if (ageMs > 300_000) {
-          modified = true;
-          return {
-            ...alert,
-            dispatchState: 'EXPIRED' as const,
-            dispatchError: 'Expired before dispatch attempt (age > 300s)',
-          };
-        }
-      }
-
+      // 3. No wall-clock signal expiry: UNSENT alerts are retired only by lifecycle/generation transitions or live market-state invalidation.
       return alert;
     });
 
@@ -1211,13 +1287,6 @@ export class TradingBot {
     targetTimeframe?: Timeframe,
     requiredScore?: number
   ): Promise<FcmDispatchResult | void> {
-    // 1. Freshness check against MAX_SIGNAL_AGE_MS (300,000 ms)
-    const alertCreatedMs = Date.parse(alert.timestamp);
-    const nowMs = Date.now();
-    const elapsedMs = !isNaN(alertCreatedMs) ? nowMs - alertCreatedMs : 0;
-    const remainingMs = 300_000 - elapsedMs;
-    const remainingTtlSec = Math.floor(remainingMs / 1000);
-
     const runTransaction = async (cb: (txn: any) => Promise<void>) => {
       if (typeof this.state.storage.transaction === 'function') {
         await this.state.storage.transaction(cb);
@@ -1226,18 +1295,8 @@ export class TradingBot {
       }
     };
 
-    if (remainingTtlSec < 1) {
-      await runTransaction(async (txn: any) => {
-        const stored = await txn.get('alerts');
-        const currentAlerts: TradeAlert[] = Array.isArray(stored) ? stored : (this.runtimeState.alerts || []);
-        const target = currentAlerts.find((a: TradeAlert) => a.id === alert.id);
-        if (target && target.dispatchState === 'UNSENT') {
-          target.dispatchState = 'EXPIRED';
-          target.dispatchError = 'Alert expired before dispatch attempt (age > 300s)';
-          await txn.put('alerts', currentAlerts);
-          this.runtimeState.alerts = currentAlerts;
-        }
-      });
+    // 1. State-based guard: do not dispatch alerts that have already been retired/dismissed/executed
+    if (alert.status !== 'pending' && alert.status !== 'acknowledged') {
       return;
     }
 
@@ -1251,8 +1310,8 @@ export class TradingBot {
       const target = currentAlerts.find((a: TradeAlert) => a.id === alert.id);
       if (!target) return;
 
-      // Only UNSENT alerts are eligible for an automatic outbound dispatch attempt
-      if (target.dispatchState !== 'UNSENT') {
+      // Only UNSENT active alerts are eligible for an automatic outbound dispatch attempt
+      if (target.dispatchState !== 'UNSENT' || (target.status !== 'pending' && target.status !== 'acknowledged')) {
         return;
       }
 
@@ -1300,7 +1359,7 @@ export class TradingBot {
           approvalGeneration: alert.approvalGeneration,
         },
         this.telemetrySink,
-        Math.min(300, Math.max(1, remainingTtlSec))
+        undefined
       );
     } catch (networkErr: any) {
       dispatchResult = {
@@ -1589,7 +1648,310 @@ export class TradingBot {
     return accountBalance;
   }
 
-  private pipelineEmitter: TelemetryEmitter;
+  /**
+   * Buffer-free DO-level aggregate stats and self-diagnostic tracker.
+   * Each fetch() and alarm() execution constructs its own isolated execution-scoped
+   * TelemetryEmitter so concurrent DO executions can never drain or contaminate
+   * each other's buffers or trace contexts.
+   */
+  private doTelemetryStats: ProducerDeliveryStats = createEmptyProducerDeliveryStats();
+  private selfDiagnosticTracker = new TelemetrySelfDiagnosticTracker('trading-bot-do');
+
+  private createExecutionEmitter(): TelemetryEmitter {
+    return createScopedTelemetryEmitter('trading-bot-do', this.env, {
+      selfDiagnosticTracker: this.selfDiagnosticTracker,
+      includeSelfDiagnostic: true,
+      onFlushComplete: (delta) => {
+        mergeProducerDeliveryStats(this.doTelemetryStats, delta);
+      },
+    });
+  }
+
+  private resolveTelemetryEnvironment(): string | undefined {
+    return (
+      (this.runtimeState.isActive ? normalizeEnvironment(this.runtimeState.activeSessionAuthorization?.environment) : undefined) ||
+      normalizeEnvironment(this.runtimeState.approvedCandidateRecord?.environment) ||
+      normalizeEnvironment(this.cachedCredentials?.environment) ||
+      undefined
+    );
+  }
+
+  private async verifyLiveUserAccountBinding(
+    record: {
+      userId: string;
+      exchangeName?: string;
+      environment?: string;
+      accountFingerprint?: string;
+    },
+    live: {
+      userId: string;
+      exchangeName?: string | null;
+      environment?: string | null;
+      connectionStatus?: unknown;
+      accountFingerprint?: string | null;
+      accountIdentifier?: string | null;
+    }
+  ): Promise<{ ok: true; canonicalEnv: NonNullable<ReturnType<typeof normalizeEnvironment>>; accountFingerprint: string; fingerprintValidation: 'VALIDATED' | 'FAILED' | 'NOT_CHECKED' } | { ok: false; code: string; httpStatus: number; error: string; fingerprintValidation: 'VALIDATED' | 'FAILED' | 'NOT_CHECKED' }> {
+    if (record.userId && record.userId !== live.userId) {
+      return {
+        ok: false,
+        code: 'USER_MISMATCH',
+        httpStatus: 403,
+        error: 'Trade authorization user does not match session user.',
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    if (!isAllowedExchangeConnectionStatus(live.connectionStatus)) {
+      return {
+        ok: false,
+        code: 'AUTHENTICATION_FAILED',
+        httpStatus: 403,
+        error: `Exchange connection status '${String(live.connectionStatus ?? 'NULL')}' is not CONNECTED. Please reconnect your exchange in settings.`,
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    if (!live.exchangeName) {
+      return {
+        ok: false,
+        code: 'AUTHENTICATION_FAILED',
+        httpStatus: 403,
+        error: 'No connected exchange configured for this user.',
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    if (record.exchangeName && record.exchangeName.toLowerCase() !== live.exchangeName.toLowerCase()) {
+      return {
+        ok: false,
+        code: 'EXCHANGE_MISMATCH',
+        httpStatus: 403,
+        error: `Authorized exchange (${record.exchangeName}) does not match active exchange (${live.exchangeName}).`,
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    const canonicalLiveEnv = normalizeEnvironment(live.environment);
+    if (!canonicalLiveEnv || !checkStagingExchangeEnvironment(this.env, canonicalLiveEnv).allowed) {
+      return {
+        ok: false,
+        code: 'INVALID_ENVIRONMENT',
+        httpStatus: 400,
+        error: 'Active exchange environment is missing, invalid, or disallowed.',
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    const canonicalRecordEnv = normalizeEnvironment(record.environment);
+    if (!canonicalRecordEnv) {
+      return {
+        ok: false,
+        code: 'INVALID_ENVIRONMENT',
+        httpStatus: 400,
+        error: 'Authorized exchange environment is missing or invalid.',
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    if (canonicalRecordEnv !== canonicalLiveEnv) {
+      return {
+        ok: false,
+        code: 'ENVIRONMENT_MISMATCH',
+        httpStatus: 403,
+        error: `Authorized environment (${record.environment}) does not match active environment (${live.environment}).`,
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    const expectedFingerprint = live.accountFingerprint || await computeAccountFingerprint({
+      userId: live.userId,
+      exchangeName: live.exchangeName,
+      environment: canonicalLiveEnv,
+      accountIdentifier: live.accountIdentifier ?? null,
+      serverSecret: this.env.ENCRYPTION_KEY,
+    });
+
+    if (!record.accountFingerprint) {
+      return {
+        ok: false,
+        code: 'ACCOUNT_FINGERPRINT_MISMATCH',
+        httpStatus: 403,
+        error: 'Authorized exchange account fingerprint does not match active exchange credentials.',
+        fingerprintValidation: 'NOT_CHECKED',
+      };
+    }
+
+    const isFpFormat = record.accountFingerprint.startsWith('fp_');
+    const fingerprintMatched = isFpFormat ? record.accountFingerprint === expectedFingerprint : false;
+
+    if (isFpFormat && !fingerprintMatched) {
+      return {
+        ok: false,
+        code: 'ACCOUNT_FINGERPRINT_MISMATCH',
+        httpStatus: 403,
+        error: 'Authorized exchange account fingerprint does not match active exchange credentials.',
+        fingerprintValidation: 'FAILED',
+      };
+    }
+
+    const fingerprintValidation = isFpFormat ? 'VALIDATED' : 'NOT_CHECKED';
+
+    return { ok: true, canonicalEnv: canonicalLiveEnv, accountFingerprint: expectedFingerprint, fingerprintValidation };
+  }
+
+  private async schedulePostLifecycleAlarm(opts?: { useLocalExposureOnly?: boolean }): Promise<void> {
+    try {
+      if (this.hasPendingSafetyWork()) {
+        await this.state.storage.setAlarm(this.getEarliestSafetyWorkDueTime());
+        return;
+      }
+      if (this.runtimeState.isActive) {
+        await this.state.storage.setAlarm(Date.now() + ANALYSIS_INTERVAL_MS);
+        return;
+      }
+      const hasExposure = opts?.useLocalExposureOnly
+        ? await this.hasLocalOrD1Exposure()
+        : await this.hasActiveExposure();
+      if (hasExposure) {
+        await this.state.storage.setAlarm(Date.now() + 60_000);
+        return;
+      }
+      await this.state.storage.deleteAlarm();
+    } catch (_) {
+      /* ignore alarm scheduling errors during lifecycle cleanup */
+    }
+  }
+
+  private async purgeAllExecutionAuthorizations(
+    storage: DurableObjectStorage | DurableObjectTransaction
+  ): Promise<void> {
+    try {
+      const listFn = typeof (storage as any).list === 'function'
+        ? (opts: any) => (storage as any).list(opts)
+        : typeof this.state.storage.list === 'function'
+          ? (opts: any) => this.state.storage.list(opts)
+          : null;
+      if (!listFn) return;
+      const entries = await listFn({ prefix: 'executionAuth:' });
+      if (entries && typeof entries.keys === 'function') {
+        const keys = Array.from(entries.keys()) as string[];
+        for (const key of keys) {
+          await storage.delete(key);
+        }
+      }
+    } catch (_) {
+      /* ignore best-effort cleanup errors when mock storage lacks list() */
+    }
+  }
+
+  private async revokeExecutionAuthorization(
+    alertId: string,
+    reason: string,
+    storage?: DurableObjectStorage | DurableObjectTransaction
+  ): Promise<void> {
+    if (!alertId) return;
+    const key = `executionAuth:${alertId}`;
+    const targetStorage = storage || this.state.storage;
+    try {
+      const existing = await targetStorage.get<TradeExecutionAuthorization>(key);
+      if (existing && existing.status !== 'REVOKED') {
+        await targetStorage.put(key, {
+          ...existing,
+          status: 'REVOKED' as const,
+          revokedAt: Date.now(),
+          revocationReason: reason,
+        });
+      }
+    } catch (_) {
+      /* fail-open on mock storage errors; alert status & generation fences also protect */
+    }
+  }
+
+  private async pruneOrphanedExecutionAuthorizations(activeAlerts: TradeAlert[]): Promise<void> {
+    try {
+      if (typeof this.state.storage.list !== 'function') return;
+      const retainedAlertIds = new Set(activeAlerts.map((a) => a.id));
+      const entries = await this.state.storage.list({ prefix: 'executionAuth:' });
+      if (!entries) return;
+      for (const [key, val] of entries) {
+        const grant = val as TradeExecutionAuthorization | undefined;
+        const grantAlertId = grant?.alertId || key.replace(/^executionAuth:/, '');
+        if (!retainedAlertIds.has(grantAlertId)) {
+          await this.state.storage.delete(key);
+        }
+      }
+    } catch (_) {}
+  }
+
+  private async revokeSessionAndExecutionAuthOnIntegrityFailure(reasonCode: string): Promise<void> {
+    const hasLocalOpenPositions =
+      this.hasPendingSafetyWork() ||
+      (Array.isArray(this.runtimeState.activePositions) &&
+        this.runtimeState.activePositions.some((p: any) => p && p.status !== 'CLOSED' && p.status !== 'CANCELLED'));
+    let committedGen = this.alarmGeneration;
+    let updatedAlerts: TradeAlert[] = [];
+
+    const runRevokeTxn = async (txn: DurableObjectTransaction | DurableObjectStorage) => {
+      const prevGen = await txn.get<number>('lock:alarmGeneration');
+      committedGen = (typeof prevGen === 'number' && Number.isInteger(prevGen) && prevGen >= 0) ? prevGen + 1 : 1;
+      const existingAlerts = ((await txn.get<TradeAlert[]>('alerts')) || this.runtimeState.alerts || []) as TradeAlert[];
+      updatedAlerts = this.expireStaleAlertsOnLifecycleTransition(existingAlerts, committedGen);
+      await txn.put('lock:alarmGeneration', committedGen);
+      await txn.put('isActive', false);
+      await txn.put('coinId', null);
+      await txn.put('monitoredSymbols', []);
+      await txn.put('strategy', null);
+      await txn.put('alerts', updatedAlerts);
+      if (!hasLocalOpenPositions) {
+        await txn.put('tradeActive', false);
+      }
+      await txn.delete('newAnalysis');
+      await txn.delete('activeSessionAuthorization');
+      await this.purgeAllExecutionAuthorizations(txn);
+      // Strictly preserve Domain 2 open-position protection state (activePositions, WAL/protection/close intents, locks, setupSnapshot)
+    };
+
+    if (typeof this.state.storage.transaction === 'function') {
+      await this.state.storage.transaction(runRevokeTxn);
+    } else {
+      await runRevokeTxn(this.state.storage);
+    }
+
+    this.alarmGeneration = committedGen;
+    this.runtimeState.isActive = false;
+    this.runtimeState.coinId = null as any;
+    this.runtimeState.monitoredSymbols = [];
+    this.runtimeState.strategy = null as any;
+    this.runtimeState.alerts = updatedAlerts;
+    this.runtimeState.activeSessionAuthorization = null;
+    this.invalidateCredentialsCache();
+    console.warn(`[SAFETY GATE: INTEGRITY_REVOKED] Revoked Boundary A & B authorizations and deactivated bot (${reasonCode}). Open-position monitoring preserved.`);
+  }
+
+  private isAlertPriceBreached(
+    alert: TradeAlert,
+    livePrice: number
+  ): 'PRICE_BREACHED_STOP_LOSS' | 'PRICE_BREACHED_TAKE_PROFIT' | null {
+    if (!Number.isFinite(livePrice) || livePrice <= 0) return null;
+    const isBuy = (alert.side || 'BUY').toUpperCase() !== 'SELL';
+    if (isBuy) {
+      if (typeof alert.stopLoss === 'number' && Number.isFinite(alert.stopLoss) && alert.stopLoss > 0 && livePrice <= alert.stopLoss) {
+        return 'PRICE_BREACHED_STOP_LOSS';
+      }
+      if (typeof alert.takeProfit === 'number' && Number.isFinite(alert.takeProfit) && alert.takeProfit > 0 && livePrice >= alert.takeProfit) {
+        return 'PRICE_BREACHED_TAKE_PROFIT';
+      }
+    } else {
+      if (typeof alert.stopLoss === 'number' && Number.isFinite(alert.stopLoss) && alert.stopLoss > 0 && livePrice >= alert.stopLoss) {
+        return 'PRICE_BREACHED_STOP_LOSS';
+      }
+      if (typeof alert.takeProfit === 'number' && Number.isFinite(alert.takeProfit) && alert.takeProfit > 0 && livePrice <= alert.takeProfit) {
+        return 'PRICE_BREACHED_TAKE_PROFIT';
+      }
+    }
+    return null;
+  }
 
   private getSafeDoWaitUntil(): ((p: Promise<unknown>) => void) | undefined {
     try {
@@ -1648,19 +2010,30 @@ export class TradingBot {
         const gateName = String(payload.gate || eventName || 'SAFETY_GATE');
         const passed = payload.passed === true;
         const gateCategory =
-          eventName.includes('PROTECTION') || eventName.includes('EXPOSURE')
+          eventName.includes('PROTECTION') || eventName.includes('EXPOSURE') || eventName.includes('EMERGENCY_CLOSE')
             ? 'PROTECTION'
             : gateName.includes('BUDGET') || gateName.includes('ELIGIB')
               ? 'ELIGIBILITY_GATE'
               : 'INLINE_ALARM_GATE';
+        const resolvedSeverity = passed
+          ? 'INFO'
+          : event.severity === 'CRITICAL'
+            ? 'CRITICAL'
+            : event.severity === 'ERROR'
+              ? 'ERROR'
+              : 'WARNING';
+        const resolvedTier =
+          resolvedSeverity === 'CRITICAL' || resolvedSeverity === 'ERROR' || gateCategory === 'PROTECTION'
+            ? 'TIER_1'
+            : 'TIER_2';
 
         emitStageSpan(
           {
             stage: 6,
-            tier: 'TIER_2',
+            tier: resolvedTier,
             eventType: eventName || 'GATE_EVALUATION',
             status: passed ? 'PASS' : 'FAIL',
-            severity: passed ? 'INFO' : (event.severity === 'CRITICAL' ? 'CRITICAL' : 'WARNING'),
+            severity: resolvedSeverity,
             component: String(event.component || 'TradingBot'),
             sourceFile: 'backend/src/trading-bot.ts',
             userId: event.userId,
@@ -1690,6 +2063,93 @@ export class TradingBot {
           },
           this.env
         );
+      } else if (category === 'EXCHANGE' && eventName === 'POSITION_MODE_UNVERIFIED') {
+        emitStageSpan(
+          {
+            stage: 7,
+            tier: 'TIER_1',
+            eventType: 'POSITION_MODE_UNVERIFIED',
+            status: 'FAIL',
+            severity: 'ERROR',
+            component: String(event.component || 'TradingBot'),
+            sourceFile: 'backend/src/trading-bot.ts',
+            userId: event.userId,
+            cycleId: event.cycleId,
+            symbol: event.symbol,
+            errorCode: 'POSITION_MODE_UNVERIFIED',
+            message: `Position mode verification failed for ${event.symbol || 'account'}: ${payload.reason || 'unverified'}`,
+            outputSummary: {
+              ...payload,
+            },
+          },
+          this.env
+        );
+      } else if (
+        category === 'STRATEGY' &&
+        eventName === 'STRATEGY_EVALUATION' &&
+        (event.severity === 'ERROR' || event.severity === 'CRITICAL' || Boolean(payload.errorCode))
+      ) {
+        emitStageSpan(
+          {
+            stage: 5,
+            tier: 'TIER_1',
+            eventType: 'STRATEGY_EVALUATION_ERROR',
+            status: 'FAIL',
+            severity: event.severity === 'CRITICAL' ? 'CRITICAL' : 'ERROR',
+            component: String(event.component || 'TradingBot'),
+            sourceFile: 'backend/src/trading-bot.ts',
+            userId: event.userId,
+            cycleId: event.cycleId,
+            symbol: event.symbol,
+            strategyId: event.strategyId,
+            errorCode: typeof payload.errorCode === 'string' ? payload.errorCode : 'STRATEGY_EVALUATION_ERROR',
+            message: `Strategy evaluation failed for ${event.symbol || 'symbol'} (${event.strategyId || 'unknown'}): ${payload.errorCode || 'error'}`,
+            outputSummary: {
+              ...payload,
+            },
+          },
+          this.env
+        );
+      } else if (category === 'STRATEGY' && eventName === 'MARKET_REGIME_INFO') {
+        emitStageSpan(
+          {
+            stage: 5,
+            tier: 'TIER_2',
+            eventType: 'MARKET_REGIME_INFO',
+            status: 'PASS',
+            severity: 'INFO',
+            component: String(event.component || 'TradingBot'),
+            sourceFile: 'backend/src/trading-bot.ts',
+            userId: event.userId,
+            cycleId: event.cycleId,
+            symbol: event.symbol,
+            strategyId: event.strategyId,
+            message: `Market regime evaluated for ${event.symbol || 'symbol'}: ${payload.regime || 'UNKNOWN'}`,
+            outputSummary: {
+              ...payload,
+            },
+          },
+          this.env
+        );
+      } else if (category === 'CYCLE' && eventName === 'CYCLE_HEARTBEAT') {
+        emitStageSpan(
+          {
+            stage: 1,
+            tier: 'TIER_2',
+            eventType: 'CYCLE_HEARTBEAT',
+            status: 'PASS',
+            severity: 'INFO',
+            component: String(event.component || 'TradingBot'),
+            sourceFile: 'backend/src/trading-bot.ts',
+            userId: event.userId,
+            cycleId: event.cycleId,
+            message: `Autonomous trading bot heartbeat (active=${Boolean(payload.isActive)}, symbols=${payload.monitoredSymbolsCount ?? 0})`,
+            outputSummary: {
+              ...payload,
+            },
+          },
+          this.env
+        );
       }
     } catch {
       // Strictly fail-open
@@ -1701,7 +2161,6 @@ export class TradingBot {
     this.env = env;
     this.orchestrator = new StrategyOrchestrator();
     this.engineApi = new EngineAPIService();
-    this.pipelineEmitter = createScopedTelemetryEmitter('trading-bot-do', env);
 
     const rawSink = new BackendDiagnosticSink({
       db: env.DB,
@@ -1752,9 +2211,37 @@ export class TradingBot {
   }
 
   async fetch(request: Request): Promise<Response> {
-    await this.ensureInitialized();
-    const url = new URL(request.url);
+    const fetchEmitter = this.createExecutionEmitter();
+    const waitUntil = this.getSafeDoWaitUntil();
+    const traceId = resolveRequestTraceId(request.headers);
+    const botId = this.state?.id?.toString?.();
+    let fatalFetchError = false;
 
+    return runWithTelemetryContext(
+      {
+        journey: 'SYSTEM',
+        environment: this.resolveTelemetryEnvironment(),
+        userId: this.runtimeState.userId,
+        botId,
+        traceId,
+        emitter: fetchEmitter,
+        waitUntil,
+      },
+      async () => {
+        try {
+          await this.ensureInitialized();
+          const url = new URL(request.url);
+
+          return await runWithTelemetryContext(
+            {
+              environment: this.resolveTelemetryEnvironment(),
+              userId: this.runtimeState.userId,
+              botId,
+              traceId,
+              emitter: fetchEmitter,
+              waitUntil,
+            },
+            async () => {
     switch (url.pathname) {
       case '/activate': {
         this.invalidateCredentialsCache();
@@ -1793,19 +2280,18 @@ export class TradingBot {
             return;
           }
 
-          // Strict Budget Gate Invariant: Bot activation requires valid unexpired final approval
+          // Strict Budget Gate Invariant: Bot activation requires valid FINAL_APPROVED candidate record (no wall-clock expiry)
           const approvedRecord = (await this.state.storage.get<ApprovedCandidateRecord>('approvedCandidateRecord')) ?? null;
           this.runtimeState.approvedCandidateRecord = approvedRecord;
           if (
             !approvedRecord ||
             approvedRecord.approvalState !== 'FINAL_APPROVED' ||
-            approvedRecord.expiresAt <= Date.now() ||
             approvedRecord.userId !== userId
           ) {
             earlyErrorResponse = new Response(
               JSON.stringify({
                 success: false,
-                error: 'Cannot activate bot: No valid unexpired budget approval found. Please run candidate scan with a valid budget first.',
+                error: 'Cannot activate bot: No valid final budget approval found. Please run candidate scan with a valid budget first.',
                 code: 'APPROVAL_RECORD_INVALID_OR_EXPIRED',
               }),
               { status: 400, headers: { 'Content-Type': 'application/json' } }
@@ -1856,11 +2342,11 @@ export class TradingBot {
 
           user = await this.env.DB.prepare('SELECT exchange_name, exchange_environment, exchange_region, exchange_connection_status, exchange_api_key, exchange_api_key_iv, exchange_api_key_encrypted, exchange_api_key_salt, exchange_api_secret_iv, exchange_api_secret_encrypted, exchange_api_secret_salt, exchange_api_passphrase_iv, exchange_api_passphrase_encrypted, exchange_api_passphrase_salt FROM users WHERE id = ?').bind(userId).first<any>();
 
-          if (user?.exchange_connection_status === 'INVALID') {
+          if (!isAllowedExchangeConnectionStatus(user?.exchange_connection_status)) {
             earlyErrorResponse = new Response(
               JSON.stringify({
                 success: false,
-                error: 'Exchange connection is invalid. Please reconnect your exchange in settings before activating the trading bot.',
+                error: `Exchange connection is not connected (status: ${String(user?.exchange_connection_status ?? 'NULL')}). Please reconnect your exchange in settings before activating the trading bot.`,
                 code: 'AUTHENTICATION_FAILED',
               }),
               { status: 400, headers: { 'Content-Type': 'application/json' } }
@@ -1892,7 +2378,7 @@ export class TradingBot {
           }
 
           const canonicalUserEnv = normalizeEnvironment(user?.exchange_environment);
-          if (!canonicalUserEnv) {
+          if (!canonicalUserEnv || !checkStagingExchangeEnvironment(this.env, canonicalUserEnv).allowed) {
             earlyErrorResponse = new Response(
               JSON.stringify({
                 success: false,
@@ -1929,15 +2415,21 @@ export class TradingBot {
             return;
           }
 
-          if (user?.exchange_name && approvedRecord.accountFingerprint) {
-            const expectedFingerprint = await computeAccountFingerprint({
-              userId,
-              exchangeName: user.exchange_name,
-              environment: canonicalUserEnv,
-              accountIdentifier: user.exchange_api_key_encrypted || user.exchange_api_key || null,
-              serverSecret: this.env.ENCRYPTION_KEY
-            });
-            if (approvedRecord.accountFingerprint.startsWith('fp_') && approvedRecord.accountFingerprint !== expectedFingerprint) {
+          const liveAccountFingerprint = user?.exchange_name
+            ? await computeAccountFingerprint({
+                userId,
+                exchangeName: user.exchange_name,
+                environment: canonicalUserEnv,
+                accountIdentifier: user.exchange_api_key_encrypted || user.exchange_api_key || null,
+                serverSecret: this.env.ENCRYPTION_KEY
+              })
+            : '';
+
+          if (user?.exchange_name) {
+            if (
+              !approvedRecord.accountFingerprint ||
+              (approvedRecord.accountFingerprint.startsWith('fp_') && approvedRecord.accountFingerprint !== liveAccountFingerprint)
+            ) {
               earlyErrorResponse = new Response(
                 JSON.stringify({
                   success: false,
@@ -1959,6 +2451,8 @@ export class TradingBot {
             activatedAt: new Date().toISOString(),
             exchangeName: user?.exchange_name ?? undefined,
             environment: canonicalUserEnv,
+            accountFingerprint: liveAccountFingerprint || approvedRecord.accountFingerprint,
+            orderType: approvedRecord.orderType,
             approvedSymbols: approvedRecord.approvedSymbols,
             approvalGeneration: approvedRecord.approvalGeneration,
           });
@@ -1972,11 +2466,30 @@ export class TradingBot {
           const activatedAtNow = Date.now();
 
           let updatedAlertsOnActivate: TradeAlert[] = [];
+          let committedActiveSessionAuth: ActiveSessionAuthorization | null = null;
           await this.state.storage.transaction(async (txn) => {
             const prevGen = await txn.get<number>('lock:alarmGeneration');
             committedGen = (typeof prevGen === 'number' && Number.isInteger(prevGen) && prevGen >= 0) ? prevGen + 1 : 1;
             const existingAlerts = ((await txn.get<TradeAlert[]>('alerts')) || this.runtimeState.alerts || []) as TradeAlert[];
             updatedAlertsOnActivate = this.expireStaleAlertsOnLifecycleTransition(existingAlerts, committedGen);
+            committedActiveSessionAuth = Object.freeze({
+              state: 'ACTIVE_SESSION_AUTHORIZED' as const,
+              authorizationScope: 'ANALYSIS_SESSION' as const,
+              approvalGeneration: approvedRecord.approvalGeneration,
+              alarmGeneration: committedGen,
+              userId,
+              budgetUsdt: approvedRecord.budgetUsdt,
+              approvedSymbols: [...approvedRecord.approvedSymbols],
+              monitoredSymbols: [...resolvedSymbols],
+              exchangeName: user?.exchange_name || approvedRecord.exchangeName,
+              environment: canonicalUserEnv,
+              accountFingerprint: liveAccountFingerprint || approvedRecord.accountFingerprint,
+              orderType: approvedRecord.orderType,
+              approvedAt: approvedRecord.approvedAt,
+              activatedAt: activatedAtNow,
+              authorizedAt: activatedAtNow,
+              symbolMetadataSnapshot: approvedRecord.symbolMetadataSnapshot || {},
+            });
             await txn.put('lock:alarmGeneration', committedGen);
             await txn.put('isActive', true);
             await txn.put('coinId', primaryCoinId);
@@ -2000,11 +2513,16 @@ export class TradingBot {
               await txn.delete('positionSize');
             }
             await txn.put('alerts', updatedAlertsOnActivate);
-            await txn.put('tradeActive', false);
+            const hasExistingOpenPositions = Array.isArray(this.runtimeState.activePositions) &&
+              this.runtimeState.activePositions.some((p: any) => p && p.status !== 'CLOSED' && p.status !== 'CANCELLED');
+            if (!hasExistingOpenPositions) {
+              await txn.put('tradeActive', false);
+            }
             await txn.put('logs', initialLogs);
             await txn.put('activatedAt', activatedAtNow);
             await txn.delete('lastPositionCheckAt');
             await txn.put('setupSnapshot', setupSnapshot);
+            await txn.put('activeSessionAuthorization', committedActiveSessionAuth);
           });
 
           this.alarmGeneration = committedGen;
@@ -2017,6 +2535,7 @@ export class TradingBot {
           this.runtimeState.positionSize = positionSize ?? undefined;
           this.runtimeState.alerts = updatedAlertsOnActivate;
           this.runtimeState.setupSnapshot = setupSnapshot;
+          this.runtimeState.activeSessionAuthorization = committedActiveSessionAuth;
         });
 
         if (earlyErrorResponse) {
@@ -2052,7 +2571,7 @@ export class TradingBot {
           }
 
           const activeEnv = normalizeEnvironment(user.exchange_environment);
-          if (!activeEnv) {
+          if (!activeEnv || !checkStagingExchangeEnvironment(this.env, activeEnv).allowed) {
             return new Response(
               JSON.stringify({
                 success: false,
@@ -2095,6 +2614,11 @@ export class TradingBot {
             { timestamp: new Date().toISOString(), level: 'info' as const, message: 'Bot deactivated by user.' },
           ]);
 
+          const hasLocalOpenPositions =
+            this.hasPendingSafetyWork() ||
+            (Array.isArray(this.runtimeState.activePositions) &&
+              this.runtimeState.activePositions.some((p: any) => p && p.status !== 'CLOSED' && p.status !== 'CANCELLED'));
+
           let updatedAlertsOnDeactivate: TradeAlert[] = [];
           await this.state.storage.transaction(async (txn) => {
             const prevGen = await txn.get<number>('lock:alarmGeneration');
@@ -2107,8 +2631,13 @@ export class TradingBot {
             await txn.put('monitoredSymbols', []);
             await txn.put('strategy', null);
             await txn.put('alerts', updatedAlertsOnDeactivate);
-            await txn.put('tradeActive', false);
+            if (!hasLocalOpenPositions) {
+              await txn.put('tradeActive', false);
+            }
             await txn.delete('newAnalysis');
+            await txn.delete('activeSessionAuthorization');
+            await this.purgeAllExecutionAuthorizations(txn);
+            // Preserve Domain 2 open-position protection state (activePositions, WAL/protection/close intents, locks, setupSnapshot)
             await txn.put('logs', nextLogs);
           });
 
@@ -2118,12 +2647,9 @@ export class TradingBot {
           this.runtimeState.monitoredSymbols = [];
           this.runtimeState.strategy = null as any;
           this.runtimeState.alerts = updatedAlertsOnDeactivate;
+          this.runtimeState.activeSessionAuthorization = null;
         });
-        if (await this.hasActiveExposure()) {
-          try { await this.state.storage.setAlarm(Date.now() + 60000); } catch (e) { /* ignore */ }
-        } else {
-          try { await this.state.storage.deleteAlarm(); } catch (e) { /* ignore */ }
-        }
+        await this.schedulePostLifecycleAlarm({ useLocalExposureOnly: true });
         return new Response(JSON.stringify({ success: true, message: 'Bot deactivated.', generation: committedGen }), { status: 200 });
       }
 
@@ -2144,27 +2670,117 @@ export class TradingBot {
             }
           } catch (_) {}
         }
-        if (this.runtimeState.isActive) {
-          try { await this.state.storage.setAlarm(Date.now() + ANALYSIS_INTERVAL_MS); } catch (_) {}
-        } else if (await this.hasLocalOrD1Exposure()) {
-          try { await this.state.storage.setAlarm(Date.now() + 60000); } catch (_) {}
-        }
-        return new Response(JSON.stringify({ success: true, message: 'Credentials cache invalidated.' }), { status: 200 });
+
+        await this.runExclusiveLifecycle(async () => {
+          const wasActive = Boolean(this.runtimeState.isActive);
+          const hasLocalOpenPositions =
+            this.hasPendingSafetyWork() ||
+            (Array.isArray(this.runtimeState.activePositions) &&
+              this.runtimeState.activePositions.some((p: any) => p && p.status !== 'CLOSED' && p.status !== 'CANCELLED'));
+          let committedGen = this.alarmGeneration;
+          let updatedAlerts: TradeAlert[] | null = null;
+
+          const runReloadTxn = async (txn: DurableObjectTransaction | DurableObjectStorage) => {
+            await txn.delete('activeSessionAuthorization');
+            await txn.delete('approvedCandidateRecord');
+            await txn.delete('discoveryApprovalRecord');
+            await this.purgeAllExecutionAuthorizations(txn);
+            if (wasActive) {
+              const prevGen = await txn.get<number>('lock:alarmGeneration');
+              committedGen = (typeof prevGen === 'number' && Number.isInteger(prevGen) && prevGen >= 0) ? prevGen + 1 : 1;
+              const existingAlerts = ((await txn.get<TradeAlert[]>('alerts')) || this.runtimeState.alerts || []) as TradeAlert[];
+              updatedAlerts = this.expireStaleAlertsOnLifecycleTransition(existingAlerts, committedGen);
+              await txn.put('lock:alarmGeneration', committedGen);
+              await txn.put('isActive', false);
+              await txn.put('coinId', null);
+              await txn.put('monitoredSymbols', []);
+              await txn.put('strategy', null);
+              await txn.put('alerts', updatedAlerts);
+              if (!hasLocalOpenPositions) {
+                await txn.put('tradeActive', false);
+              }
+              await txn.delete('newAnalysis');
+            }
+            // Preserve Domain 2 open-position protection state (activePositions, WAL/protection/close intents, locks, setupSnapshot)
+          };
+          if (typeof this.state.storage.transaction === 'function') {
+            await this.state.storage.transaction(runReloadTxn);
+          } else {
+            await runReloadTxn(this.state.storage);
+          }
+
+          this.runtimeState.activeSessionAuthorization = null;
+          this.runtimeState.approvedCandidateRecord = null;
+          this.runtimeState.discoveryApprovalRecord = null;
+          if (wasActive) {
+            this.alarmGeneration = committedGen;
+            this.runtimeState.isActive = false;
+            this.runtimeState.coinId = null as any;
+            this.runtimeState.monitoredSymbols = [];
+            this.runtimeState.strategy = null as any;
+            if (updatedAlerts) {
+              this.runtimeState.alerts = updatedAlerts;
+            }
+          }
+          this.marketMetadataCache.clear();
+        });
+
+        await this.schedulePostLifecycleAlarm({ useLocalExposureOnly: true });
+        return new Response(JSON.stringify({ success: true, message: 'Credentials cache and authorization state invalidated.' }), { status: 200 });
       }
 
       case '/exchange-invalidated': {
         this.invalidateCredentialsCache();
         this.lastAccountBalance = null;
         this.lastBalanceFetchedAt = 0;
-        if (this.runtimeState.isActive) {
+        await this.runExclusiveLifecycle(async () => {
+          const hasLocalOpenPositions =
+            this.hasPendingSafetyWork() ||
+            (Array.isArray(this.runtimeState.activePositions) &&
+              this.runtimeState.activePositions.some((p: any) => p && p.status !== 'CLOSED' && p.status !== 'CANCELLED'));
+          let committedGen = 1;
+          let updatedAlerts: TradeAlert[] = [];
+
+          const runInvalidateTxn = async (txn: DurableObjectTransaction | DurableObjectStorage) => {
+            const prevGen = await txn.get<number>('lock:alarmGeneration');
+            committedGen = (typeof prevGen === 'number' && Number.isInteger(prevGen) && prevGen >= 0) ? prevGen + 1 : 1;
+            const existingAlerts = ((await txn.get<TradeAlert[]>('alerts')) || this.runtimeState.alerts || []) as TradeAlert[];
+            updatedAlerts = this.expireStaleAlertsOnLifecycleTransition(existingAlerts, committedGen);
+            await txn.put('lock:alarmGeneration', committedGen);
+            await txn.put('isActive', false);
+            await txn.put('coinId', null);
+            await txn.put('monitoredSymbols', []);
+            await txn.put('strategy', null);
+            await txn.put('alerts', updatedAlerts);
+            if (!hasLocalOpenPositions) {
+              await txn.put('tradeActive', false);
+            }
+            await txn.delete('newAnalysis');
+            await txn.delete('activeSessionAuthorization');
+            await txn.delete('approvedCandidateRecord');
+            await txn.delete('discoveryApprovalRecord');
+            await this.purgeAllExecutionAuthorizations(txn);
+            // Preserve Domain 2 open-position protection state (activePositions, WAL/protection/close intents, locks, setupSnapshot)
+          };
+          if (typeof this.state.storage.transaction === 'function') {
+            await this.state.storage.transaction(runInvalidateTxn);
+          } else {
+            await runInvalidateTxn(this.state.storage);
+          }
+
+          this.alarmGeneration = committedGen;
           this.runtimeState.isActive = false;
-          await this.state.storage.put('isActive', false);
-          await this.state.storage.put('tradeActive', false);
-        }
-        if (await this.hasLocalOrD1Exposure()) {
-          try { await this.state.storage.setAlarm(Date.now() + 60000); } catch (_) {}
-        }
-        return new Response(JSON.stringify({ success: true, message: 'Exchange invalidated: credentials purged and bot deactivated.' }), { status: 200 });
+          this.runtimeState.coinId = null as any;
+          this.runtimeState.monitoredSymbols = [];
+          this.runtimeState.strategy = null as any;
+          this.runtimeState.alerts = updatedAlerts;
+          this.runtimeState.activeSessionAuthorization = null;
+          this.runtimeState.approvedCandidateRecord = null;
+          this.runtimeState.discoveryApprovalRecord = null;
+          this.marketMetadataCache.clear();
+        });
+        await this.schedulePostLifecycleAlarm({ useLocalExposureOnly: true });
+        return new Response(JSON.stringify({ success: true, message: 'Exchange invalidated: credentials and authorization purged and bot deactivated.' }), { status: 200 });
       }
 
       case '/scanner-state': {
@@ -2325,7 +2941,7 @@ export class TradingBot {
               }
 
               const reconEnv = normalizeEnvironment(userKeys.exchange_environment);
-              if (!reconEnv) {
+              if (!reconEnv || !checkStagingExchangeEnvironment(this.env, reconEnv).allowed) {
                 throw new UnifiedError('Invalid or missing exchange environment for execution status reconciliation', 'INVALID_ENVIRONMENT', undefined, undefined, 400);
               }
 
@@ -2425,7 +3041,7 @@ export class TradingBot {
               }
 
               const reconEnv = normalizeEnvironment(userKeys.exchange_environment);
-              if (!reconEnv) {
+              if (!reconEnv || !checkStagingExchangeEnvironment(this.env, reconEnv).allowed) {
                 throw new UnifiedError('Invalid or missing exchange environment for execution status reconciliation', 'INVALID_ENVIRONMENT', undefined, undefined, 400);
               }
 
@@ -2592,11 +3208,12 @@ export class TradingBot {
             );
           }
 
-          // Transition alert status to dismissed
+          // Transition alert status to dismissed and immediately revoke its Boundary B execution grant
           alert.status = 'dismissed';
           const pruned = this.pruneAlerts(alerts);
           await this.persistState('alerts', pruned);
           this.runtimeState.alerts = alerts;
+          await this.revokeExecutionAuthorization(alert.id, 'ALERT_DISMISSED');
 
           console.log(`[ALERT_DISMISSED] id=${alert.id} symbol=${alert.symbol} strategy=${alert.strategy} timestamp=${new Date().toISOString()}`);
 
@@ -2617,14 +3234,16 @@ export class TradingBot {
           {
             journey: 'JOURNEY_B_AUTONOMOUS',
             environment:
+              (this.runtimeState.isActive ? normalizeEnvironment(this.runtimeState.activeSessionAuthorization?.environment) : undefined) ||
               normalizeEnvironment(this.runtimeState.approvedCandidateRecord?.environment) ||
               normalizeEnvironment(this.cachedCredentials?.environment) ||
-              this.env.ENVIRONMENT,
+              undefined,
             userId: this.runtimeState.userId,
             botId: this.state?.id?.toString?.(),
             cycleId: `exec_${Date.now()}`,
-            traceId: `trc_${crypto.randomUUID()}`,
-            emitter: this.pipelineEmitter,
+            traceId: getTelemetryContext()?.traceId ?? traceId,
+            emitter: fetchEmitter,
+            waitUntil,
           },
           async () => {
         console.log(`[DIAGNOSTIC] [STAGE: EXECUTE_TRADE_REQUEST_RECEIVED] timestamp=${new Date().toISOString()}`);
@@ -2839,23 +3458,14 @@ export class TradingBot {
             }
           }
 
-          // Signal TTL Enforcement (5 minutes = 300,000ms)
-          const MAX_SIGNAL_AGE_MS = 300000;
-          const signalAgeMs = Date.now() - new Date(target.timestamp).getTime();
-          if (signalAgeMs > MAX_SIGNAL_AGE_MS) {
-            console.warn(`[SAFETY GATE] Rejected stale signal execution. Age: ${signalAgeMs}ms. AlertId: ${target.id}`);
-            target.status = 'expired';
-            await this.persistState('alerts', this.pruneAlerts(alerts));
-            return new Response(JSON.stringify({ error: `Signal has expired. Maximum allowed execution latency is 5 minutes.` }), { status: 400 });
-          }
-
-          // Fence A: Provenance, Active-State, and Generation Validation
-          const [persistedIsActive, currentGen] = await Promise.all([
+          // Fence A: Strict Server-Authoritative Autonomous Provenance, Active-State, Generation, and Boundary A + B Authorization (Zero Wall-Clock Expiry)
+          const [persistedIsActive, currentGen, activeAuth] = await Promise.all([
             this.state.storage.get<boolean>('isActive'),
             this.state.storage.get<number>('lock:alarmGeneration'),
+            this.state.storage.get<ActiveSessionAuthorization>('activeSessionAuthorization'),
           ]);
+          this.runtimeState.activeSessionAuthorization = activeAuth ?? null;
 
-          const isAutonomousStrategy = typeof target.strategy === 'string' && target.strategy.endsWith('_NEW');
           if ((target.source as string | undefined) === 'MANUAL') {
             console.warn(`[SAFETY GATE] Rejected alert ${target.id}: obsolete manual trade alerts are no longer supported`);
             return new Response(
@@ -2868,175 +3478,130 @@ export class TradingBot {
             );
           }
 
+          // Condition 1: Never authorize requests merely because provenance or generation fields are missing.
           if (target.source !== 'AUTONOMOUS') {
-            const requiresExplicitProvenance =
-              target.source !== undefined ||
-              target.id === '97f8210e-b1d9-4e36-a45f-34ea8240653e' ||
-              isAutonomousStrategy ||
-              target.generation !== undefined ||
-              persistedIsActive !== undefined ||
-              currentGen !== undefined;
-
-            if (requiresExplicitProvenance) {
-              console.warn(`[SAFETY GATE] Rejected alert ${target.id}: missing or invalid provenance (source=${(target as any).source})`);
-              return new Response(
-                JSON.stringify({
-                  success: false,
-                  code: 'INVALID_ALERT_PROVENANCE',
-                  error: 'Alert provenance is missing or belongs to an obsolete or invalid alarm generation.',
-                }),
-                { status: 409, headers: { 'Content-Type': 'application/json' } }
-              );
-            }
+            console.warn(`[SAFETY GATE] Rejected alert ${target.id}: missing or untrusted alert provenance (source=${String((target as any).source)})`);
+            return new Response(
+              JSON.stringify({
+                success: false,
+                code: 'INVALID_ALERT_PROVENANCE',
+                error: 'Alert provenance is missing or invalid. Only server-generated autonomous alerts may execute.',
+              }),
+              { status: 409, headers: { 'Content-Type': 'application/json' } }
+            );
           }
 
-          const isAutonomousAlert = target.source === 'AUTONOMOUS' || isAutonomousStrategy;
+          const isAutonomousAlert = true;
 
-          if (isAutonomousAlert) {
-            if (persistedIsActive !== true || this.runtimeState.isActive !== true) {
-              console.warn(`[SAFETY GATE] Rejected autonomous alert ${target.id}: bot is inactive (persisted=${persistedIsActive}, runtime=${this.runtimeState.isActive})`);
-              return new Response(
-                JSON.stringify({
-                  success: false,
-                  code: 'BOT_INACTIVE_AUTONOMOUS_REJECTED',
-                  error: 'Autonomous trade alert rejected because the bot is inactive.',
-                }),
-                { status: 409, headers: { 'Content-Type': 'application/json' } }
-              );
-            }
-
-            const hasValidCurrentGen = typeof currentGen === 'number' && Number.isInteger(currentGen) && currentGen > 0;
-            const alertGen = target.generation;
-            const hasValidAlertGen = typeof alertGen === 'number' && Number.isInteger(alertGen) && alertGen > 0;
-            if (!hasValidCurrentGen || !hasValidAlertGen || alertGen !== currentGen) {
-              console.warn(`[SAFETY GATE] Rejected autonomous alert ${target.id}: obsolete or invalid alarm generation (alert gen: ${target.generation}, current: ${currentGen})`);
-              return new Response(
-                JSON.stringify({
-                  success: false,
-                  code: 'STALE_AUTONOMOUS_GENERATION',
-                  error: 'Alert belongs to an obsolete or invalid alarm generation.',
-                }),
-                { status: 409, headers: { 'Content-Type': 'application/json' } }
-              );
-            }
+          if (persistedIsActive !== true || this.runtimeState.isActive !== true) {
+            console.warn(`[SAFETY GATE] Rejected autonomous alert ${target.id}: bot is inactive (persisted=${persistedIsActive}, runtime=${this.runtimeState.isActive})`);
+            return new Response(
+              JSON.stringify({
+                success: false,
+                code: 'BOT_INACTIVE_AUTONOMOUS_REJECTED',
+                error: 'Autonomous trade alert rejected because the bot is inactive.',
+              }),
+              { status: 409, headers: { 'Content-Type': 'application/json' } }
+            );
           }
 
-          // [SAFETY GATE: FAIL-CLOSED AUTHORITATIVE BUDGET APPROVAL GATE]
-          const approvedRecord = (await this.state.storage.get<ApprovedCandidateRecord>('approvedCandidateRecord')) ?? null;
-          this.runtimeState.approvedCandidateRecord = approvedRecord;
+          const hasValidCurrentGen = typeof currentGen === 'number' && Number.isInteger(currentGen) && currentGen > 0;
+          const alertGen = target.generation;
+          const hasValidAlertGen = typeof alertGen === 'number' && Number.isInteger(alertGen) && alertGen > 0;
+          if (!hasValidCurrentGen || !hasValidAlertGen || alertGen !== currentGen) {
+            console.warn(`[SAFETY GATE] Rejected autonomous alert ${target.id}: obsolete or invalid alarm generation (alert gen: ${target.generation}, current: ${currentGen})`);
+            return new Response(
+              JSON.stringify({
+                success: false,
+                code: 'STALE_AUTONOMOUS_GENERATION',
+                error: 'Alert belongs to an obsolete or invalid alarm generation.',
+              }),
+              { status: 409, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          // [SAFETY GATE: STRICT ACTIVE-SESSION AUTHORIZATION — ZERO DISCOVERY FALLBACK]
           if (
-            !approvedRecord ||
-            approvedRecord.approvalState !== 'FINAL_APPROVED' ||
-            approvedRecord.expiresAt <= Date.now()
+            !activeAuth ||
+            activeAuth.state !== 'ACTIVE_SESSION_AUTHORIZED' ||
+            activeAuth.alarmGeneration !== currentGen
           ) {
-            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: No valid unexpired approval record found for alert ${alertId}.`);
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Missing or invalid persisted activeSessionAuthorization for alert ${alertId}.`);
             return new Response(JSON.stringify({
               success: false,
-              code: 'APPROVAL_EXPIRED',
-              error: 'Execution rejected: Trade approval is missing or expired. A fresh candidate scan is required.'
+              code: 'ACTIVE_SESSION_AUTHORIZATION_REQUIRED',
+              error: 'Execution rejected: Valid persisted active-session authorization is required for autonomous execution.'
             }), { status: 409, headers: { 'Content-Type': 'application/json' } });
           }
 
-          if (approvedRecord.userId && approvedRecord.userId !== userId) {
-            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: User ID mismatch (alert userId: ${userId}, approval userId: ${approvedRecord.userId}).`);
+          if (activeAuth.userId !== userId) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: User ID mismatch (alert userId: ${userId}, activeAuth userId: ${activeAuth.userId}).`);
             return new Response(JSON.stringify({
               success: false,
               code: 'USER_MISMATCH',
-              error: 'Execution rejected: Trade approval user does not match session user.'
+              error: 'Execution rejected: Active session authorization user does not match session user.'
             }), { status: 403, headers: { 'Content-Type': 'application/json' } });
           }
 
+          // Single Fresh Live D1 User Row Load (reused within this execution invocation; zero cross-cycle caching)
           let userRow: any = null;
           try {
             userRow = await this.env.DB.prepare(
-              'SELECT exchange_name, exchange_environment, exchange_region, exchange_api_key, exchange_api_key_iv, exchange_api_key_encrypted, exchange_api_key_salt, exchange_api_secret_iv, exchange_api_secret_encrypted, exchange_api_secret_salt FROM users WHERE id = ?'
+              'SELECT exchange_name, exchange_environment, exchange_region, exchange_connection_status, exchange_api_key, exchange_api_key_iv, exchange_api_key_encrypted, exchange_api_key_salt, exchange_api_secret_iv, exchange_api_secret_encrypted, exchange_api_secret_salt, exchange_api_passphrase_iv, exchange_api_passphrase_encrypted, exchange_api_passphrase_salt, fcm_token FROM users WHERE id = ?'
             ).bind(userId).first<any>();
           } catch (_) {}
 
-          if (userRow?.exchange_name) {
-            if (approvedRecord.exchangeName && approvedRecord.exchangeName.toLowerCase() !== userRow.exchange_name.toLowerCase()) {
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'EXCHANGE_MISMATCH',
-                error: `Execution rejected: Approved exchange (${approvedRecord.exchangeName}) does not match active exchange (${userRow.exchange_name}).`
-              }), { status: 403, headers: { 'Content-Type': 'application/json' } });
-            }
-            const hasExplicitUserEnv = 'exchange_environment' in userRow;
-            const hasExplicitApprovedEnv = 'environment' in approvedRecord && approvedRecord.environment !== undefined;
-            const canonicalUserEnv = hasExplicitUserEnv
-              ? normalizeEnvironment(userRow.exchange_environment)
-              : normalizeEnvironment(approvedRecord.environment);
-            if (!canonicalUserEnv) {
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'INVALID_ENVIRONMENT',
-                error: 'Execution rejected: Active exchange environment is missing or invalid.'
-              }), { status: 400, headers: { 'Content-Type': 'application/json' } });
-            }
-            const canonicalApprovedEnv = hasExplicitApprovedEnv
-              ? normalizeEnvironment(approvedRecord.environment)
-              : canonicalUserEnv;
-            if (!canonicalApprovedEnv) {
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'INVALID_ENVIRONMENT',
-                error: 'Execution rejected: Approved candidate environment is missing or invalid.'
-              }), { status: 400, headers: { 'Content-Type': 'application/json' } });
-            }
-            if (canonicalApprovedEnv !== canonicalUserEnv) {
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'ENVIRONMENT_MISMATCH',
-                error: `Execution rejected: Approved environment (${approvedRecord.environment}) does not match active environment (${userRow.exchange_environment}).`
-              }), { status: 403, headers: { 'Content-Type': 'application/json' } });
-            }
-            const expectedFingerprint = await computeAccountFingerprint({
-              userId,
-              exchangeName: userRow.exchange_name,
-              environment: canonicalUserEnv,
-              accountIdentifier: userRow.exchange_api_key_encrypted || userRow.exchange_api_key || null,
-              serverSecret: this.env.ENCRYPTION_KEY
-            });
-            if (approvedRecord.accountFingerprint && approvedRecord.accountFingerprint.startsWith('fp_') && approvedRecord.accountFingerprint !== expectedFingerprint) {
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'ACCOUNT_FINGERPRINT_MISMATCH',
-                error: 'Execution rejected: Candidate approval account fingerprint does not match active exchange account.'
-              }), { status: 403, headers: { 'Content-Type': 'application/json' } });
-            }
+          if (!userRow) {
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'AUTHENTICATION_FAILED',
+              error: 'Execution rejected: Unable to verify live exchange account state from database.'
+            }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          const liveBindingCheck = await this.verifyLiveUserAccountBinding(activeAuth, {
+            userId,
+            exchangeName: userRow.exchange_name,
+            environment: userRow.exchange_environment,
+            connectionStatus: userRow.exchange_connection_status,
+            accountIdentifier: userRow.exchange_api_key_encrypted || userRow.exchange_api_key || null,
+          });
+          if (!liveBindingCheck.ok) {
+            return new Response(JSON.stringify({
+              success: false,
+              code: liveBindingCheck.code,
+              error: `Execution rejected: ${liveBindingCheck.error}`
+            }), { status: liveBindingCheck.httpStatus, headers: { 'Content-Type': 'application/json' } });
           }
 
           // Authoritative TradeAlert Generation Verification:
-          // Autonomous alert MUST have approvalGeneration matching the current active approval generation.
-          if (isAutonomousAlert || target.approvalGeneration !== undefined) {
-            const effectiveAlertGen = target.approvalGeneration ?? target.generation;
-            if (effectiveAlertGen == null || effectiveAlertGen !== approvedRecord.approvalGeneration) {
-              console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Alert approval generation (${effectiveAlertGen}) does not match current active approval (${approvedRecord.approvalGeneration}).`);
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'STALE_APPROVAL_GENERATION',
-                error: `Execution rejected: Alert approval generation (${effectiveAlertGen}) does not match current active approval (${approvedRecord.approvalGeneration}).`
-              }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-            }
+          // Autonomous alert MUST have approvalGeneration matching the committed active session authorization.
+          if (target.approvalGeneration == null || target.approvalGeneration !== activeAuth.approvalGeneration) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Alert approval generation (${target.approvalGeneration}) does not match active session authorization (${activeAuth.approvalGeneration}).`);
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'STALE_APPROVAL_GENERATION',
+              error: `Execution rejected: Alert approval generation (${target.approvalGeneration}) does not match current active approval (${activeAuth.approvalGeneration}).`
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
           }
 
           // Client-supplied generation is purely a consistency check, never the source of authority
           const requestApprovalGen = typeof requestBody?.approvalGeneration === 'number'
             ? requestBody.approvalGeneration
             : (typeof requestBody?.approvalGeneration === 'string' ? parseInt(requestBody.approvalGeneration, 10) : undefined);
-          if (requestApprovalGen != null && !isNaN(requestApprovalGen) && requestApprovalGen !== approvedRecord.approvalGeneration) {
-            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Request approval generation mismatch (request: ${requestApprovalGen}, active: ${approvedRecord.approvalGeneration}). AlertId: ${target.id}`);
+          if (requestApprovalGen != null && !isNaN(requestApprovalGen) && requestApprovalGen !== activeAuth.approvalGeneration) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Request approval generation mismatch (request: ${requestApprovalGen}, active: ${activeAuth.approvalGeneration}). AlertId: ${target.id}`);
             return new Response(JSON.stringify({
               success: false,
               code: 'STALE_APPROVAL_GENERATION',
-              error: `Execution rejected: Request approval generation (${requestApprovalGen}) does not match current active approval (${approvedRecord.approvalGeneration}).`
+              error: `Execution rejected: Request approval generation (${requestApprovalGen}) does not match current active approval (${activeAuth.approvalGeneration}).`
             }), { status: 409, headers: { 'Content-Type': 'application/json' } });
           }
 
           const targetCanonicalSymbol = normalizeCanonicalSymbol(target.symbol);
-          const isSymbolApproved = approvedRecord.approvedSymbols.some(s => normalizeCanonicalSymbol(s) === targetCanonicalSymbol);
+          const isSymbolApproved = activeAuth.approvedSymbols.some(s => normalizeCanonicalSymbol(s) === targetCanonicalSymbol);
           if (!isSymbolApproved) {
-            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Symbol ${target.symbol} is not in approved candidate list.`);
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Symbol ${target.symbol} is not in active session approved candidate list.`);
             return new Response(JSON.stringify({
               success: false,
               code: 'SYMBOL_NOT_APPROVED',
@@ -3046,12 +3611,12 @@ export class TradingBot {
 
           const rawPositionSize = target.requestedBudget ?? target.positionSize;
           if (rawPositionSize != null && typeof rawPositionSize === 'number' && !isNaN(rawPositionSize) && rawPositionSize > 0) {
-            if (!new BigNumber(rawPositionSize).isEqualTo(new BigNumber(approvedRecord.budgetUsdt))) {
-              console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Alert budget ($${rawPositionSize}) does not match approved budget ($${approvedRecord.budgetUsdt}).`);
+            if (!new BigNumber(rawPositionSize).isEqualTo(new BigNumber(activeAuth.budgetUsdt))) {
+              console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Alert budget ($${rawPositionSize}) does not match active session budget ($${activeAuth.budgetUsdt}).`);
               return new Response(JSON.stringify({
                 success: false,
                 code: 'BUDGET_MISMATCH',
-                error: `Execution rejected: Trade budget ($${rawPositionSize}) does not match approved budget ($${approvedRecord.budgetUsdt}).`
+                error: `Execution rejected: Trade budget ($${rawPositionSize}) does not match approved budget ($${activeAuth.budgetUsdt}).`
               }), { status: 409, headers: { 'Content-Type': 'application/json' } });
             }
           }
@@ -3119,6 +3684,99 @@ export class TradingBot {
                 error: `Execution rejected: Submitted quantity (${submittedQuantity}) does not match the approved quantity stored in alert (${storedQuantity}).`
               }), { status: 409, headers: { 'Content-Type': 'application/json' } });
             }
+          }
+
+          // [SAFETY GATE: BOUNDARY B — SERVER-AUTHORITATIVE PER-ALERT EXECUTION GRANT (ZERO WALL-CLOCK TTL, SINGLE-USE, ACCOUNT-BOUND)]
+          const execGrant = (await this.state.storage.get<TradeExecutionAuthorization>(`executionAuth:${target.id}`)) ?? null;
+          if (!execGrant) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Missing server-authoritative execution grant for alert ${target.id}.`);
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'EXECUTION_AUTHORIZATION_REQUIRED',
+              error: 'Execution rejected: Missing valid server-authoritative trade execution authorization.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (execGrant.status === 'REVOKED') {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Execution grant revoked (${execGrant.revocationReason || 'REVOKED'}) for alert ${target.id}.`);
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'EXECUTION_AUTHORIZATION_REVOKED',
+              error: `Execution rejected: Trade execution authorization was revoked (${execGrant.revocationReason || 'REVOKED'}).`
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (execGrant.status === 'CONSUMED' && !isRetryAttempt) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Execution grant already consumed for alert ${target.id}.`);
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'EXECUTION_AUTHORIZATION_ALREADY_USED',
+              error: 'Execution rejected: Trade execution authorization has already been consumed.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (execGrant.alertId !== target.id || execGrant.userId !== userId) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Execution grant identity mismatch for alert ${target.id}.`);
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'USER_MISMATCH',
+              error: 'Execution rejected: Trade execution authorization does not match alert or session user.'
+            }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (execGrant.alarmGeneration !== currentGen) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Execution grant alarm generation (${execGrant.alarmGeneration}) does not match current (${currentGen}).`);
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'STALE_AUTONOMOUS_GENERATION',
+              error: 'Execution rejected: Trade execution authorization belongs to an obsolete alarm generation.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (execGrant.approvalGeneration !== activeAuth.approvalGeneration) {
+            console.error(`[SAFETY GATE: FATAL] Rejected trade execution: Execution grant approval generation (${execGrant.approvalGeneration}) does not match active (${activeAuth.approvalGeneration}).`);
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'STALE_APPROVAL_GENERATION',
+              error: 'Execution rejected: Trade execution authorization belongs to an obsolete approval generation.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (normalizeCanonicalSymbol(execGrant.symbol) !== targetCanonicalSymbol) {
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'MISMATCHED_ALERT_SYMBOL',
+              error: 'Execution rejected: Trade execution authorization symbol does not match alert symbol.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (execGrant.side !== ((target.side || 'BUY').toUpperCase() as 'BUY' | 'SELL')) {
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'MISMATCHED_ALERT_SIDE',
+              error: 'Execution rejected: Trade execution authorization side does not match alert side.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (!new BigNumber(execGrant.budgetUsdt).isEqualTo(new BigNumber(activeAuth.budgetUsdt))) {
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'BUDGET_MISMATCH',
+              error: 'Execution rejected: Trade execution authorization budget does not match active session budget.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (Math.abs(execGrant.approvedQuantity - storedQuantity) > 1e-6) {
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'QUANTITY_TAMPERED',
+              error: 'Execution rejected: Alert quantity does not match execution authorization quantity.'
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
+          const grantBindingCheck = await this.verifyLiveUserAccountBinding(execGrant, {
+            userId,
+            exchangeName: userRow.exchange_name,
+            environment: userRow.exchange_environment,
+            connectionStatus: userRow.exchange_connection_status,
+            accountIdentifier: userRow.exchange_api_key_encrypted || userRow.exchange_api_key || null,
+          });
+          if (!grantBindingCheck.ok) {
+            return new Response(JSON.stringify({
+              success: false,
+              code: grantBindingCheck.code,
+              error: `Execution rejected: ${grantBindingCheck.error}`
+            }), { status: grantBindingCheck.httpStatus, headers: { 'Content-Type': 'application/json' } });
           }
 
 
@@ -3289,9 +3947,8 @@ export class TradingBot {
               return new Response(JSON.stringify({ error: 'Failed to verify persistence readiness. Execution halted.' }), { status: 500 });
             }
 
-            const userKeys = await this.env.DB.prepare(
-              'SELECT exchange_api_key, exchange_api_key_iv, exchange_api_key_encrypted, exchange_api_key_salt, exchange_api_secret_iv, exchange_api_secret_encrypted, exchange_api_secret_salt, exchange_api_passphrase_iv, exchange_api_passphrase_encrypted, exchange_api_passphrase_salt, exchange_name, exchange_environment, exchange_region, fcm_token FROM users WHERE id = ?'
-            ).bind(userId).first<any>();
+            // Reuse the single fresh live D1 userRow loaded earlier in this same /execute-trade invocation
+            const userKeys = userRow;
 
             const hasApiKey = Boolean(userKeys?.exchange_api_key_encrypted || userKeys?.exchange_api_key);
             if (!userKeys?.exchange_name || !hasApiKey || !userKeys?.exchange_api_secret_encrypted) {
@@ -3299,46 +3956,7 @@ export class TradingBot {
               return new Response(JSON.stringify({ error: 'User has not configured their exchange API keys.' }), { status: 400 });
             }
 
-            if (approvedRecord.exchangeName && userKeys?.exchange_name && approvedRecord.exchangeName.toLowerCase() !== userKeys.exchange_name.toLowerCase()) {
-              await releasePreReservation('EXCHANGE_MISMATCH');
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'EXCHANGE_MISMATCH',
-                error: `Execution rejected: Approved exchange (${approvedRecord.exchangeName}) does not match configured exchange (${userKeys.exchange_name}).`
-              }), { status: 403, headers: { 'Content-Type': 'application/json' } });
-            }
-            const hasExplicitUserKeysEnv = userKeys && ('exchange_environment' in userKeys);
-            const hasExplicitApprovedExecEnv = 'environment' in approvedRecord && approvedRecord.environment !== undefined;
-            const canonicalUserKeysEnv = hasExplicitUserKeysEnv
-              ? normalizeEnvironment(userKeys?.exchange_environment)
-              : normalizeEnvironment(approvedRecord.environment);
-            if (!canonicalUserKeysEnv) {
-              await releasePreReservation('INVALID_ENVIRONMENT');
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'INVALID_ENVIRONMENT',
-                error: 'Execution rejected: Configured exchange environment is missing or invalid.'
-              }), { status: 400, headers: { 'Content-Type': 'application/json' } });
-            }
-            const canonicalApprovedExecEnv = hasExplicitApprovedExecEnv
-              ? normalizeEnvironment(approvedRecord.environment)
-              : canonicalUserKeysEnv;
-            if (!canonicalApprovedExecEnv) {
-              await releasePreReservation('INVALID_ENVIRONMENT');
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'INVALID_ENVIRONMENT',
-                error: 'Execution rejected: Approved candidate environment is missing or invalid.'
-              }), { status: 400, headers: { 'Content-Type': 'application/json' } });
-            }
-            if (canonicalApprovedExecEnv !== canonicalUserKeysEnv) {
-              await releasePreReservation('ENVIRONMENT_MISMATCH');
-              return new Response(JSON.stringify({
-                success: false,
-                code: 'ENVIRONMENT_MISMATCH',
-                error: `Execution rejected: Approved environment (${approvedRecord.environment}) does not match configured environment (${userKeys.exchange_environment}).`
-              }), { status: 403, headers: { 'Content-Type': 'application/json' } });
-            }
+            const canonicalUserKeysEnv = liveBindingCheck.canonicalEnv;
 
             let decryptedApiKey: string | undefined = undefined;
             if (userKeys.exchange_api_key_iv && userKeys.exchange_api_key_encrypted) {
@@ -3726,50 +4344,24 @@ export class TradingBot {
               }
 
               // Strict Execution Protection: Validate that approved SL and TP remain valid relative to current market price
-              // Never silently modify approved SL or TP! Reject with HTTP 409 if market price has breached boundaries.
-              const isExecutionBuy = targetSideEnum === 'BUY';
-              if (isExecutionBuy) {
-                if (target.stopLoss !== undefined && currentPrice <= target.stopLoss) {
-                  console.error(`[SAFETY GATE: FATAL] Execution rejected: Current market price ($${currentPrice}) has breached or equaled approved Stop Loss ($${target.stopLoss}) for BUY on ${orderSymbol}. AlertId: ${target.id}`);
-                  await releasePreReservation('PRICE_BREACHED_STOP_LOSS');
-                  return new Response(JSON.stringify({
-                    success: false,
-                    code: 'PRICE_BREACHED_STOP_LOSS',
-                    error: 'PRICE_BREACHED_STOP_LOSS',
-                    message: `Execution rejected: Current market price ($${currentPrice}) has breached the approved Stop Loss ($${target.stopLoss}). A fresh TradeAlert is required.`
-                  }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-                }
-                if (target.takeProfit !== undefined && currentPrice >= target.takeProfit) {
-                  console.error(`[SAFETY GATE: FATAL] Execution rejected: Current market price ($${currentPrice}) has reached or exceeded approved Take Profit ($${target.takeProfit}) for BUY on ${orderSymbol}. AlertId: ${target.id}`);
-                  await releasePreReservation('PRICE_BREACHED_TAKE_PROFIT');
-                  return new Response(JSON.stringify({
-                    success: false,
-                    code: 'PRICE_BREACHED_TAKE_PROFIT',
-                    error: 'PRICE_BREACHED_TAKE_PROFIT',
-                    message: `Execution rejected: Current market price ($${currentPrice}) has reached the approved Take Profit ($${target.takeProfit}). A fresh TradeAlert is required.`
-                  }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-                }
-              } else {
-                if (target.stopLoss !== undefined && currentPrice >= target.stopLoss) {
-                  console.error(`[SAFETY GATE: FATAL] Execution rejected: Current market price ($${currentPrice}) has breached or equaled approved Stop Loss ($${target.stopLoss}) for SELL on ${orderSymbol}. AlertId: ${target.id}`);
-                  await releasePreReservation('PRICE_BREACHED_STOP_LOSS');
-                  return new Response(JSON.stringify({
-                    success: false,
-                    code: 'PRICE_BREACHED_STOP_LOSS',
-                    error: 'PRICE_BREACHED_STOP_LOSS',
-                    message: `Execution rejected: Current market price ($${currentPrice}) has breached the approved Stop Loss ($${target.stopLoss}). A fresh TradeAlert is required.`
-                  }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-                }
-                if (target.takeProfit !== undefined && currentPrice <= target.takeProfit) {
-                  console.error(`[SAFETY GATE: FATAL] Execution rejected: Current market price ($${currentPrice}) has reached or fallen below approved Take Profit ($${target.takeProfit}) for SELL on ${orderSymbol}. AlertId: ${target.id}`);
-                  await releasePreReservation('PRICE_BREACHED_TAKE_PROFIT');
-                  return new Response(JSON.stringify({
-                    success: false,
-                    code: 'PRICE_BREACHED_TAKE_PROFIT',
-                    error: 'PRICE_BREACHED_TAKE_PROFIT',
-                    message: `Execution rejected: Current market price ($${currentPrice}) has reached the approved Take Profit ($${target.takeProfit}). A fresh TradeAlert is required.`
-                  }), { status: 409, headers: { 'Content-Type': 'application/json' } });
-                }
+              // Never silently modify approved SL or TP! Reject with HTTP 409 and retire alert + revoke grant if market price has breached boundaries.
+              const livePriceBreachCode = this.isAlertPriceBreached(target, currentPrice);
+              if (livePriceBreachCode) {
+                const isSlBreach = livePriceBreachCode === 'PRICE_BREACHED_STOP_LOSS';
+                const boundaryVal = isSlBreach ? target.stopLoss : target.takeProfit;
+                const boundaryName = isSlBreach ? 'Stop Loss' : 'Take Profit';
+                console.error(`[SAFETY GATE: FATAL] Execution rejected: Current market price ($${currentPrice}) has breached approved ${boundaryName} ($${boundaryVal}) for ${targetSideEnum} on ${orderSymbol}. AlertId: ${target.id}`);
+                target.status = 'expired';
+                target.ineligibilityReason = livePriceBreachCode;
+                await this.persistState('alerts', this.pruneAlerts(alerts));
+                await this.revokeExecutionAuthorization(target.id, livePriceBreachCode);
+                await releasePreReservation(livePriceBreachCode);
+                return new Response(JSON.stringify({
+                  success: false,
+                  code: livePriceBreachCode,
+                  error: livePriceBreachCode,
+                  message: `Execution rejected: Current market price ($${currentPrice}) has ${isSlBreach ? 'breached' : 'reached'} the approved ${boundaryName} ($${boundaryVal}). A fresh TradeAlert is required.`
+                }), { status: 409, headers: { 'Content-Type': 'application/json' } });
               }
 
               // [SAFETY GATE: MANDATORY APPROVED QUANTITY INVARIANT BEFORE TRADE VALIDATION]
@@ -3795,7 +4387,7 @@ export class TradingBot {
                 markPrice: currentPrice,
                 quantity: approvedQuantity,
                 isApprovedQuantity: true,
-                maxBudgetUsdt: approvedRecord.budgetUsdt,
+                maxBudgetUsdt: activeAuth.budgetUsdt,
                 tradeValueUsdt: undefined
               }, {
                 schemaVersion: "2.0",
@@ -4041,14 +4633,14 @@ export class TradingBot {
               // Pre-Dispatch Execution Budget Safety Check
               const executablePrice = orderType === 'MARKET' ? currentPrice : (limitPrice || currentPrice);
               const estimatedExecutionNotional = new BigNumber(executionSnapshot.quantizedQuantity).multipliedBy(executablePrice);
-              if (estimatedExecutionNotional.isGreaterThan(new BigNumber(approvedRecord.budgetUsdt))) {
-                console.error(`[SAFETY GATE: FATAL] Execution rejected: Estimated execution notional ($${estimatedExecutionNotional.toFixed(4)} USDT) exceeds approved budget ($${approvedRecord.budgetUsdt} USDT). AlertId: ${target.id}`);
+              if (estimatedExecutionNotional.isGreaterThan(new BigNumber(activeAuth.budgetUsdt))) {
+                console.error(`[SAFETY GATE: FATAL] Execution rejected: Estimated execution notional ($${estimatedExecutionNotional.toFixed(4)} USDT) exceeds active session budget ($${activeAuth.budgetUsdt} USDT). AlertId: ${target.id}`);
                 await releasePreReservation('BUDGET_EXCEEDED_AT_EXECUTION');
                 return new Response(JSON.stringify({
                   success: false,
                   code: 'BUDGET_EXCEEDED_AT_EXECUTION',
                   error: 'BUDGET_EXCEEDED_AT_EXECUTION',
-                  message: `Execution rejected: Estimated execution notional ($${estimatedExecutionNotional.toFixed(4)} USDT) exceeds approved budget ($${new BigNumber(approvedRecord.budgetUsdt).toFixed(4)} USDT) due to market price drift.`
+                  message: `Execution rejected: Estimated execution notional ($${estimatedExecutionNotional.toFixed(4)} USDT) exceeds approved budget ($${new BigNumber(activeAuth.budgetUsdt).toFixed(4)} USDT) due to market price drift.`
                 }), { status: 409, headers: { 'Content-Type': 'application/json' } });
               }
 
@@ -4235,7 +4827,8 @@ export class TradingBot {
                   orderSymbol,
                   side,
                   clientOrderId,
-                  isAutonomousAlert
+                  isAutonomousAlert,
+                  isRetryAttempt
                 );
                 if (reservationIntent) {
                   reservationIntent.dispatchedAt = intentObj.dispatchedAt;
@@ -4526,26 +5119,63 @@ export class TradingBot {
                   throw e;
                 }
 
-                // Catch HTTP timeouts / 5xx / network errors after dispatch to enforce UNKNOWN state instead of FAILED
+                // Condition 2: After dispatch-lease acquisition, NEVER claim an order was cancelled or rejected
+                // unless the exchange returned an explicit deterministic pre-acceptance rejection.
+                // Any network, timeout, 5xx, 429, parse, abort, or unclassified exception transitions to UNKNOWN
+                // and goes through WAL + ReconciliationEngine.
                 const errStr = String(e?.message || e || '');
+                const errCode = String(e?.code || '').toUpperCase();
+                const statusNum = Number(e?.status ?? e?.httpStatus ?? 0);
                 const statusStr = String(e?.status || e?.httpStatus || '');
-                const isNetworkOrAmbiguousError =
-                  e?.code === 'EXCHANGE_NOT_REACHABLE' ||
-                  e?.code === 'EXCHANGE_TIMEOUT' ||
-                  e?.code === 'NETWORK_ERROR' ||
+                const isExplicitNetworkOrAmbiguous =
+                  errCode === 'EXCHANGE_NOT_REACHABLE' ||
+                  errCode === 'EXCHANGE_TIMEOUT' ||
+                  errCode === 'NETWORK_ERROR' ||
+                  errCode === 'RATE_LIMITED' ||
+                  statusNum === 429 ||
+                  statusStr.startsWith('5') ||
                   errStr.toLowerCase().includes('timeout') ||
                   errStr.toLowerCase().includes('timed out') ||
                   errStr.toLowerCase().includes('network') ||
+                  errStr.toLowerCase().includes('abort') ||
+                  errStr.toLowerCase().includes('fetch failed') ||
+                  errStr.toLowerCase().includes('econnreset') ||
                   errStr.includes('500') ||
                   errStr.includes('502') ||
                   errStr.includes('503') ||
-                  errStr.includes('504') ||
-                  statusStr.startsWith('5');
+                  errStr.includes('504');
 
-                if (isNetworkOrAmbiguousError) {
+                const DETERMINISTIC_PRE_ACCEPTANCE_CODES = new Set([
+                  'INSUFFICIENT_BALANCE',
+                  'INSUFFICIENT_FUNDS',
+                  'INVALID_ORDER',
+                  'INVALID_PARAMETERS',
+                  'INVALID_SYMBOL',
+                  'EXCHANGE_REJECTED',
+                  'RISK_GATE_REJECTED',
+                  'PERMISSION_DENIED',
+                  'AUTHENTICATION_FAILED',
+                  'BAD_REQUEST',
+                  'ORDER_REJECTED',
+                ]);
+                const hasBybitDeterministicRetCode =
+                  typeof e?.retCode === 'number' && Number.isFinite(e.retCode) && e.retCode !== 0 && e.retCode !== 10006;
+                const isDeterministicPreAcceptanceRejection =
+                  !isExplicitNetworkOrAmbiguous &&
+                  (DETERMINISTIC_PRE_ACCEPTANCE_CODES.has(errCode) ||
+                    hasBybitDeterministicRetCode ||
+                    statusNum === 400 ||
+                    statusNum === 401 ||
+                    statusNum === 403 ||
+                    statusNum === 422 ||
+                    errStr.includes('RISK_GATE_REJECTED') ||
+                    errStr.includes('Insufficient balance') ||
+                    errStr.includes('insufficient balance'));
+
+                if (!isDeterministicPreAcceptanceRejection) {
                   intentObj.status = 'UNKNOWN';
                   await this.persistIntentSnapshot(intentObj.intentId, intentObj);
-                  console.warn(`[DIAGNOSTIC] [STAGE: UNKNOWN_STATE] Ambiguous/network failure after dispatch for ${intentObj.intentId}. Transitioning to UNKNOWN and running immediate reconciliation.`);
+                  console.warn(`[DIAGNOSTIC] [STAGE: UNKNOWN_STATE] Uncertain/unclassified failure after dispatch for ${intentObj.intentId} (code=${errCode || 'NONE'}, status=${statusNum || 'NONE'}). Transitioning to UNKNOWN and running immediate reconciliation.`);
 
                   try {
                     const reconciled = await ReconciliationEngine.reconcile(
@@ -4572,9 +5202,9 @@ export class TradingBot {
                       takeProfit: latestIntent.exchangeConfirmedTakeProfit,
                     };
                     activeRawOrder = rawOrder;
-                  } else if (latestIntent.status === 'FAILED') {
+                  } else if (latestIntent.status === 'FAILED' && Number(latestIntent.actualExecutedQuantity || 0) === 0) {
                     throw e;
-                  } else if (latestIntent.status === 'ORDER_NOT_FOUND_AFTER_EXHAUSTIVE_RECONCILIATION' && latestIntent.flatnessAffirmativelyVerified) {
+                  } else if (latestIntent.status === 'ORDER_NOT_FOUND_AFTER_EXHAUSTIVE_RECONCILIATION' && latestIntent.flatnessAffirmativelyVerified && Number(latestIntent.actualExecutedQuantity || 0) === 0) {
                     throw e;
                   } else {
                     await this.setUnprotectedExposureLock({
@@ -4586,11 +5216,11 @@ export class TradingBot {
                       positionIdx: verifiedPositionIdx,
                       closeIntentId: `close_${intentObj.intentId}`,
                       lockedAt: Date.now(),
-                      reason: `Order ${intentObj.intentId} dispatch outcome is unknown due to network/timeout failure.`,
+                      reason: `Order ${intentObj.intentId} dispatch outcome is uncertain/ambiguous and pending WAL reconciliation.`,
                     });
                     try { await this.state.storage.setAlarm(Date.now() + 5000); } catch (_) {}
 
-                    const ambiguousErr: any = new Error(`UNKNOWN_STATE: Order ${intentObj.intentId} dispatch status is unknown due to network/timeout failure.`);
+                    const ambiguousErr: any = new Error(`UNKNOWN_STATE: Order ${intentObj.intentId} dispatch outcome is uncertain and pending reconciliation.`);
                     ambiguousErr.code = 'EXECUTION_OUTCOME_AMBIGUOUS';
                     ambiguousErr.httpStatus = 502;
                     ambiguousErr.intentStatus = latestIntent.status;
@@ -4788,7 +5418,7 @@ export class TradingBot {
               takeProfit: target.takeProfit,
               strategy: target.strategy,
               exchangeName: userKeys.exchange_name,
-              environment: userKeys.exchange_environment || 'mainnet',
+              environment: userKeys.exchange_environment || 'realnet',
               clientOrderId: clientOrderId,
               createdAt: new Date().toISOString()
             };
@@ -4828,13 +5458,9 @@ export class TradingBot {
               console.error('[trading-bot] FCM execution notification error:', fcmErr?.message || String(fcmErr));
             }
 
-            // Guard tradeActive against concurrent deactivation during in-flight network call
-            const latestActiveFlag = await this.state.storage.get<boolean>('isActive');
-            if (!isAutonomousAlert || (latestActiveFlag === true && this.runtimeState.isActive === true)) {
-              await this.state.storage.put('tradeActive', true);
-            } else {
-              await this.state.storage.put('tradeActive', false);
-            }
+            // Condition 2: If deactivation or authorization invalidation happened after dispatch-lease acquisition,
+            // the exchange accepted this position; keep tradeActive=true and ensure open-position/safety alarm runs.
+            await this.state.storage.put('tradeActive', true);
             await this.state.storage.put('tradeEntryTimestamp', new Date().toISOString());
             await this.state.storage.put('lastSuccessfulTradeAt', Date.now());
 
@@ -5040,6 +5666,10 @@ export class TradingBot {
                   }
                 });
 
+                if (!this.runtimeState.isActive) {
+                  await this.schedulePostLifecycleAlarm({ useLocalExposureOnly: true });
+                }
+
                 if (protCheck.emergencyClosed) {
                   return new Response(
                     JSON.stringify({
@@ -5068,6 +5698,12 @@ export class TradingBot {
                   );
                 }
               }
+            }
+
+            // Condition 2: If bot was deactivated/invalidated while this accepted order was in flight,
+            // ensure monitoring & recovery alarm stays scheduled for the newly opened position.
+            if (!this.runtimeState.isActive) {
+              await this.schedulePostLifecycleAlarm({ useLocalExposureOnly: true });
             }
           } else {
             emitStageSpan(
@@ -5131,7 +5767,6 @@ export class TradingBot {
           this.isExecutingTrade = false;
           this.isExecutingTradeAt = 0;
           await this.state.storage.put('isExecutingTrade', false);
-          flushTelemetry(this.getSafeDoWaitUntil(), this.pipelineEmitter);
         }
           }
         );
@@ -5200,7 +5835,7 @@ export class TradingBot {
 
         const exchangeName = (user?.exchange_name || 'bybit') as ExchangeName;
         const mockUserEnv = normalizeEnvironment(user?.exchange_environment);
-        const adapter = mockUserEnv
+        const adapter = mockUserEnv && checkStagingExchangeEnvironment(this.env, mockUserEnv).allowed
           ? await ExchangeManager.getProvider(exchangeName, {
               environment: mockUserEnv,
               region: resolveCanonicalRoutingRegion(user?.exchange_region),
@@ -5457,7 +6092,7 @@ export class TradingBot {
           if (userId) {
             const user = await this.env.DB.prepare('SELECT exchange_name, exchange_environment, exchange_region FROM users WHERE id = ?').bind(userId).first<{ exchange_name: string | null; exchange_environment: string | null; exchange_region: string | null }>();
             const healthEnv = normalizeEnvironment(user?.exchange_environment);
-            if (user?.exchange_name && healthEnv) {
+            if (user?.exchange_name && healthEnv && checkStagingExchangeEnvironment(this.env, healthEnv).allowed) {
               const adapter = await ExchangeManager.getProvider(user.exchange_name as ExchangeName, { environment: healthEnv, region: resolveCanonicalRoutingRegion(user.exchange_region) });
 
               if ((adapter as any).cacheMetrics) {
@@ -5507,12 +6142,14 @@ export class TradingBot {
           const currentGen = (await txn.get<number>('candidateApprovalGeneration')) || 0;
           newGen = currentGen + 1;
           await txn.put('candidateApprovalGeneration', newGen);
+          // Only clear in-flight staging record; NEVER delete committed approvedCandidateRecord or activeSessionAuthorization
           await txn.delete('discoveryApprovalRecord');
-          await txn.delete('approvedCandidateRecord');
         });
         this.runtimeState.candidateApprovalGeneration = newGen;
         this.runtimeState.discoveryApprovalRecord = null;
-        this.runtimeState.approvedCandidateRecord = null;
+        if (!this.runtimeState.isActive) {
+          this.marketMetadataCache.clear();
+        }
         return new Response(JSON.stringify({ success: true, generation: newGen }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -5522,6 +6159,7 @@ export class TradingBot {
       case '/discovery-approved-candidates': {
         const body = await request.json<{ record: ApprovedCandidateRecord }>().catch(() => null);
         const record = body?.record;
+        const currentGen = (await this.state.storage.get<number>('candidateApprovalGeneration')) || this.runtimeState.candidateApprovalGeneration || 0;
         if (record && !normalizeEnvironment(record.environment)) {
           return new Response(JSON.stringify({
             success: false,
@@ -5533,12 +6171,10 @@ export class TradingBot {
           !record ||
           record.approvalState !== 'DISCOVERY_APPROVED' ||
           typeof record.approvalGeneration !== 'number' ||
-          record.approvalGeneration !== this.runtimeState.candidateApprovalGeneration ||
+          record.approvalGeneration !== currentGen ||
           typeof record.budgetUsdt !== 'number' ||
           record.budgetUsdt <= 0 ||
-          !Array.isArray(record.approvedSymbols) ||
-          typeof record.expiresAt !== 'number' ||
-          record.expiresAt <= Date.now()
+          !Array.isArray(record.approvedSymbols)
         ) {
           return new Response(JSON.stringify({
             success: false,
@@ -5548,6 +6184,9 @@ export class TradingBot {
 
         await this.state.storage.put('discoveryApprovalRecord', record);
         this.runtimeState.discoveryApprovalRecord = record;
+        if (!this.runtimeState.isActive) {
+          this.marketMetadataCache.clear();
+        }
 
         return new Response(JSON.stringify({
           success: true,
@@ -5575,8 +6214,7 @@ export class TradingBot {
           typeof record.budgetUsdt !== 'number' ||
           record.budgetUsdt <= 0 ||
           !Array.isArray(record.approvedSymbols) ||
-          typeof record.expiresAt !== 'number' ||
-          record.expiresAt <= Date.now()
+          record.approvedSymbols.length === 0
         ) {
           return new Response(JSON.stringify({
             success: false,
@@ -5584,7 +6222,10 @@ export class TradingBot {
           }), { status: 400, headers: { 'Content-Type': 'application/json' } });
         }
 
-        const discoveryRecord = this.runtimeState.discoveryApprovalRecord;
+        const discoveryRecord =
+          this.runtimeState.discoveryApprovalRecord ||
+          (await this.state.storage.get<ApprovedCandidateRecord>('discoveryApprovalRecord')) ||
+          null;
         if (discoveryRecord && discoveryRecord.approvalGeneration === record.approvalGeneration) {
           const discSet = new Set(discoveryRecord.approvedSymbols.map(s => normalizeCanonicalSymbol(s)));
           const allInDiscovery = record.approvedSymbols.every(s => discSet.has(normalizeCanonicalSymbol(s)));
@@ -5596,12 +6237,16 @@ export class TradingBot {
           }
         }
 
+        // Atomically commit pre-activation discovery approval; NEVER mutate activeSessionAuthorization here.
         await this.state.storage.transaction(async (txn) => {
           await txn.put('approvedCandidateRecord', record);
           await txn.delete('discoveryApprovalRecord');
         });
         this.runtimeState.approvedCandidateRecord = record;
         this.runtimeState.discoveryApprovalRecord = null;
+        if (!this.runtimeState.isActive) {
+          this.marketMetadataCache.clear();
+        }
 
         return new Response(JSON.stringify({
           success: true,
@@ -5623,6 +6268,7 @@ export class TradingBot {
           }), { status: 409, headers: { 'Content-Type': 'application/json' } });
         }
 
+        // Clear pre-activation discovery records fail-closed; NEVER invalidate an already-active session's activeSessionAuthorization.
         await this.state.storage.transaction(async (txn) => {
           await txn.delete('approvedCandidateRecord');
           await txn.delete('discoveryApprovalRecord');
@@ -5633,6 +6279,9 @@ export class TradingBot {
         });
         this.runtimeState.approvedCandidateRecord = null;
         this.runtimeState.discoveryApprovalRecord = null;
+        if (!this.runtimeState.isActive) {
+          this.marketMetadataCache.clear();
+        }
         return new Response(JSON.stringify({ success: true, cleared: true, generation: requestedGen ?? currentGen }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -5640,47 +6289,211 @@ export class TradingBot {
       }
 
       case '/verify-approval': {
+        // Condition 4: Explicit scope ('pre_activation' | 'active_session') is mandatory; discovery records never authorize active_session.
+        const rawScope = url.searchParams.get('scope');
         const symbolParam = url.searchParams.get('symbol');
         const budgetParam = url.searchParams.get('budget');
-        const record = this.runtimeState.approvedCandidateRecord || (await this.state.storage.get<ApprovedCandidateRecord>('approvedCandidateRecord'));
+        const generationParam = url.searchParams.get('generation');
 
-        if (!record || record.approvalState !== 'FINAL_APPROVED' || record.expiresAt <= Date.now()) {
+        if (rawScope !== 'pre_activation' && rawScope !== 'active_session') {
           return new Response(JSON.stringify({
             valid: false,
-            reason: !record ? 'NO_APPROVAL_RECORD' : (record.expiresAt <= Date.now() ? 'APPROVAL_EXPIRED' : 'NOT_FINAL_APPROVED'),
+            reason: 'INVALID_VERIFICATION_SCOPE',
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        let requestedGeneration: number | null = null;
+        if (generationParam !== null && generationParam.trim() !== '') {
+          const parsedGen = Number(generationParam);
+          if (!Number.isInteger(parsedGen) || parsedGen <= 0) {
+            return new Response(JSON.stringify({
+              valid: false,
+              scope: rawScope,
+              reason: 'INVALID_GENERATION',
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          requestedGeneration = parsedGen;
+        }
+
+        if (rawScope === 'pre_activation') {
+          const record = (await this.state.storage.get<ApprovedCandidateRecord>('approvedCandidateRecord')) ?? null;
+          this.runtimeState.approvedCandidateRecord = record;
+
+          if (!record || record.approvalState !== 'FINAL_APPROVED') {
+            return new Response(JSON.stringify({
+              valid: false,
+              scope: 'pre_activation',
+              reason: !record ? 'NO_APPROVAL_RECORD' : 'NOT_FINAL_APPROVED',
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          if (requestedGeneration !== null && record.approvalGeneration !== requestedGeneration) {
+            return new Response(JSON.stringify({
+              valid: false,
+              scope: 'pre_activation',
+              reason: 'STALE_APPROVAL_GENERATION',
+              generation: record.approvalGeneration,
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          if (symbolParam) {
+            const normSym = normalizeCanonicalSymbol(symbolParam);
+            const isApproved = record.approvedSymbols.some(s => normalizeCanonicalSymbol(s) === normSym);
+            if (!isApproved) {
+              return new Response(JSON.stringify({
+                valid: false,
+                scope: 'pre_activation',
+                reason: 'SYMBOL_NOT_APPROVED',
+                generation: record.approvalGeneration,
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+          }
+
+          if (budgetParam) {
+            const parsedB = parseFloat(budgetParam);
+            if (isNaN(parsedB) || !new BigNumber(parsedB).isEqualTo(new BigNumber(record.budgetUsdt))) {
+              return new Response(JSON.stringify({
+                valid: false,
+                scope: 'pre_activation',
+                reason: 'BUDGET_MISMATCH',
+                expectedBudget: record.budgetUsdt,
+                generation: record.approvalGeneration,
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+          }
+
+          return new Response(JSON.stringify({
+            valid: true,
+            scope: 'pre_activation',
+            authorizationMode: 'PRE_ACTIVATION_APPROVAL',
+            generation: record.approvalGeneration,
+            budgetUsdt: record.budgetUsdt,
+            orderType: record.orderType,
+            approvedSymbols: record.approvedSymbols,
+            expiresAt: null,
+            symbolMetadata:
+              symbolParam && record.symbolMetadataSnapshot
+                ? record.symbolMetadataSnapshot[normalizeCanonicalSymbol(symbolParam)]
+                : undefined,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        // scope === 'active_session': strictly validate persisted activeSessionAuthorization + live D1 account binding (NEVER fall back to approvedCandidateRecord)
+        const [persistedIsActive, currentAlarmGen, activeAuth] = await Promise.all([
+          this.state.storage.get<boolean>('isActive'),
+          this.state.storage.get<number>('lock:alarmGeneration'),
+          this.state.storage.get<ActiveSessionAuthorization>('activeSessionAuthorization'),
+        ]);
+        this.runtimeState.activeSessionAuthorization = activeAuth ?? null;
+
+        const hasValidAlarmGen = typeof currentAlarmGen === 'number' && Number.isInteger(currentAlarmGen) && currentAlarmGen > 0;
+        if (
+          persistedIsActive !== true ||
+          this.runtimeState.isActive !== true ||
+          !hasValidAlarmGen ||
+          !activeAuth ||
+          activeAuth.state !== 'ACTIVE_SESSION_AUTHORIZED' ||
+          activeAuth.alarmGeneration !== currentAlarmGen
+        ) {
+          return new Response(JSON.stringify({
+            valid: false,
+            scope: 'active_session',
+            reason: persistedIsActive !== true || this.runtimeState.isActive !== true
+              ? 'BOT_INACTIVE'
+              : 'ACTIVE_SESSION_AUTHORIZATION_REQUIRED',
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        if (requestedGeneration !== null && activeAuth.approvalGeneration !== requestedGeneration) {
+          return new Response(JSON.stringify({
+            valid: false,
+            scope: 'active_session',
+            reason: 'STALE_APPROVAL_GENERATION',
+            generation: activeAuth.approvalGeneration,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        const verifyUserId = activeAuth.userId || (this.runtimeState.userId as string) || ((await this.state.storage.get<string>('userId')) ?? '');
+        if (!verifyUserId) {
+          return new Response(JSON.stringify({
+            valid: false,
+            scope: 'active_session',
+            reason: 'USER_MISMATCH',
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        // Fresh live D1 check on active_session verification (Condition 3 & 4)
+        let liveUserRow: any = null;
+        try {
+          liveUserRow = await this.env.DB.prepare(
+            'SELECT exchange_name, exchange_environment, exchange_connection_status, exchange_api_key, exchange_api_key_encrypted FROM users WHERE id = ?'
+          ).bind(verifyUserId).first<any>();
+        } catch (_) {}
+
+        if (!liveUserRow) {
+          return new Response(JSON.stringify({
+            valid: false,
+            scope: 'active_session',
+            reason: 'AUTHENTICATION_FAILED',
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        const activeBindingCheck = await this.verifyLiveUserAccountBinding(activeAuth, {
+          userId: verifyUserId,
+          exchangeName: liveUserRow.exchange_name,
+          environment: liveUserRow.exchange_environment,
+          connectionStatus: liveUserRow.exchange_connection_status,
+          accountIdentifier: liveUserRow.exchange_api_key_encrypted || liveUserRow.exchange_api_key || null,
+        });
+        if (!activeBindingCheck.ok) {
+          return new Response(JSON.stringify({
+            valid: false,
+            scope: 'active_session',
+            reason: activeBindingCheck.code,
           }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
 
         if (symbolParam) {
           const normSym = normalizeCanonicalSymbol(symbolParam);
-          const isApproved = record.approvedSymbols.some(s => normalizeCanonicalSymbol(s) === normSym);
+          const isApproved = activeAuth.approvedSymbols.some(s => normalizeCanonicalSymbol(s) === normSym);
           if (!isApproved) {
             return new Response(JSON.stringify({
               valid: false,
+              scope: 'active_session',
               reason: 'SYMBOL_NOT_APPROVED',
-              generation: record.approvalGeneration,
+              generation: activeAuth.approvalGeneration,
             }), { status: 200, headers: { 'Content-Type': 'application/json' } });
           }
         }
 
         if (budgetParam) {
           const parsedB = parseFloat(budgetParam);
-          if (isNaN(parsedB) || !new BigNumber(parsedB).isEqualTo(new BigNumber(record.budgetUsdt))) {
+          if (isNaN(parsedB) || !new BigNumber(parsedB).isEqualTo(new BigNumber(activeAuth.budgetUsdt))) {
             return new Response(JSON.stringify({
               valid: false,
+              scope: 'active_session',
               reason: 'BUDGET_MISMATCH',
-              expectedBudget: record.budgetUsdt,
-              generation: record.approvalGeneration,
+              expectedBudget: activeAuth.budgetUsdt,
+              generation: activeAuth.approvalGeneration,
             }), { status: 200, headers: { 'Content-Type': 'application/json' } });
           }
         }
 
         return new Response(JSON.stringify({
           valid: true,
-          generation: record.approvalGeneration,
-          budgetUsdt: record.budgetUsdt,
-          approvedSymbols: record.approvedSymbols,
-          expiresAt: record.expiresAt,
+          scope: 'active_session',
+          authorizationMode: 'ACTIVE_SESSION',
+          sessionBound: true,
+          generation: activeAuth.approvalGeneration,
+          alarmGeneration: activeAuth.alarmGeneration,
+          budgetUsdt: activeAuth.budgetUsdt,
+          orderType: activeAuth.orderType,
+          approvedSymbols: activeAuth.approvedSymbols,
+          expiresAt: null,
+          symbolMetadata:
+            symbolParam && activeAuth.symbolMetadataSnapshot
+              ? activeAuth.symbolMetadataSnapshot[normalizeCanonicalSymbol(symbolParam)]
+              : undefined,
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       case '/internal/monitor-state': {
@@ -5709,9 +6522,9 @@ export class TradingBot {
             readOnly: true,
             isActive: Boolean(this.runtimeState.isActive),
             environment:
+              (this.runtimeState.isActive ? normalizeEnvironment(this.runtimeState.activeSessionAuthorization?.environment) : undefined) ||
               normalizeEnvironment(this.runtimeState.approvedCandidateRecord?.environment) ||
               normalizeEnvironment(this.cachedCredentials?.environment) ||
-              this.env.ENVIRONMENT ||
               'unknown',
             monitoredSymbolsCount: Array.isArray(this.runtimeState.monitoredSymbols)
               ? this.runtimeState.monitoredSymbols.length
@@ -5723,6 +6536,7 @@ export class TradingBot {
             activePositionsCount: activePosList.length,
             alarmGeneration: typeof rawAlarmGen === 'number' ? rawAlarmGen : 0,
             candidateApprovalGeneration: typeof rawApprovalGen === 'number' ? rawApprovalGen : 0,
+            activeSessionApprovalGeneration: this.runtimeState.activeSessionAuthorization?.approvalGeneration ?? null,
             unprotectedExposureLock: lockObj
               ? {
                   symbol: lockObj.symbol,
@@ -5731,7 +6545,7 @@ export class TradingBot {
                   reason: lockObj.reason,
                 }
               : null,
-            pipelineEmitterStats: this.pipelineEmitter.getHealthStats(),
+            pipelineEmitterStats: { ...this.doTelemetryStats },
             checkedAtMs: Date.now(),
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -5740,6 +6554,38 @@ export class TradingBot {
       default:
         return new Response('Not found', { status: 404 });
     }
+            }
+          );
+        } catch (err) {
+          fatalFetchError = true;
+          let errPathname = 'unknown';
+          try {
+            errPathname = new URL(request.url).pathname;
+          } catch (_) {}
+          emitBackendErrorSpan(
+            {
+              error: err,
+              eventType: 'TRADING_BOT_FETCH_EXCEPTION',
+              stage: 8,
+              component: 'TradingBot.fetch',
+              sourceFile: 'backend/src/trading-bot.ts',
+              extraDetails: {
+                pathname: errPathname,
+                method: request.method,
+              },
+            },
+            this.env
+          );
+          throw err;
+        } finally {
+          if (fatalFetchError) {
+            await flushTelemetryBounded(1000, waitUntil, fetchEmitter);
+          } else {
+            flushTelemetry(waitUntil, fetchEmitter);
+          }
+        }
+      }
+    );
   }
 
   private async acquireDispatchLease(
@@ -5749,7 +6595,8 @@ export class TradingBot {
     orderSymbol: string,
     side: 'BUY' | 'SELL',
     clientOrderId: string,
-    isAutonomousAlert: boolean
+    isAutonomousAlert: boolean,
+    isRetryAttempt: boolean = false
   ): Promise<() => void> {
     const releaseLock = await this.acquireLifecycleLock();
     try {
@@ -5763,10 +6610,12 @@ export class TradingBot {
           throw lockErr;
         }
 
-        const [persistedIsActive, storedGen, storedAlerts] = await Promise.all([
+        const [persistedIsActive, storedGen, storedAlerts, storedActiveAuth, storedExecGrant] = await Promise.all([
           txn.get<boolean>('isActive'),
           txn.get<number>('lock:alarmGeneration'),
           txn.get<TradeAlert[]>('alerts'),
+          txn.get<ActiveSessionAuthorization>('activeSessionAuthorization'),
+          txn.get<TradeExecutionAuthorization>(`executionAuth:${target.id}`),
         ]);
 
         if (isAutonomousAlert) {
@@ -5788,6 +6637,56 @@ export class TradingBot {
             genErr.httpStatus = 409;
             throw genErr;
           }
+
+          if (
+            !storedActiveAuth ||
+            storedActiveAuth.state !== 'ACTIVE_SESSION_AUTHORIZED' ||
+            storedActiveAuth.alarmGeneration !== storedGen ||
+            target.approvalGeneration == null ||
+            storedActiveAuth.approvalGeneration !== target.approvalGeneration
+          ) {
+            const authErr: any = new Error('Autonomous execution aborted at Fence B: Active session authorization was invalidated or superseded before dispatch.');
+            authErr.isFenceBAbort = true;
+            authErr.code = 'ACTIVE_SESSION_AUTHORIZATION_REQUIRED';
+            authErr.httpStatus = 409;
+            throw authErr;
+          }
+
+          if (!storedExecGrant) {
+            const grantErr: any = new Error('Autonomous execution aborted at Fence B: Execution authorization grant is missing.');
+            grantErr.isFenceBAbort = true;
+            grantErr.code = 'EXECUTION_AUTHORIZATION_REQUIRED';
+            grantErr.httpStatus = 409;
+            throw grantErr;
+          }
+          if (storedExecGrant.status === 'REVOKED') {
+            const revErr: any = new Error(`Autonomous execution aborted at Fence B: Execution authorization was revoked (${storedExecGrant.revocationReason || 'REVOKED'}).`);
+            revErr.isFenceBAbort = true;
+            revErr.code = 'EXECUTION_AUTHORIZATION_REVOKED';
+            revErr.httpStatus = 409;
+            throw revErr;
+          }
+          if (storedExecGrant.status === 'CONSUMED' && !isRetryAttempt) {
+            const usedErr: any = new Error('Autonomous execution aborted at Fence B: Execution authorization was already consumed.');
+            usedErr.isFenceBAbort = true;
+            usedErr.code = 'EXECUTION_AUTHORIZATION_ALREADY_USED';
+            usedErr.httpStatus = 409;
+            throw usedErr;
+          }
+          if (
+            storedExecGrant.alertId !== target.id ||
+            storedExecGrant.userId !== userId ||
+            storedExecGrant.alarmGeneration !== storedGen ||
+            storedExecGrant.approvalGeneration !== target.approvalGeneration ||
+            normalizeCanonicalSymbol(storedExecGrant.symbol) !== normalizeCanonicalSymbol(target.symbol) ||
+            storedExecGrant.side !== side
+          ) {
+            const mismatchErr: any = new Error('Autonomous execution aborted at Fence B: Execution authorization binding mismatch.');
+            mismatchErr.isFenceBAbort = true;
+            mismatchErr.code = 'EXECUTION_AUTHORIZATION_INVALID';
+            mismatchErr.httpStatus = 409;
+            throw mismatchErr;
+          }
         }
 
         const currentAlerts = ((storedAlerts || this.runtimeState.alerts || []) as TradeAlert[]).slice();
@@ -5807,6 +6706,14 @@ export class TradingBot {
         const pruned = this.pruneAlerts(currentAlerts);
         await txn.put('alerts', pruned);
         this.runtimeState.alerts = pruned;
+
+        if (isAutonomousAlert && storedExecGrant) {
+          await txn.put(`executionAuth:${target.id}`, {
+            ...storedExecGrant,
+            status: 'CONSUMED' as const,
+            consumedAt: Date.now(),
+          });
+        }
 
         intentObj.status = 'DISPATCHED';
         intentObj.dispatchedAt = Date.now();
@@ -6057,7 +6964,7 @@ export class TradingBot {
       alertId,
       userId,
       exchangeName: exchangeName || 'bybit',
-      environment: environment || 'mainnet',
+      environment: environment || 'realnet',
       symbol,
       category: category || 'linear',
       side: closeSide,
@@ -6547,7 +7454,7 @@ export class TradingBot {
       try {
         const userKeys = await this.getOrLoadExchangeCredentials(userId);
         const exposureEnv = normalizeEnvironment(userKeys?.environment);
-        if (userKeys?.exchangeName && exposureEnv && userKeys.secret) {
+        if (userKeys?.exchangeName && exposureEnv && userKeys.secret && checkStagingExchangeEnvironment(this.env, exposureEnv).allowed) {
           const adapter = await ExchangeManager.getProvider(userKeys.exchangeName as ExchangeName, {
             environment: exposureEnv,
             apiKey: userKeys.apiKey,
@@ -6991,10 +7898,47 @@ export class TradingBot {
   }
 
   async alarm() {
+    if (this.isAlarmRunning) {
+      console.warn('[TradingBot.alarm] Overlapping alarm invocation suppressed.');
+      return;
+    }
+    this.isAlarmRunning = true;
+    try {
     // Feature 11: Background Monitoring Fail-Safe (Immortal Alarm)
+    const alarmEmitter = this.createExecutionEmitter();
+    const waitUntil = this.getSafeDoWaitUntil();
+    const alarmTraceId = `trc_${crypto.randomUUID()}`;
+    const alarmCycleId = `CYC-${Date.now()}`;
+    const botId = this.state?.id?.toString?.();
     let recoveryWorkExecuted = false;
+    let fatalAlarmError = false;
+
+    return await runWithTelemetryContext(
+      {
+        journey: 'JOURNEY_B_AUTONOMOUS',
+        environment: this.resolveTelemetryEnvironment(),
+        userId: this.runtimeState.userId,
+        botId,
+        cycleId: alarmCycleId,
+        traceId: alarmTraceId,
+        emitter: alarmEmitter,
+        waitUntil,
+      },
+      async () => {
     try {
       await this.ensureInitialized();
+      await runWithTelemetryContext(
+        {
+          journey: 'JOURNEY_B_AUTONOMOUS',
+          environment: this.resolveTelemetryEnvironment(),
+          userId: this.runtimeState.userId,
+          botId,
+          cycleId: alarmCycleId,
+          traceId: alarmTraceId,
+          emitter: alarmEmitter,
+          waitUntil,
+        },
+        async () => {
       await this.state.blockConcurrencyWhile(async () => {
         if (this.env.GLOBAL_TRADING_HALT === 'true') {
           console.warn('GLOBAL_TRADING_HALT is active. Skipping background operations.');
@@ -7037,15 +7981,39 @@ export class TradingBot {
           }
         }
 
+        // Same-cycle live D1 credential loader (strictly scoped to this single alarm invocation; zero cross-cycle caching)
+        let cycleCredentialsLoaded = false;
+        let cycleCredentials: Awaited<ReturnType<TradingBot['getOrLoadExchangeCredentials']>> = null;
+        const getCycleCredentials = async (uid: string) => {
+          if (!cycleCredentialsLoaded) {
+            cycleCredentialsLoaded = true;
+            cycleCredentials = await this.getOrLoadExchangeCredentials(uid);
+          }
+          return cycleCredentials;
+        };
+
         // Phase 3: Bounded WAL Reconciliation & Emergency-Close Recovery Sweep (Runs even if deactivated)
         const MAX_RECOVERY_INTENTS_PER_ALARM = 2;
         let recoveryOpsCount = 0;
         try {
           const userId = (this.runtimeState.userId as string) || (await this.state.storage.get<string>('userId'));
-          if (userId) {
-            const userKeys = await this.getOrLoadExchangeCredentials(userId);
+          const hasWalWorkToSweep =
+            this.closeIntents.size > 0 ||
+            Array.from(this.runtimeState.activeIntents.values()).some((intent: any) => {
+              const pendingStates = ['INTENT_PERSISTED', 'DISPATCHED', 'UNKNOWN', 'RECONCILIATION_PENDING'];
+              const reqSLForCheck = Number(intent?.requestedStopLoss || intent?.payloadSnapshot?.requestedStopLoss || intent?.payloadSnapshot?.stopLoss || intent?.stopLoss || 0);
+              const reqTPForCheck = Number(intent?.requestedTakeProfit || intent?.payloadSnapshot?.requestedTakeProfit || intent?.payloadSnapshot?.takeProfit || intent?.takeProfit || 0);
+              const isFilledMissingProtection =
+                intent?.status === 'FILLED' &&
+                (reqSLForCheck > 0 || reqTPForCheck > 0) &&
+                Number(intent?.actualExecutedQuantity || 0) > 0 &&
+                !this.protectionIntents.has(intent.intentId);
+              return pendingStates.includes(intent?.status) || isFilledMissingProtection;
+            });
+          if (userId && hasWalWorkToSweep) {
+            const userKeys = await getCycleCredentials(userId);
             const walRecoveryEnv = normalizeEnvironment(userKeys?.environment);
-            if (userKeys?.exchangeName && walRecoveryEnv && userKeys.secret) {
+            if (userKeys?.exchangeName && walRecoveryEnv && userKeys.secret && checkStagingExchangeEnvironment(this.env, walRecoveryEnv).allowed) {
               const adapter = await ExchangeManager.getProvider(userKeys.exchangeName as ExchangeName, {
                 environment: walRecoveryEnv,
                 apiKey: userKeys.apiKey,
@@ -7186,7 +8154,7 @@ export class TradingBot {
                         Number(savedIntent.actualExecutedQuantity || 0),
                         savedIntent.actualOrderId || null,
                         userKeys.exchangeName,
-                        userKeys.environment || 'mainnet',
+                        userKeys.environment || 'realnet',
                         new Date(savedIntent.createdAt || Date.now()).toISOString(),
                         new Date(savedIntent.createdAt || Date.now()).toISOString(),
                         new Date().toISOString()
@@ -7265,7 +8233,7 @@ export class TradingBot {
                       alertId: savedIntent.intentId,
                       userId,
                       exchangeName: userKeys.exchangeName,
-                      environment: userKeys.environment || 'mainnet',
+                      environment: userKeys.environment || 'realnet',
                       symbol: savedIntent.symbol,
                       category: savedIntent.payloadSnapshot?.category || 'linear',
                       side: (savedIntent.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY',
@@ -7315,7 +8283,7 @@ export class TradingBot {
                         entryStatus: targetStatus,
                         strategy: snap.strategy || (this.runtimeState.strategy as string) || 'autonomous',
                         exchange: userKeys?.exchangeName || 'bybit',
-                        environment: userKeys?.environment || 'mainnet',
+                        environment: userKeys?.environment || 'realnet',
                         orderId: savedIntent.actualOrderId || null,
                         enteredAt: new Date(savedIntent.createdAt || Date.now()).toISOString(),
                       });
@@ -7341,6 +8309,17 @@ export class TradingBot {
             }
           }
         } catch (e) {
+          emitBackendErrorSpan(
+            {
+              error: e,
+              eventType: 'WAL_RECONCILIATION_SWEEP_ERROR',
+              stage: 8,
+              component: 'TradingBot.alarm',
+              sourceFile: 'backend/src/trading-bot.ts',
+              cycleId: alarmCycleId,
+            },
+            this.env
+          );
           console.error('WAL Reconciliation sweep failed:', e);
         }
 
@@ -7354,7 +8333,7 @@ export class TradingBot {
         const isActive = this.runtimeState.isActive;
         if (!isActive) {
           if (await this.hasActiveExposure()) {
-            await this.monitorOpenPositions();
+            await this.monitorOpenPositions(cycleCredentialsLoaded ? cycleCredentials : undefined);
           }
           return;
         }
@@ -7367,26 +8346,26 @@ export class TradingBot {
             ? this.runtimeState.monitoredSymbols
             : (this.runtimeState.coinId ? [this.runtimeState.coinId] : []);
 
-          const cycleId = `CYC-${Date.now()}`;
-          const traceId = `trc_${crypto.randomUUID()}`;
-          const storedApproval =
-            this.runtimeState.approvedCandidateRecord ||
-            (await this.state.storage.get<ApprovedCandidateRecord>('approvedCandidateRecord').catch(() => null)) ||
-            null;
+          const cycleId = alarmCycleId;
+          const traceId = alarmTraceId;
+          const activeSessionAuth =
+            (await this.state.storage.get<ActiveSessionAuthorization>('activeSessionAuthorization').catch(() => null)) ?? null;
+          this.runtimeState.activeSessionAuthorization = activeSessionAuth;
 
           await runWithTelemetryContext(
             {
               journey: 'JOURNEY_B_AUTONOMOUS',
               environment:
-                normalizeEnvironment(storedApproval?.environment) ||
+                normalizeEnvironment(activeSessionAuth?.environment) ||
                 normalizeEnvironment(this.cachedCredentials?.environment) ||
-                this.env.ENVIRONMENT,
+                undefined,
               userId,
-              botId: this.state?.id?.toString?.(),
+              botId,
               cycleId,
               traceId,
-              parentApprovalGeneration: storedApproval?.approvalGeneration,
-              emitter: this.pipelineEmitter,
+              parentApprovalGeneration: activeSessionAuth?.approvalGeneration,
+              emitter: alarmEmitter,
+              waitUntil,
             },
             async () => {
 
@@ -7408,14 +8387,14 @@ export class TradingBot {
               userId,
               cycleId,
               traceId,
-              parentApprovalGeneration: storedApproval?.approvalGeneration,
+              parentApprovalGeneration: activeSessionAuth?.approvalGeneration,
               message: `Autonomous cycle ${cycleId} started for ${symbolsToMonitor.length} symbols (gen=${cycleGeneration ?? 'none'})`,
               outputSummary: {
                 channel: 'ALARM_CYCLE',
                 symbolsCount: symbolsToMonitor.length,
                 monitoredSymbols: symbolsToMonitor.slice(0, 25),
                 alarmGeneration: cycleGeneration ?? null,
-                parentApprovalGeneration: storedApproval?.approvalGeneration ?? null,
+                parentApprovalGeneration: activeSessionAuth?.approvalGeneration ?? null,
                 strategy: strategy || null,
               },
             },
@@ -7443,9 +8422,9 @@ export class TradingBot {
           }
 
           if (symbolsToMonitor.length > 0 && userId && strategy) {
-            const user = await this.getOrLoadExchangeCredentials(userId);
+            const user = await getCycleCredentials(userId);
             const cycleEnv = normalizeEnvironment(user?.environment);
-            if (user?.exchangeName && cycleEnv) {
+            if (user?.exchangeName && cycleEnv && checkStagingExchangeEnvironment(this.env, cycleEnv).allowed) {
               const adapter = await ExchangeManager.getProvider(user.exchangeName as ExchangeName, {
                 environment: cycleEnv,
                 apiKey: user.apiKey,
@@ -7498,92 +8477,99 @@ export class TradingBot {
                 ? Array.from(timeframesSet)
                 : (manifest.supportedTimeframes || ['5m']);
 
-              // Bound symbol evaluation to at most MAX_SYMBOLS_PER_ALARM_CYCLE (3) per alarm invocation using round-robin scanCursor
-              const MAX_SYMBOLS_PER_ALARM_CYCLE = 3;
-              let symbolsForCycle = symbolsToMonitor;
-              if (symbolsToMonitor.length > MAX_SYMBOLS_PER_ALARM_CYCLE) {
-                const rawCursor = (await this.state.storage.get<number>('scanCursor')) || 0;
-                const startIdx = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor % symbolsToMonitor.length : 0;
-                symbolsForCycle = [];
-                for (let i = 0; i < MAX_SYMBOLS_PER_ALARM_CYCLE; i++) {
-                  symbolsForCycle.push(symbolsToMonitor[(startIdx + i) % symbolsToMonitor.length]);
+              // [STRICT ACTIVE-SESSION AUTHORIZATION GATE — ZERO DISCOVERY FALLBACK]
+              // Uses persisted activeSessionAuthorization bound to lock:alarmGeneration + same-cycle live D1 credentials.
+              const isSessionAuthPresent = Boolean(
+                activeSessionAuth &&
+                activeSessionAuth.state === 'ACTIVE_SESSION_AUTHORIZED' &&
+                cycleGeneration !== undefined &&
+                activeSessionAuth.alarmGeneration === cycleGeneration &&
+                activeSessionAuth.userId === userId
+              );
+
+              let bindingFailureCode: string | undefined = undefined;
+              let isBindingValid = true;
+              let fingerprintValidationStatus: 'VALIDATED' | 'FAILED' | 'NOT_CHECKED' = 'NOT_CHECKED';
+              if (isSessionAuthPresent && activeSessionAuth) {
+                const liveBinding = await this.verifyLiveUserAccountBinding(activeSessionAuth, {
+                  userId,
+                  exchangeName: user.exchangeName,
+                  environment: cycleEnv,
+                  connectionStatus: user.connectionStatus,
+                  accountFingerprint: user.accountFingerprint,
+                });
+                fingerprintValidationStatus = liveBinding.fingerprintValidation ?? 'NOT_CHECKED';
+                if (!liveBinding.ok) {
+                  isBindingValid = false;
+                  bindingFailureCode = liveBinding.code;
+                  console.warn(`[BUDGET GATE: ${liveBinding.code}] Active session authorization does not match live D1 account (${liveBinding.error}). Revoking Boundary A & B authorizations and deactivating bot while preserving open-position monitoring.`);
+                  await this.revokeSessionAndExecutionAuthOnIntegrityFailure(liveBinding.code);
                 }
-                const nextCursor = (startIdx + MAX_SYMBOLS_PER_ALARM_CYCLE) % symbolsToMonitor.length;
-                await this.state.storage.put('scanCursor', nextCursor);
               }
 
-              const primarySymbol = symbolsForCycle[0];
-              let primarySnapshotMapped = false;
-
-              // [BUDGET GATE: EXPIRED / MISSING CHECK]
-              const approvedCandidateRecord = (await this.state.storage.get<ApprovedCandidateRecord>('approvedCandidateRecord')) ?? null;
-              this.runtimeState.approvedCandidateRecord = approvedCandidateRecord;
-              const isApprovalValid = approvedCandidateRecord &&
-                approvedCandidateRecord.approvalState === 'FINAL_APPROVED' &&
-                approvedCandidateRecord.expiresAt > Date.now();
-
-              let isFingerprintValid = true;
-              if (approvedCandidateRecord?.accountFingerprint?.startsWith('fp_')) {
-                try {
-                  const userRecord = await this.env.DB.prepare(
-                    'SELECT exchange_name, exchange_environment, exchange_api_key, exchange_api_key_iv, exchange_api_key_encrypted, exchange_api_key_salt, exchange_api_secret_iv, exchange_api_secret_encrypted, exchange_api_secret_salt FROM users WHERE id = ?'
-                  ).bind(userId).first<any>();
-                  if (userRecord?.exchange_name) {
-                    const expectedFp = await computeAccountFingerprint({
-                      userId,
-                      exchangeName: userRecord.exchange_name,
-                      environment: userRecord.exchange_environment,
-                      accountIdentifier: userRecord.exchange_api_key_encrypted || userRecord.exchange_api_key || null,
-                      serverSecret: this.env.ENCRYPTION_KEY
-                    });
-                    if (approvedCandidateRecord.accountFingerprint !== expectedFp) {
-                      isFingerprintValid = false;
-                      console.warn(`[BUDGET GATE: ACCOUNT_FINGERPRINT_MISMATCH] Approval account fingerprint does not match active exchange account. Skipping strategy evaluation.`);
-                    }
-                  }
-                } catch (_) {}
-              }
+              const isAuthorizedForCycle = isSessionAuthPresent && isBindingValid;
+              const authErrorCode = !activeSessionAuth
+                ? 'ACTIVE_SESSION_AUTHORIZATION_REQUIRED'
+                : !isSessionAuthPresent
+                  ? 'ACTIVE_SESSION_AUTHORIZATION_INVALID'
+                  : !isBindingValid
+                    ? (bindingFailureCode || 'ACCOUNT_FINGERPRINT_MISMATCH')
+                    : undefined;
 
               emitStageSpan(
                 {
                   stage: 2,
                   tier: 'TIER_2',
                   eventType: 'DISCOVERY_HANDOFF_CONSUMED',
-                  status: isApprovalValid && isFingerprintValid ? 'PASS' : 'FAIL',
-                  severity: isApprovalValid && isFingerprintValid ? 'INFO' : 'WARNING',
+                  status: isAuthorizedForCycle ? 'PASS' : 'FAIL',
+                  severity: isAuthorizedForCycle ? 'INFO' : 'WARNING',
                   component: 'TradingBot',
                   sourceFile: 'backend/src/trading-bot.ts',
                   userId,
                   cycleId,
-                  parentApprovalGeneration: approvedCandidateRecord?.approvalGeneration,
-                  errorCode: !approvedCandidateRecord
-                    ? 'NO_APPROVAL_RECORD'
-                    : !isApprovalValid
-                      ? 'APPROVAL_EXPIRED_OR_INVALID'
-                      : !isFingerprintValid
-                        ? 'ACCOUNT_FINGERPRINT_MISMATCH'
-                        : undefined,
+                  parentApprovalGeneration: activeSessionAuth?.approvalGeneration,
+                  errorCode: authErrorCode,
                   message:
-                    isApprovalValid && isFingerprintValid
-                      ? `Autonomous cycle ${cycleId} bound to Journey A approvalGeneration=${approvedCandidateRecord?.approvalGeneration} (${approvedCandidateRecord?.approvedSymbols.length ?? 0} symbols)`
-                      : `Autonomous cycle ${cycleId} halted by invalid/expired/mismatched Journey A approval record`,
+                    isAuthorizedForCycle
+                      ? `Autonomous cycle ${cycleId} authorized by activeSessionAuthorization gen=${activeSessionAuth?.approvalGeneration} alarmGen=${activeSessionAuth?.alarmGeneration} (${activeSessionAuth?.approvedSymbols.length ?? 0} symbols)`
+                      : `Autonomous cycle ${cycleId} halted: ${authErrorCode}`,
                   outputSummary: {
-                    isApprovalValid: Boolean(isApprovalValid),
-                    isFingerprintValid,
-                    parentApprovalGeneration: approvedCandidateRecord?.approvalGeneration ?? null,
-                    approvedSymbols: approvedCandidateRecord?.approvedSymbols ?? [],
-                    budgetUsdt: approvedCandidateRecord?.budgetUsdt ?? null,
+                    authorizationMode: isAuthorizedForCycle ? 'ACTIVE_SESSION' : 'DENIED',
+                    isApprovalValid: isSessionAuthPresent,
+                    isFingerprintValid: isBindingValid,
+                    fingerprintValidationStatus,
+                    parentApprovalGeneration: activeSessionAuth?.approvalGeneration ?? null,
+                    alarmGeneration: cycleGeneration ?? null,
+                    approvedSymbols: activeSessionAuth?.approvedSymbols ?? [],
+                    budgetUsdt: activeSessionAuth?.budgetUsdt ?? null,
                   },
                 },
                 this.env
               );
 
-              if (!isApprovalValid || !isFingerprintValid) {
-                console.warn(`[BUDGET GATE: EXPIRED / MISSING] Approval record is expired, missing, or mismatched. Halting strategy evaluation. Open positions monitoring remains active.`);
+              if (!isAuthorizedForCycle || !activeSessionAuth) {
+                console.warn(`[BUDGET GATE: ${authErrorCode}] Active session authorization missing, superseded, or mismatched. Halting strategy evaluation. Open positions monitoring remains active.`);
               } else {
+                // Bound symbol evaluation to at most MAX_SYMBOLS_PER_ALARM_CYCLE (3) per alarm invocation using round-robin scanCursor
+                const MAX_SYMBOLS_PER_ALARM_CYCLE = 3;
+                let symbolsForCycle = symbolsToMonitor;
+                if (symbolsToMonitor.length > MAX_SYMBOLS_PER_ALARM_CYCLE) {
+                  const rawCursor = (await this.state.storage.get<number>('scanCursor')) || 0;
+                  const startIdx = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor % symbolsToMonitor.length : 0;
+                  symbolsForCycle = [];
+                  for (let i = 0; i < MAX_SYMBOLS_PER_ALARM_CYCLE; i++) {
+                    symbolsForCycle.push(symbolsToMonitor[(startIdx + i) % symbolsToMonitor.length]);
+                  }
+                  const nextCursor = (startIdx + MAX_SYMBOLS_PER_ALARM_CYCLE) % symbolsToMonitor.length;
+                  await this.state.storage.put('scanCursor', nextCursor);
+                }
+
+                const primarySymbol = symbolsForCycle[0];
+                let primarySnapshotMapped = false;
+
                 for (const currentSymbol of symbolsForCycle) {
                   const normCurrent = normalizeCanonicalSymbol(currentSymbol);
-                  const isSymbolApproved = approvedCandidateRecord.approvedSymbols.some(s => normalizeCanonicalSymbol(s) === normCurrent);
+                  const isSymbolApproved = activeSessionAuth.approvedSymbols.some(s => normalizeCanonicalSymbol(s) === normCurrent);
                   if (!isSymbolApproved) {
                     emitStageSpan(
                       {
@@ -7597,9 +8583,9 @@ export class TradingBot {
                         userId,
                         cycleId,
                         symbol: currentSymbol,
-                        parentApprovalGeneration: approvedCandidateRecord.approvalGeneration,
+                        parentApprovalGeneration: activeSessionAuth.approvalGeneration,
                         errorCode: 'SYMBOL_NOT_APPROVED_IN_GENERATION',
-                        message: `Symbol ${currentSymbol} rejected: not in approvedCandidateRecord gen=${approvedCandidateRecord.approvalGeneration}`,
+                        message: `Symbol ${currentSymbol} rejected: not in activeSessionAuthorization gen=${activeSessionAuth.approvalGeneration}`,
                         outputSummary: {
                           gateName: 'ApprovedCandidateSymbolCheck',
                           gateCategory: 'FENCE',
@@ -7609,7 +8595,7 @@ export class TradingBot {
                       },
                       this.env
                     );
-                    console.warn(`[BUDGET GATE: REJECTED] Symbol ${currentSymbol} is not in approvedCandidateRecord (${approvedCandidateRecord.approvalGeneration}). Skipping TA.`);
+                    console.warn(`[BUDGET GATE: REJECTED] Symbol ${currentSymbol} is not in activeSessionAuthorization (${activeSessionAuth.approvalGeneration}). Skipping TA.`);
                     continue;
                   }
                   let legacySignalForCandidate: any = null;
@@ -7623,7 +8609,7 @@ export class TradingBot {
                       ? setupSnapshot.positionSize
                       : (this.runtimeState.positionSize !== undefined
                         ? this.runtimeState.positionSize
-                        : approvedCandidateRecord.budgetUsdt);
+                        : activeSessionAuth.budgetUsdt);
                   const configuredTradeBudget =
                     typeof rawConfiguredBudget === 'number' && Number.isFinite(rawConfiguredBudget) && rawConfiguredBudget > 0
                       ? rawConfiguredBudget
@@ -7650,12 +8636,16 @@ export class TradingBot {
                     continue;
                   }
 
-                  const matchedMarket =
-                    typeof (adapter as any).fetchMarket === 'function'
-                      ? await (adapter as any).fetchMarket(currentSymbol).catch(() => null)
-                      : (typeof (adapter as any).fetchMarkets === 'function'
-                          ? (await adapter.fetchMarkets().catch(() => [])).find((m: any) => m.symbol === currentSymbol)
-                          : null);
+                  const marketCacheKey = `${user.exchangeName}:${cycleEnv}:${resolveCanonicalRoutingRegion(user.region)}:${normalizeCanonicalSymbol(currentSymbol)}`;
+                  let matchedMarket = this.marketMetadataCache.get(marketCacheKey);
+                  if (!matchedMarket) {
+                    matchedMarket =
+                      typeof (adapter as any).fetchMarket === 'function'
+                        ? await (adapter as any).fetchMarket(currentSymbol).catch(() => null)
+                        : (typeof (adapter as any).fetchMarkets === 'function'
+                            ? (await adapter.fetchMarkets().catch(() => [])).find((m: any) => m.symbol === currentSymbol)
+                            : null);
+                  }
 
                   let tickSize: number | undefined;
                   let minPrice: number | undefined;
@@ -7760,6 +8750,16 @@ export class TradingBot {
                     continue;
                   }
 
+                  if (
+                    matchedMarket &&
+                    matchedMarket.active !== false &&
+                    minNotional !== undefined &&
+                    Number.isFinite(minNotional) &&
+                    minNotional > 0
+                  ) {
+                    this.marketMetadataCache.set(marketCacheKey, matchedMarket);
+                  }
+
                   const validStepSize = stepSize!;
                   const validMinOrderQty = minOrderQty!;
                   const resolvedMinNotional = (minNotional !== undefined && minNotional > 0) ? minNotional : 5.0;
@@ -7800,6 +8800,36 @@ export class TradingBot {
                       }
                     });
                     continue;
+                  }
+
+                  // Live market-state invalidation (zero timers): retire pending alerts on this symbol whose SL or TP has been breached by live price
+                  {
+                    const currentSymbolNormForBreach = this.normalizeSymbol(currentSymbol);
+                    const storedAlertsForBreach = (this.runtimeState.alerts as TradeAlert[] | undefined) || [];
+                    let breachedAny = false;
+                    const breachedAlertIds: Array<{ id: string; code: string }> = [];
+                    for (const existing of storedAlertsForBreach) {
+                      if (
+                        (existing.status === 'pending' || existing.status === 'acknowledged') &&
+                        this.normalizeSymbol(existing.symbol) === currentSymbolNormForBreach
+                      ) {
+                        const breachCode = this.isAlertPriceBreached(existing, preTaPrice);
+                        if (breachCode) {
+                          existing.status = 'expired';
+                          existing.ineligibilityReason = breachCode;
+                          breachedAny = true;
+                          breachedAlertIds.push({ id: existing.id, code: breachCode });
+                        }
+                      }
+                    }
+                    if (breachedAny) {
+                      const prunedAlertsAfterBreach = this.pruneAlerts(storedAlertsForBreach);
+                      await this.persistState('alerts', prunedAlertsAfterBreach);
+                      for (const item of breachedAlertIds) {
+                        await this.revokeExecutionAuthorization(item.id, item.code);
+                      }
+                      await this.pruneOrphanedExecutionAuthorizations(prunedAlertsAfterBreach);
+                    }
                   }
 
                   const preTaEligibility = ExecutionEligibilityGate.evaluate({
@@ -8095,21 +9125,20 @@ export class TradingBot {
                         const targetTimeframe = runtimeTargetTf as Timeframe;
                         const nowMs = Date.now();
 
-                        // Normalized-Ticker Single Active Alert Gate:
-                        // Suppress if ANY active pending/acknowledged alert exists on this normalized ticker (< 5 min),
+                        // Normalized-Ticker Single Active Alert Gate (Pure State-Based, Zero Timers):
+                        // Suppress if ANY active pending/acknowledged alert in the current session exists on this normalized ticker,
                         // across ALL strategies and timeframes (ONE NORMALIZED TICKER = AT MOST ONE ACTIVE TRADE OR ALERT).
-                        // Dismissed alerts are released from symbol-wide duplicate suppression immediately so other strategies may evaluate,
-                        // while preserving same-strategy duplicate-suppression cooldown for the dismissed strategy itself.
+                        // Alerts are released immediately when executed, dismissed, invalidated by live SL/TP price breach, or superseded by generation change.
                         const existingActiveAlert = alerts.find(a =>
                           this.normalizeSymbol(a.symbol) === currentNorm &&
                           a.status !== 'dismissed' &&
                           (a.status === 'pending' || a.status === 'acknowledged') &&
-                          (nowMs - new Date(a.timestamp).getTime()) < 300_000
+                          (a.generation == null || a.generation === cycleGeneration)
                         );
                         if (existingActiveAlert) {
                           legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'SAME_TIMEFRAME_ACTIVE_ALERT' };
                           recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'SAME_TIMEFRAME_ACTIVE_ALERT');
-                          console.log(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId} @ ${targetTimeframe}): Existing active alert (${existingActiveAlert.id}, strategy: ${existingActiveAlert.strategy}) within 5m already exists.`);
+                          console.log(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId} @ ${targetTimeframe}): Existing active alert (${existingActiveAlert.id}, strategy: ${existingActiveAlert.strategy}) already exists.`);
                           this.telemetrySink.emit({
                             userId,
                             category: 'SAFETY',
@@ -8134,18 +9163,21 @@ export class TradingBot {
                         const normCandidateStratId = registry.normalizeStrategyId(result.strategyId).toLowerCase();
                         const existingDismissedSameStrategyAlert = alerts.find(a => {
                           if (this.normalizeSymbol(a.symbol) !== currentNorm || a.status !== 'dismissed') return false;
-                          if ((nowMs - new Date(a.timestamp).getTime()) >= 300_000) return false;
                           const rawAlertStrat = String(a.strategy || '').replace(/_NEW$/i, '');
                           const normAlertStrat = registry.normalizeStrategyId(rawAlertStrat).toLowerCase();
                           if (normAlertStrat !== normCandidateStratId) return false;
                           if (a.timeframe && targetTimeframe && a.timeframe !== targetTimeframe) return false;
-                          return true;
+                          // Pure candle-state deduplication (zero wall-clock timer): suppress re-alerting on the exact same closed candle
+                          if (typeof a.candleTimestamp === 'number' && typeof candidateCandleTs === 'number') {
+                            return a.candleTimestamp === candidateCandleTs;
+                          }
+                          return false;
                         });
                         if (existingDismissedSameStrategyAlert) {
                           legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'DISMISSED_ALERT_COOLDOWN' };
                           recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'DISMISSED_ALERT_COOLDOWN');
-                          console.log(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId} @ ${targetTimeframe}): Dismissed alert (${existingDismissedSameStrategyAlert.id}) cooldown active (<5m).`);
-                          continue; // Same-strategy dismissed cooldown -> allow other eligible strategies to evaluate
+                          console.log(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId} @ ${targetTimeframe}): Dismissed alert (${existingDismissedSameStrategyAlert.id}) already dismissed for closed candle ${candidateCandleTs}.`);
+                          continue; // Same-strategy dismissed candle -> allow other eligible strategies to evaluate
                         }
 
                         // Phase 1 Safety Gate (Level 1): Active / Unresolved In-Flight Intent Check (Cases 5 & 6)
@@ -8707,7 +9739,11 @@ export class TradingBot {
                           return this.normalizeSymbol(intent.symbol) === currentNorm && isUnresolved;
                         });
                         const prePersistActiveAlert = (this.runtimeState.alerts || []).some(
-                          (a: any) => this.normalizeSymbol(a.symbol) === currentNorm && a.status !== 'dismissed' && (a.status === 'pending' || a.status === 'acknowledged') && (Date.now() - new Date(a.timestamp).getTime()) < 300_000
+                          (a: any) =>
+                            this.normalizeSymbol(a.symbol) === currentNorm &&
+                            a.status !== 'dismissed' &&
+                            (a.status === 'pending' || a.status === 'acknowledged') &&
+                            (a.generation == null || a.generation === cycleGeneration)
                         );
 
                         if (prePersistActivePosition || prePersistActiveIntent || prePersistActiveAlert) {
@@ -8815,14 +9851,49 @@ export class TradingBot {
                           status: 'pending',
                           timeframe: targetTimeframe,
                           generation: cycleGeneration,
-                          approvalGeneration: approvedCandidateRecord.approvalGeneration,
+                          approvalGeneration: activeSessionAuth.approvalGeneration,
                           source: 'AUTONOMOUS',
                           dispatchState: 'UNSENT',
                           dispatchAttemptCount: 0,
+                          candleTimestamp: typeof candidateCandleTs === 'number' ? candidateCandleTs : undefined,
                         };
                         alerts.push(alert);
                         legacySignalForCandidate = alert;
-                        await this.persistState('alerts', alerts);
+                        const prunedAlertsOnCreate = this.pruneAlerts(alerts);
+                        await this.persistState('alerts', prunedAlertsOnCreate);
+                        if (
+                          alert.isExecutable !== false &&
+                          typeof alert.quantity === 'number' &&
+                          Number.isFinite(alert.quantity) &&
+                          alert.quantity > 0 &&
+                          typeof cycleGeneration === 'number'
+                        ) {
+                          const execGrant: TradeExecutionAuthorization = {
+                            grantId: crypto.randomUUID(),
+                            alertId: alert.id,
+                            userId,
+                            alarmGeneration: cycleGeneration,
+                            approvalGeneration: activeSessionAuth.approvalGeneration,
+                            symbol: normalizeCanonicalSymbol(alert.symbol),
+                            side: alert.side,
+                            budgetUsdt: activeSessionAuth.budgetUsdt,
+                            approvedQuantity: alert.quantity,
+                            signalPrice: alert.signalPrice,
+                            stopLoss: alert.stopLoss,
+                            takeProfit: alert.takeProfit,
+                            exchangeName: activeSessionAuth.exchangeName,
+                            environment: cycleEnv,
+                            accountFingerprint: activeSessionAuth.accountFingerprint,
+                            issuedAt: Date.now(),
+                            expiresAt: null,
+                            status: 'ACTIVE',
+                            consumedAt: null,
+                            revokedAt: null,
+                            revocationReason: null,
+                          };
+                          await this.state.storage.put(`executionAuth:${alert.id}`, execGrant);
+                        }
+                        await this.pruneOrphanedExecutionAuthorizations(prunedAlertsOnCreate);
                         recordStrategyStatus(result.strategyId, 'TRADE_ALERT_CREATED');
 
                         this.telemetrySink.emit({
@@ -9005,6 +10076,20 @@ export class TradingBot {
                     console.error('[SIGNAL_LIFECYCLE_SHADOW_ERROR] Non-blocking shadow error:', shadowErr);
                   }
                 } catch (candidateErr: any) {
+                  emitBackendErrorSpan(
+                    {
+                      error: candidateErr,
+                      eventType: 'AUTONOMOUS_CANDIDATE_CYCLE_ERROR',
+                      stage: 5,
+                      component: 'TradingBot.alarm',
+                      sourceFile: 'backend/src/trading-bot.ts',
+                      userId,
+                      cycleId,
+                      symbol: currentSymbol,
+                      strategyId: strategy,
+                    },
+                    this.env
+                  );
                   console.error(`[trading-bot] Strategy cycle failed for candidate ${currentSymbol}:`, candidateErr?.message || candidateErr);
                   // Candidate failure isolated - continue to next candidate
                 }
@@ -9023,29 +10108,72 @@ export class TradingBot {
             }
           );
         } catch (err: any) {
+          emitBackendErrorSpan(
+            {
+              error: err,
+              eventType: 'AUTONOMOUS_ORCHESTRATOR_CYCLE_ERROR',
+              stage: 5,
+              component: 'TradingBot.alarm',
+              sourceFile: 'backend/src/trading-bot.ts',
+              cycleId: alarmCycleId,
+            },
+            this.env
+          );
           console.error('Orchestrator cycle failed:', err?.message || err, err?.stack);
         }
 
         const lastPositionCheckAt = (await this.state.storage.get('lastPositionCheckAt')) as number | undefined;
         if (!lastPositionCheckAt || Date.now() - lastPositionCheckAt > POSITION_CHECK_INTERVAL_MS) {
-          await this.monitorOpenPositions();
+          await this.monitorOpenPositions(cycleCredentialsLoaded ? cycleCredentials : undefined);
           await this.state.storage.put('lastPositionCheckAt', Date.now());
         }
       });
+        }
+      );
     } catch (e) {
+      fatalAlarmError = true;
+      emitBackendErrorSpan(
+        {
+          error: e,
+          eventType: 'TRADING_BOT_ALARM_FATAL_ERROR',
+          stage: 1,
+          component: 'TradingBot.alarm',
+          sourceFile: 'backend/src/trading-bot.ts',
+          severity: 'CRITICAL',
+          cycleId: alarmCycleId,
+        },
+        this.env
+      );
       console.error('Fatal DO alarm error:', e);
     } finally {
       this.isAlarmRunning = false;
-      const isActive = this.runtimeState.isActive;
-      if (recoveryWorkExecuted || this.hasPendingSafetyWork()) {
-        const dueTime = this.getEarliestSafetyWorkDueTime();
-        await this.state.storage.setAlarm(dueTime);
-      } else if (isActive) {
-        await this.state.storage.setAlarm(Date.now() + ANALYSIS_INTERVAL_MS);
-      } else if (await this.hasActiveExposure()) {
-        await this.state.storage.setAlarm(Date.now() + 60000);
+      let rescheduleError = false;
+      try {
+        const isActive = this.runtimeState.isActive;
+        if (recoveryWorkExecuted || this.hasPendingSafetyWork()) {
+          const dueTime = this.getEarliestSafetyWorkDueTime();
+          await this.state.storage.setAlarm(dueTime);
+        } else if (isActive) {
+          await this.state.storage.setAlarm(Date.now() + ANALYSIS_INTERVAL_MS);
+        } else if (await this.hasActiveExposure()) {
+          await this.state.storage.setAlarm(Date.now() + 60000);
+        }
+      } catch (err) {
+        rescheduleError = true;
+        console.error('Fatal DO alarm rescheduling error:', err);
+        throw err;
+      } finally {
+        if (fatalAlarmError || rescheduleError) {
+          await flushTelemetryBounded(1000, waitUntil, alarmEmitter);
+        } else {
+          flushTelemetry(waitUntil, alarmEmitter);
+        }
       }
-      flushTelemetry(this.getSafeDoWaitUntil(), this.pipelineEmitter);
+    }
+      }
+    );
+    } finally {
+      this.isAlarmRunning = false;
     }
   }
 
@@ -9057,7 +10185,7 @@ export class TradingBot {
    * resulting snapshot is persisted so the UI can render it verbatim (no
    * time-based animation).
    */
-  private async monitorOpenPositions() {
+  private async monitorOpenPositions(preloadedUserKeys?: Awaited<ReturnType<TradingBot['getOrLoadExchangeCredentials']>>) {
     try {
       const userId = (this.runtimeState.userId as string) || ((await this.state.storage.get('userId')) as string);
       if (!userId) return;
@@ -9106,9 +10234,11 @@ export class TradingBot {
       const results = Array.from(mergedById.values());
       if (results.length === 0) return;
 
-      const userKeys = await this.getOrLoadExchangeCredentials(userId);
+      const userKeys = preloadedUserKeys !== undefined
+        ? preloadedUserKeys
+        : await this.getOrLoadExchangeCredentials(userId);
       const monitorEnv = normalizeEnvironment(userKeys?.environment);
-      if (!userKeys?.exchangeName || !monitorEnv) return;
+      if (!userKeys?.exchangeName || !monitorEnv || !checkStagingExchangeEnvironment(this.env, monitorEnv).allowed) return;
 
       const adapter = await ExchangeManager.getProvider(userKeys.exchangeName as ExchangeName, {
         environment: monitorEnv,
@@ -9314,14 +10444,17 @@ export class TradingBot {
         if (typeof a.generation !== 'number' || a.generation < committedGen) {
           return { ...a, status: 'expired' as const };
         }
-      }
-
-      const alertTime = a.timestamp ? new Date(a.timestamp).getTime() : 0;
-      const isStale = isNaN(alertTime) || alertTime === 0 || (now - alertTime > 300_000);
-      if (isStale) {
+      } else {
+        // Retire obsolete non-autonomous / legacy orphan alerts on lifecycle transitions (state-based, zero timers)
         return { ...a, status: 'expired' as const };
       }
 
+      const alertTime = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+      if (isNaN(alertTime) || alertTime === 0) {
+        return { ...a, status: 'expired' as const };
+      }
+
+      // No wall-clock signal expiry: active autonomous alerts with valid timestamps are retired strictly by generation supersession or live market-state invalidation.
       return a;
     });
   }

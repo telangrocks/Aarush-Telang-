@@ -19,7 +19,18 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
     ...actual,
     ExchangeManager: {
       getProvider: vi.fn().mockResolvedValue({
-        fetchTicker: vi.fn().mockResolvedValue({ symbol: 'BTCUSDT', last: 50100, bid: 50090, ask: 50110, high: 51000, low: 49000, volume: 100, quoteVolume: 5010000 }),
+        fetchTicker: vi.fn().mockImplementation((sym?: string) => {
+          if (sym && sym.includes('SOL')) {
+            return Promise.resolve({ symbol: 'SOLUSDT', last: 135, bid: 134.9, ask: 135.1, high: 140, low: 130, volume: 1000, quoteVolume: 135000 });
+          }
+          if (sym && sym.includes('STX')) {
+            return Promise.resolve({ symbol: 'STXUSDT', last: 0.22, bid: 0.219, ask: 0.221, high: 0.25, low: 0.20, volume: 10000, quoteVolume: 2200 });
+          }
+          if (sym && sym.includes('ETH')) {
+            return Promise.resolve({ symbol: 'ETHUSDT', last: 3000, bid: 2999, ask: 3001, high: 3100, low: 2900, volume: 100, quoteVolume: 300000 });
+          }
+          return Promise.resolve({ symbol: 'BTCUSDT', last: 50100, bid: 50090, ask: 50110, high: 51000, low: 49000, volume: 100, quoteVolume: 5010000 });
+        }),
         fetchKlines: vi.fn().mockImplementation((sym: string) => {
           const now = Date.now();
           const stepMs = 3600000;
@@ -64,7 +75,7 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
       executeIdempotentOrder: vi.fn().mockResolvedValue({ id: 'ord-123', status: 'closed', filled: { toNumber: () => 0.02 }, amount: { toNumber: () => 0.02 }, average: { toNumber: () => 50100 } }),
       executeIdempotentOcoOrder: vi.fn()
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -152,7 +163,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'binance',
-              exchange_environment: 'testnet',
+              exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'mock_api_key',
               exchange_api_secret_encrypted: 'mock_secret',
@@ -163,7 +174,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
           run: vi.fn().mockResolvedValue({ success: true }),
           first: vi.fn().mockResolvedValue({
             exchange_name: 'binance',
-            exchange_environment: 'testnet',
+            exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'mock_api_key',
             exchange_api_secret_encrypted: 'mock_secret',
@@ -186,11 +197,28 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       approvedSymbols: ['BTC', 'BTCUSDT', 'ETH', 'ETHUSDT', 'SOL', 'SOLUSDT', 'HYPE', 'HYPEUSDT', 'STX', 'STXUSDT', 'DOGE', 'DOGEUSDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'binance',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'binance:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-123',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'ETH', 'ETHUSDT', 'SOL', 'SOLUSDT', 'HYPE', 'HYPEUSDT', 'STX', 'STXUSDT', 'DOGE', 'DOGEUSDT'],
+      monitoredSymbols: ['BTC', 'BTC/USDT'],
+      exchangeName: 'binance',
+      environment: 'realnet',
+      accountFingerprint: 'binance:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
   });
@@ -203,11 +231,13 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         confidenceScore: 75,
         hasSignal: true,
         metadata: {
+          targetTimeframe: '5m',
           signal: {
             type: 'BUY',
             signalPrice: 50100,
             stopLoss: 49000,
             takeProfit: 52000,
+            timeframe: '5m',
             riskAssessment: {
               positionSizeRecommendation: 1000
             }
@@ -261,14 +291,14 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       const candles: any[] = [];
       for (let i = 0; i < count; i++) {
         const openTime = now - (count - i) * tfMs;
-        const p = basePrice + i * 1.5;
-        const spread = 2 + (i >= count - 4 ? (i - (count - 4) + 1) * 0.5 : 0);
+        const p = basePrice + i * 35;
+        const spread = 15 + (i >= count - 4 ? (i - (count - 4) + 1) * 4 : 0);
         const vol = 1000 + i * 20 + (i === count - 1 ? 1500 : i === count - 2 ? 800 : 0);
         candles.push({
           timestamp: openTime,
           openTime,
           closeTime: openTime + tfMs,
-          open: p - 1,
+          open: p - 10,
           high: p + spread,
           low: p - spread,
           close: p,
@@ -444,7 +474,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
           run: vi.fn().mockResolvedValue({ success: true }),
           first: vi.fn().mockResolvedValue({
             exchange_name: 'binance',
-            exchange_environment: 'testnet',
+            exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'key',
             exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -467,13 +497,59 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       approvedSymbols: ['BTC', 'BTCUSDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'binance',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'binance:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-123',
+      budgetUsdt: 1000,
+      approvedSymbols: ['BTC', 'BTCUSDT'],
+      monitoredSymbols: ['BTCUSDT'],
+      exchangeName: 'binance',
+      environment: 'realnet',
+      accountFingerprint: 'binance:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
+    const seedExecGrantForTest = (alert: any, overrides?: Record<string, any>) => {
+      const auth = mockStorage.get('activeSessionAuthorization');
+      const userId = auth?.userId || mockStorage.get('userId') || 'user-123';
+      mockStorage.set(`executionAuth:${alert.id}`, {
+        grantId: `grant-${alert.id}`,
+        alertId: alert.id,
+        userId,
+        alarmGeneration: alert.generation ?? auth?.alarmGeneration ?? 1,
+        approvalGeneration: alert.approvalGeneration ?? auth?.approvalGeneration ?? 1,
+        symbol: String(alert.symbol || 'BTCUSDT').replace(/[\/_-]/g, '').toUpperCase(),
+        side: alert.side || 'BUY',
+        budgetUsdt: auth?.budgetUsdt ?? alert.positionSize ?? 1000,
+        approvedQuantity: alert.quantity ?? 0.02,
+        signalPrice: alert.signalPrice ?? alert.entryPrice ?? 50100,
+        stopLoss: alert.stopLoss ?? 49000,
+        takeProfit: alert.takeProfit ?? 52000,
+        exchangeName: auth?.exchangeName ?? 'bybit',
+        environment: auth?.environment ?? 'demo',
+        accountFingerprint: auth?.accountFingerprint ?? 'bybit:demo',
+        issuedAt: Date.now(),
+        expiresAt: null,
+        status: 'ACTIVE',
+        consumedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+        ...(overrides || {}),
+      });
+    };
+
     mockStorage.set('alerts', [
       {
         id: 'alert-1',
@@ -495,6 +571,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         approvalGeneration: 1
       }
     ]);
+    seedExecGrantForTest({ id: 'alert-1', symbol: 'BTCUSDT', side: 'BUY', quantity: 0.02, positionSize: 1000, signalPrice: 50100, stopLoss: 49000, takeProfit: 52000, generation: 1, approvalGeneration: 1 });
 
     const req = new Request('http://bot/execute-trade', {
       method: 'POST',
@@ -518,7 +595,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
           run: vi.fn().mockResolvedValue({ success: true }),
           first: vi.fn().mockResolvedValue({
             exchange_name: 'binance',
-            exchange_environment: 'testnet',
+            exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'key',
             exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -533,6 +610,29 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
     mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('userId', 'user-123');
     mockStorage.set('alerts', [ { id: 'alert-1', symbol: 'BTCUSDT', positionSize: 100, quantity: 0.02, status: 'pending', source: 'AUTONOMOUS', generation: 1, approvalGeneration: 1 } ]);
+    mockStorage.set('executionAuth:alert-1', {
+      grantId: 'grant-alert-1-schema',
+      alertId: 'alert-1',
+      userId: 'user-123',
+      alarmGeneration: 1,
+      approvalGeneration: 1,
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      budgetUsdt: 100,
+      approvedQuantity: 0.02,
+      signalPrice: 50000,
+      stopLoss: 49000,
+      takeProfit: 52000,
+      exchangeName: 'binance',
+      environment: 'realnet',
+      accountFingerprint: 'binance:testnet',
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
 
     const req = new Request('http://bot/execute-trade', {
       method: 'POST',
@@ -568,6 +668,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
             exchange_environment: 'demo',
+            exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'key',
             exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -593,6 +694,23 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-abc',
+      budgetUsdt: 100,
+      approvedSymbols: ['STX', 'STXUSDT', 'STX/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT'],
+      monitoredSymbols: ['STX/USDT', 'SOL/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -627,6 +745,30 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
 
     // Seed autonomous alert directly in DO storage (same persistence boundary used by alarm())
     mockStorage.set('alerts', [testAlert]);
+    const archBAuth = mockStorage.get('activeSessionAuthorization');
+    mockStorage.set(`executionAuth:${testAlert.id}`, {
+      grantId: `grant-${testAlert.id}`,
+      alertId: testAlert.id,
+      userId: archBAuth.userId,
+      alarmGeneration: archBAuth.alarmGeneration,
+      approvalGeneration: archBAuth.approvalGeneration,
+      symbol: testAlert.symbol.replace(/[\/_-]/g, '').toUpperCase(),
+      side: testAlert.side,
+      budgetUsdt: archBAuth.budgetUsdt,
+      approvedQuantity: testAlert.quantity,
+      signalPrice: testAlert.signalPrice,
+      stopLoss: testAlert.stopLoss,
+      takeProfit: testAlert.takeProfit,
+      exchangeName: archBAuth.exchangeName,
+      environment: archBAuth.environment,
+      accountFingerprint: archBAuth.accountFingerprint,
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
     (bot as any).runtimeState.isActive = true;
     (bot as any).runtimeState.alerts = [testAlert];
 
@@ -662,6 +804,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
             exchange_environment: 'demo',
+            exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'key',
             exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -685,6 +828,23 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-abc',
+      budgetUsdt: 100,
+      approvedSymbols: ['STX', 'STXUSDT', 'STX/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT'],
+      monitoredSymbols: ['STX/USDT', 'SOL/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -711,12 +871,39 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
     mockStorage.set('isActive', true);
     mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('alerts', [invalidAlert]);
+    const invAuth = mockStorage.get('activeSessionAuthorization');
+    mockStorage.set(`executionAuth:${invalidAlert.id}`, {
+      grantId: `grant-${invalidAlert.id}`,
+      alertId: invalidAlert.id,
+      userId: invAuth.userId,
+      alarmGeneration: invAuth.alarmGeneration,
+      approvalGeneration: invAuth.approvalGeneration,
+      symbol: invalidAlert.symbol.replace(/[\/_-]/g, '').toUpperCase(),
+      side: invalidAlert.side,
+      budgetUsdt: invAuth.budgetUsdt,
+      approvedQuantity: invalidAlert.quantity,
+      signalPrice: invalidAlert.signalPrice,
+      stopLoss: invalidAlert.stopLoss,
+      takeProfit: invalidAlert.takeProfit,
+      exchangeName: invAuth.exchangeName,
+      environment: invAuth.environment,
+      accountFingerprint: invAuth.accountFingerprint,
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
     (bot as any).runtimeState.isActive = true;
     (bot as any).runtimeState.alerts = [invalidAlert];
 
     const { ExchangeManager } = await import('../../src/exchanges');
     vi.spyOn(ExchangeManager, 'executeIdempotentOrder').mockRejectedValueOnce(
-      new Error('Bybit: 10001 Parameter error: invalid price tick size')
+      Object.assign(new Error('Bybit: 10001 Parameter error: invalid price tick size'), {
+        retCode: 10001,
+        code: 'INVALID_PARAMETERS',
+      })
     );
 
     const execReq = new Request('http://bot/execute-trade', {
@@ -744,6 +931,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
             exchange_environment: 'demo',
+            exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'key',
             exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -771,6 +959,23 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-abc',
+      budgetUsdt: 100,
+      approvedSymbols: ['SOL', 'SOLUSDT', 'SOL/USDT'],
+      monitoredSymbols: ['SOL/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
 
     const alert = {
       id: 'test-zero-balance-exec',
@@ -793,6 +998,29 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
     };
 
     mockStorage.set('alerts', [alert]);
+    mockStorage.set(`executionAuth:${alert.id}`, {
+      grantId: `grant-${alert.id}`,
+      alertId: alert.id,
+      userId: 'user-abc',
+      alarmGeneration: 1,
+      approvalGeneration: 1,
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      budgetUsdt: 100,
+      approvedQuantity: alert.quantity,
+      signalPrice: alert.signalPrice,
+      stopLoss: alert.stopLoss,
+      takeProfit: alert.takeProfit,
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
     (bot as any).runtimeState.isActive = true;
     (bot as any).runtimeState.alerts = [alert];
 
@@ -846,7 +1074,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         approvedSymbols: ['BTCUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'binance',
-        environment: 'testnet',
+        environment: 'realnet',
         accountFingerprint: 'binance:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
@@ -900,7 +1128,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         approvedSymbols: ['BTCUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'binance',
-        environment: 'testnet',
+        environment: 'realnet',
         accountFingerprint: 'binance:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
@@ -948,7 +1176,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         approvedSymbols: ['BTCUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'binance',
-        environment: 'testnet',
+        environment: 'realnet',
         accountFingerprint: 'binance:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
@@ -992,7 +1220,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         approvedSymbols: ['BTCUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'binance',
-        environment: 'testnet',
+        environment: 'realnet',
         accountFingerprint: 'binance:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
@@ -1050,6 +1278,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
               exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'key',
               exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -1075,6 +1304,23 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         expiresAt: Date.now() + 3600_000,
         symbolMetadataSnapshot: {}
       });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'user-lineage-1',
+        budgetUsdt: 1000,
+        approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+        monitoredSymbols: ['BTC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:demo',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
+        symbolMetadataSnapshot: {}
+      });
 
       // Alert has targetEntryPrice = 52000, while ticker last = 50100
       const testAlert = {
@@ -1086,7 +1332,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         stopLoss: 48000,
         takeProfit: 55000,
         positionSize: 1000,
-        quantity: 0.02,
+        quantity: 0.019,
         strategy: 'ScalperV2',
         side: 'BUY',
         timestamp: new Date().toISOString(),
@@ -1099,6 +1345,30 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       mockStorage.set('isActive', true);
       mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('alerts', [testAlert]);
+      const linAuth = mockStorage.get('activeSessionAuthorization');
+      mockStorage.set(`executionAuth:${testAlert.id}`, {
+        grantId: `grant-${testAlert.id}`,
+        alertId: testAlert.id,
+        userId: linAuth.userId,
+        alarmGeneration: linAuth.alarmGeneration,
+        approvalGeneration: linAuth.approvalGeneration,
+        symbol: testAlert.symbol.replace(/[\/_-]/g, '').toUpperCase(),
+        side: testAlert.side,
+        budgetUsdt: linAuth.budgetUsdt,
+        approvedQuantity: testAlert.quantity,
+        signalPrice: testAlert.signalPrice,
+        stopLoss: testAlert.stopLoss,
+        takeProfit: testAlert.takeProfit,
+        exchangeName: linAuth.exchangeName,
+        environment: linAuth.environment,
+        accountFingerprint: linAuth.accountFingerprint,
+        issuedAt: Date.now(),
+        expiresAt: null,
+        status: 'ACTIVE',
+        consumedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+      });
       (bot as any).runtimeState.isActive = true;
       (bot as any).runtimeState.alerts = [testAlert];
 
@@ -1135,6 +1405,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
               exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'key',
               exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -1162,6 +1433,23 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         expiresAt: Date.now() + 3600_000,
         symbolMetadataSnapshot: {}
       });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'user-lineage-2',
+        budgetUsdt: 1000,
+        approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+        monitoredSymbols: ['BTC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:demo',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
+        symbolMetadataSnapshot: {}
+      });
 
       const testAlert = {
         id: 'alert-limit-lineage',
@@ -1172,7 +1460,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         stopLoss: 48000,
         takeProfit: 55000,
         positionSize: 1000,
-        quantity: 0.02,
+        quantity: 0.019,
         strategy: 'ScalperV2',
         side: 'BUY',
         timestamp: new Date().toISOString(),
@@ -1183,6 +1471,30 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       };
 
       mockStorage.set('alerts', [testAlert]);
+      const linAuth = mockStorage.get('activeSessionAuthorization');
+      mockStorage.set(`executionAuth:${testAlert.id}`, {
+        grantId: `grant-${testAlert.id}`,
+        alertId: testAlert.id,
+        userId: linAuth.userId,
+        alarmGeneration: linAuth.alarmGeneration,
+        approvalGeneration: linAuth.approvalGeneration,
+        symbol: testAlert.symbol.replace(/[\/_-]/g, '').toUpperCase(),
+        side: testAlert.side,
+        budgetUsdt: linAuth.budgetUsdt,
+        approvedQuantity: testAlert.quantity,
+        signalPrice: testAlert.signalPrice,
+        stopLoss: testAlert.stopLoss,
+        takeProfit: testAlert.takeProfit,
+        exchangeName: linAuth.exchangeName,
+        environment: linAuth.environment,
+        accountFingerprint: linAuth.accountFingerprint,
+        issuedAt: Date.now(),
+        expiresAt: null,
+        status: 'ACTIVE',
+        consumedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+      });
       (bot as any).runtimeState.isActive = true;
       (bot as any).runtimeState.alerts = [testAlert];
 
@@ -1387,9 +1699,9 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       expect(sendSpy).not.toHaveBeenCalled();
     });
 
-    it("6. Expired alert (age > 300s, TTL < 1s) commits EXPIRED without outbound FCM fetch", async () => {
-      const staleAlert: TradeAlert = {
-        id: "alert-perm-stale-ttl",
+    it("6. Zero-timer alert dispatch: retired/expired status skips FCM fetch while active alert > 300s still dispatches cleanly", async () => {
+      const retiredAlert: TradeAlert = {
+        id: "alert-perm-retired-status",
         symbol: "BTC/USDT",
         signalPrice: 50000,
         entryPrice: 50000,
@@ -1399,20 +1711,41 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
         positionSize: 1000,
         strategy: "Scalper",
         side: "BUY",
-        timestamp: new Date(Date.now() - 301_000).toISOString(), // 301 seconds ago
+        timestamp: new Date(Date.now() - 301_000).toISOString(),
+        status: "expired",
+        dispatchState: "UNSENT",
+      };
+      const olderActiveAlert: TradeAlert = {
+        id: "alert-perm-active-past-300s",
+        symbol: "ETH/USDT",
+        signalPrice: 3000,
+        entryPrice: 3000,
+        stopLoss: 2900,
+        takeProfit: 3200,
+        estimatedPnl: 100,
+        positionSize: 1000,
+        strategy: "Scalper",
+        side: "BUY",
+        timestamp: new Date(Date.now() - 900_000).toISOString(), // 15 minutes ago — still active
         status: "pending",
         dispatchState: "UNSENT",
       };
-      mockStorage.set("alerts", [staleAlert]);
+      mockStorage.set("alerts", [retiredAlert, olderActiveAlert]);
 
-      const sendSpy = vi.spyOn(notifications, "sendTradeNotification");
+      const sendSpy = vi.spyOn(notifications, "sendTradeNotification").mockResolvedValueOnce({
+        success: true,
+        outcome: "SUCCESS",
+        httpStatus: 200,
+        messageId: "fcm-msg-past-300s",
+      });
 
-      await regressionBot.dispatchAlertNotification("user-1", staleAlert, 80, []);
-
+      await regressionBot.dispatchAlertNotification("user-1", retiredAlert, 80, []);
       expect(sendSpy).not.toHaveBeenCalled();
+
+      await regressionBot.dispatchAlertNotification("user-1", olderActiveAlert, 80, []);
+      expect(sendSpy).toHaveBeenCalledTimes(1);
       const storedAlerts: TradeAlert[] = mockStorage.get("alerts");
-      expect(storedAlerts[0].dispatchState).toBe("EXPIRED");
-      expect(storedAlerts[0].dispatchError).toContain("Alert expired before dispatch attempt");
+      expect(storedAlerts[1].dispatchState).toBe("SENT");
     });
 
     it("7. Concurrent dispatch calls make at most one automatic outbound FCM submission attempt", async () => {
@@ -1740,4 +2073,5 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
     });
   });
 });
+
 

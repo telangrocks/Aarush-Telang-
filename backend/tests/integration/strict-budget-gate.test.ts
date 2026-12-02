@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import BigNumber from 'bignumber.js';
-import { TradingBot, TradeAlert, ApprovedCandidateRecord } from '../../src/trading-bot';
+import { TradingBot, TradeAlert, ApprovedCandidateRecord, ActiveSessionAuthorization } from '../../src/trading-bot';
 import {
   handleGetPersonalizedMarketCandidates,
   handleGetMarketOpportunities,
@@ -177,8 +177,9 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
               if (sql.includes('FROM users')) {
                 return {
                   exchange_name: 'bybit',
-                  exchange_environment: 'mainnet',
+                  exchange_environment: 'realnet',
                   exchange_region: 'global',
+                  exchange_connection_status: 'CONNECTED',
                   exchange_api_key_iv: 'iv',
                   exchange_api_key_encrypted: 'enc',
                   exchange_api_key_salt: 'salt',
@@ -342,7 +343,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['SOL', 'SOLUSDT', 'SOL/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -386,7 +387,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -449,7 +450,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now() - 1200000,
@@ -470,19 +471,23 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       mockStorage.set('userId', userId);
       mockStorage.set('strategy', 'ScalperV2');
       mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('monitoredSymbols', ['BTC/USDT', 'UNAPPROVED/USDT']);
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 1,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'], // UNAPPROVED is omitted
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT', 'UNAPPROVED/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -503,21 +508,25 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       mockStorage.set('userId', userId);
       mockStorage.set('strategy', 'ScalperV2');
       mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('coinId', 'BTC/USDT');
       mockStorage.set('monitoredSymbols', ['BTC/USDT']);
       mockStorage.set('positionSize', 4); // < $5 minNotional
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 1,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 4,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -531,8 +540,8 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
 
       // Zero budget must likewise be rejected before TA
       mockStorage.set('positionSize', 0);
-      mockStorage.set('approvedCandidateRecord', {
-        ...mockStorage.get('approvedCandidateRecord'),
+      mockStorage.set('activeSessionAuthorization', {
+        ...mockStorage.get('activeSessionAuthorization'),
         budgetUsdt: 0,
       });
       const botZero = new TradingBot(mockState, mockEnv);
@@ -547,21 +556,25 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       mockStorage.set('userId', userId);
       mockStorage.set('strategy', 'ScalperV2');
       mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('coinId', 'SOL/USDT');
       mockStorage.set('monitoredSymbols', ['SOL/USDT']);
       mockStorage.set('positionSize', 15); // Affordable at $150 (0.1 SOL >= minOrderQty 0.1), unaffordable at $200 (0.075 -> 0 < 0.1)
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 1,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 15,
         approvedSymbols: ['SOL', 'SOLUSDT', 'SOL/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['SOL/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -601,18 +614,21 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       mockStorage.set('monitoredSymbols', ['BTC/USDT']);
       mockStorage.set('positionSize', 100);
       mockStorage.set('lock:alarmGeneration', 1);
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 1,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -668,18 +684,21 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         mockStorage.set('monitoredSymbols', ['BTC/USDT']);
         mockStorage.set('positionSize', 100);
         mockStorage.set('lock:alarmGeneration', 1);
-        mockStorage.set('approvedCandidateRecord', {
+        mockStorage.set('activeSessionAuthorization', {
+          state: 'ACTIVE_SESSION_AUTHORIZED',
           approvalGeneration: 1,
+          alarmGeneration: 1,
           userId,
           budgetUsdt: 100,
           approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-          approvalState: 'FINAL_APPROVED',
+          monitoredSymbols: ['BTC/USDT'],
           exchangeName: 'bybit',
-          environment: 'mainnet',
+          environment: 'realnet',
           accountFingerprint: 'fp-1',
           orderType: 'MARKET',
           approvedAt: Date.now(),
-          expiresAt: Date.now() + 600000,
+          activatedAt: Date.now(),
+          authorizedAt: Date.now(),
           symbolMetadataSnapshot: {}
         });
 
@@ -723,7 +742,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -758,7 +777,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -793,7 +812,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -828,7 +847,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -859,6 +878,8 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
   describe('5. Execution Gate in TradingBot.executeTrade()', () => {
     const baseAlert: TradeAlert = {
       id: 'alert-strict-001',
+      source: 'AUTONOMOUS',
+      generation: 1,
       symbol: 'BTC/USDT',
       strategy: 'ScalperV2',
       side: 'BUY',
@@ -874,23 +895,31 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       timestamp: new Date().toISOString()
     };
 
+    const makeSessionAuth = (overrides?: Partial<ActiveSessionAuthorization>): ActiveSessionAuthorization => ({
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId,
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'fp-1',
+      orderType: 'MARKET',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {},
+      ...overrides,
+    });
+
     it('rejects execution when symbol is not in approved candidate list', async () => {
       mockStorage.set('userId', userId);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('alerts', [{ ...baseAlert, symbol: 'UNAPPROVED/USDT' }]);
-      mockStorage.set('approvedCandidateRecord', {
-        approvalGeneration: 1,
-        userId,
-        budgetUsdt: 100,
-        approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
-        exchangeName: 'bybit',
-        environment: 'mainnet',
-        accountFingerprint: 'fp-1',
-        orderType: 'MARKET',
-        approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
-        symbolMetadataSnapshot: {}
-      });
+      mockStorage.set('activeSessionAuthorization', makeSessionAuth());
 
       const bot = new TradingBot(mockState, mockEnv);
       const req = new Request('http://bot/execute-trade', {
@@ -907,21 +936,10 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
 
     it('rejects execution when approval generation is stale', async () => {
       mockStorage.set('userId', userId);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('alerts', [{ ...baseAlert, approvalGeneration: 1 }]);
-      mockStorage.set('approvedCandidateRecord', {
-        approvalGeneration: 2, // New generation
-        userId,
-        budgetUsdt: 100,
-        approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
-        exchangeName: 'bybit',
-        environment: 'mainnet',
-        accountFingerprint: 'fp-1',
-        orderType: 'MARKET',
-        approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
-        symbolMetadataSnapshot: {}
-      });
+      mockStorage.set('activeSessionAuthorization', makeSessionAuth({ approvalGeneration: 2 }));
 
       const bot = new TradingBot(mockState, mockEnv);
       const req = new Request('http://bot/execute-trade', {
@@ -938,21 +956,10 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
 
     it('rejects execution when alert budget mismatches approved budget (Zero Tolerance)', async () => {
       mockStorage.set('userId', userId);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('alerts', [{ ...baseAlert, positionSize: 100.0001 }]);
-      mockStorage.set('approvedCandidateRecord', {
-        approvalGeneration: 1,
-        userId,
-        budgetUsdt: 100,
-        approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
-        exchangeName: 'bybit',
-        environment: 'mainnet',
-        accountFingerprint: 'fp-1',
-        orderType: 'MARKET',
-        approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
-        symbolMetadataSnapshot: {}
-      });
+      mockStorage.set('activeSessionAuthorization', makeSessionAuth());
 
       const bot = new TradingBot(mockState, mockEnv);
       const req = new Request('http://bot/execute-trade', {
@@ -967,8 +974,10 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       expect(data.code).toBe('BUDGET_MISMATCH');
     });
 
-    it('rejects execution when approval record is expired', async () => {
+    it('rejects execution when activeSessionAuthorization is missing even if approvedCandidateRecord is expired', async () => {
       mockStorage.set('userId', userId);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('alerts', [baseAlert]);
       mockStorage.set('approvedCandidateRecord', {
         approvalGeneration: 1,
@@ -977,7 +986,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now() - 1200000,
@@ -995,7 +1004,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       const res = await bot.fetch(req);
       expect(res.status).toBe(409);
       const data = await res.json() as any;
-      expect(data.code).toBe('APPROVAL_EXPIRED');
+      expect(data.code).toBe('ACTIVE_SESSION_AUTHORIZATION_REQUIRED');
     });
   });
 
@@ -1011,7 +1020,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp-1',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -1030,7 +1039,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       expect(emptyRes.status).toBe(200);
 
       // Verify that BTC is no longer approved
-      const verifyReq = new Request('http://bot/verify-approval?symbol=BTC/USDT');
+      const verifyReq = new Request('http://bot/verify-approval?scope=pre_activation&symbol=BTC/USDT');
       const verifyRes = await realBot.fetch(verifyReq);
       expect(verifyRes.status).toBe(200);
       const verifyData = await verifyRes.json() as any;
@@ -1073,7 +1082,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
             approvedSymbols: ['BTC', 'BTCUSDT'],
             approvalState: 'FINAL_APPROVED',
             exchangeName: 'bybit',
-            environment: 'mainnet',
+            environment: 'realnet',
             accountFingerprint: 'bybit:mainnet',
             orderType: 'MARKET',
             approvedAt: Date.now(),
@@ -1088,29 +1097,29 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
     });
   });
 
-  describe('7. Fresh Approval Renewal After Expiry', () => {
-    it('proves fresh candidate scan renews expired approval with new generation, rejecting stale generation', async () => {
+  describe('7. Fresh Approval Renewal & Generation Supersession (Zero Wall-Clock Expiry)', () => {
+    it('proves fresh candidate scan advances approval generation and rejects stale generation (without arbitrary time expiry)', async () => {
       const realBot = new TradingBot(mockState, mockEnv);
 
-      // 1. Initial approval record expires
+      // 1. Initial approval record (missing FINAL_APPROVED state rejected; old approvedAt does NOT expire by wall clock)
       mockStorage.set('approvedCandidateRecord', {
         approvalGeneration: 1,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        approvalState: 'DISCOVERY_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now() - 1200000,
-        expiresAt: Date.now() - 600000, // EXPIRED
+        expiresAt: null,
         symbolMetadataSnapshot: {}
       });
       mockStorage.set('candidateApprovalGeneration', 1);
 
-      // Activation attempt fails because approval is expired
-      const actReqExpired = new Request('http://bot/activate', {
+      // Activation attempt fails because approval is NOT FINAL_APPROVED
+      const actReqNotFinal = new Request('http://bot/activate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1121,10 +1130,10 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
           approvalGeneration: 1
         })
       });
-      const actResExpired = await realBot.fetch(actReqExpired);
-      expect(actResExpired.status).toBe(400);
-      const actDataExpired = await actResExpired.json() as any;
-      expect(actDataExpired.code).toBe('APPROVAL_RECORD_INVALID_OR_EXPIRED');
+      const actResNotFinal = await realBot.fetch(actReqNotFinal);
+      expect(actResNotFinal.status).toBe(400);
+      const actDataNotFinal = await actResNotFinal.json() as any;
+      expect(actDataNotFinal.code).toBe('APPROVAL_RECORD_INVALID_OR_EXPIRED');
 
       // 2. Android lifecycle initiates fresh candidate scan with same configured budget ($100), user, exchange, env
       const tradingBotsBinding = {
@@ -1148,11 +1157,11 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       expect(Array.isArray(candidates)).toBe(true);
       expect(candidates.length).toBeGreaterThan(0);
 
-      // Verify that fresh scan committed new approval generation (2)
+      // Verify that fresh scan committed new approval generation (2) with zero wall-clock expiry
       const freshRecord = mockStorage.get('approvedCandidateRecord') as ApprovedCandidateRecord;
       expect(freshRecord).toBeDefined();
       expect(freshRecord.approvalGeneration).toBe(2);
-      expect(freshRecord.expiresAt).toBeGreaterThan(Date.now());
+      expect(freshRecord.expiresAt).toBeNull();
       expect(freshRecord.budgetUsdt).toBe(100);
 
       // 3. Activation with new generation 2 succeeds
@@ -1257,7 +1266,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['EXPENSIVE', 'EXPENSIVEUSDT', 'EXPENSIVE/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -1316,7 +1325,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -1391,7 +1400,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['EXPENSIVE', 'EXPENSIVEUSDT', 'EXPENSIVE/USDT', 'BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -1408,6 +1417,36 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
             qtyStep: 0.001,
             minOrderQty: 0.001,
             minNotional: 5 // Eligible for $100 budget
+          }
+        }
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId,
+        budgetUsdt: 100,
+        approvedSymbols: ['EXPENSIVE', 'EXPENSIVEUSDT', 'EXPENSIVE/USDT', 'BTC', 'BTCUSDT', 'BTC/USDT'],
+        monitoredSymbols: ['EXPENSIVE/USDT', 'BTC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'realnet',
+        accountFingerprint: 'bybit:mainnet',
+        orderType: 'MARKET',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
+        symbolMetadataSnapshot: {
+          EXPENSIVEUSDT: {
+            priceAtApproval: 1000,
+            qtyStep: 1,
+            minOrderQty: 1,
+            minNotional: 500
+          },
+          BTCUSDT: {
+            priceAtApproval: 50000,
+            qtyStep: 0.001,
+            minOrderQty: 0.001,
+            minNotional: 5
           }
         }
       });
@@ -1451,18 +1490,21 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       mockStorage.set('positionSize', 100);
       mockStorage.set('lock:alarmGeneration', 1);
 
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 5,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {
           BTCUSDT: {
             priceAtApproval: 50000,
@@ -1505,14 +1547,14 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       // 1. Proves TradeAlert receives approvalGeneration 5 before persistence
       expect(alert.approvalGeneration).toBe(5);
 
-      // 2. Proves FCM notification receives approvalGeneration 5
+      // 2. Proves FCM notification receives approvalGeneration 5 (with zero wall-clock TTL cutoff)
       expect(notifications.sendTradeNotification).toHaveBeenCalledWith(
         expect.anything(),
         userId,
         alert.id,
         expect.objectContaining({ approvalGeneration: 5 }),
         expect.anything(),
-        expect.anything()
+        undefined
       );
 
       // 3. Proves /execute-trade with mismatched approvalGeneration is rejected
@@ -1565,18 +1607,21 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvalGeneration: 4, // Mismatched approval generation on stored alert!
       };
       mockStorage.set('alerts', [testAlertNoGen]);
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 5,
+        alarmGeneration: 5,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -1596,10 +1641,14 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
   });
 
   describe('11. /execute-trade Authoritative Storage Read & Anti-Stale Guarantees', () => {
-    it('reads approval directly from storage even when runtime state is unpopulated', async () => {
+    it('reads activeSessionAuthorization directly from storage even when runtime state is unpopulated', async () => {
       mockStorage.set('userId', userId);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       const testAlert: TradeAlert = {
         id: 'alert-auth-storage-01',
+        source: 'AUTONOMOUS',
+        generation: 1,
         symbol: 'BTC/USDT',
         signalPrice: 50000,
         entryPrice: 50000,
@@ -1614,24 +1663,50 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvalGeneration: 1
       };
       mockStorage.set('alerts', [testAlert]);
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set(`executionAuth:${testAlert.id}`, {
+        grantId: 'grant-auth-storage-01',
+        alertId: testAlert.id,
+        userId,
+        alarmGeneration: 1,
         approvalGeneration: 1,
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        budgetUsdt: 100,
+        approvedQuantity: 0.002,
+        signalPrice: 50000,
+        stopLoss: 49000,
+        takeProfit: 52000,
+        exchangeName: 'bybit',
+        environment: 'realnet',
+        accountFingerprint: 'bybit:mainnet',
+        issuedAt: Date.now(),
+        expiresAt: null,
+        status: 'ACTIVE',
+        consumedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
       const bot = new TradingBot(mockState, mockEnv);
-      // Intentionally ensure runtimeState does not have approvedCandidateRecord
-      (bot as any).runtimeState.approvedCandidateRecord = null;
+      // Intentionally ensure runtimeState does not have activeSessionAuthorization
+      (bot as any).runtimeState.activeSessionAuthorization = null;
 
       const req = new Request('http://bot/execute-trade', {
         method: 'POST',
@@ -1640,15 +1715,19 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       });
 
       const res = await bot.fetch(req);
-      // Must NOT fail with APPROVAL_EXPIRED
+      // Must NOT fail with ACTIVE_SESSION_AUTHORIZATION_REQUIRED
       expect(res.status).not.toBe(409);
-      expect((bot as any).runtimeState.approvedCandidateRecord).toBeDefined();
+      expect((bot as any).runtimeState.activeSessionAuthorization).toBeDefined();
     });
 
-    it('fails closed when approval was deleted from storage even if runtime state retained stale object', async () => {
+    it('fails closed when activeSessionAuthorization was deleted from storage even if runtime state retained stale object', async () => {
       mockStorage.set('userId', userId);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       const testAlert: TradeAlert = {
         id: 'alert-stale-runtime-01',
+        source: 'AUTONOMOUS',
+        generation: 1,
         symbol: 'BTC/USDT',
         signalPrice: 50000,
         entryPrice: 50000,
@@ -1663,23 +1742,49 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvalGeneration: 1
       };
       mockStorage.set('alerts', [testAlert]);
-      // Storage has NO approvedCandidateRecord (deleted by fresh scan / empty scan)
-      mockStorage.delete('approvedCandidateRecord');
+      mockStorage.set(`executionAuth:${testAlert.id}`, {
+        grantId: 'grant-auth-storage-01',
+        alertId: testAlert.id,
+        userId,
+        alarmGeneration: 1,
+        approvalGeneration: 1,
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        budgetUsdt: 100,
+        approvedQuantity: 0.002,
+        signalPrice: 50000,
+        stopLoss: 49000,
+        takeProfit: 52000,
+        exchangeName: 'bybit',
+        environment: 'realnet',
+        accountFingerprint: 'bybit:mainnet',
+        issuedAt: Date.now(),
+        expiresAt: null,
+        status: 'ACTIVE',
+        consumedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+      });
+      // Storage has NO activeSessionAuthorization (deleted by deactivation / invalidation)
+      mockStorage.delete('activeSessionAuthorization');
 
       const bot = new TradingBot(mockState, mockEnv);
       // Simulate stale in-memory reference
-      (bot as any).runtimeState.approvedCandidateRecord = {
+      (bot as any).runtimeState.activeSessionAuthorization = {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 1,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       };
 
@@ -1692,9 +1797,9 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
       const res = await bot.fetch(req);
       expect(res.status).toBe(409);
       const data = await res.json() as any;
-      expect(data.code).toBe('APPROVAL_EXPIRED');
+      expect(data.code).toBe('ACTIVE_SESSION_AUTHORIZATION_REQUIRED');
       // Runtime state must have been updated to null
-      expect((bot as any).runtimeState.approvedCandidateRecord).toBeNull();
+      expect((bot as any).runtimeState.activeSessionAuthorization).toBeNull();
     });
   });
 
@@ -1738,7 +1843,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp_00000000000000000000000000000000', // mismatched HMAC
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -1767,8 +1872,12 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
 
     it('rejects /execute-trade when account fingerprint mismatches active account', async () => {
       mockStorage.set('userId', userId);
+      mockStorage.set('isActive', true);
+      mockStorage.set('lock:alarmGeneration', 1);
       mockStorage.set('alerts', [{
         id: 'alert-fp-mismatch',
+        source: 'AUTONOMOUS',
+        generation: 1,
         symbol: 'BTC/USDT',
         strategy: 'ScalperV2',
         side: 'BUY',
@@ -1783,18 +1892,21 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         status: 'pending',
         timestamp: new Date().toISOString()
       }]);
-      mockStorage.set('approvedCandidateRecord', {
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
         approvalGeneration: 1,
+        alarmGeneration: 1,
         userId,
         budgetUsdt: 100,
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
-        approvalState: 'FINAL_APPROVED',
+        monitoredSymbols: ['BTC/USDT'],
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'fp_00000000000000000000000000000000', // mismatched HMAC
         orderType: 'MARKET',
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 600000,
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -1819,7 +1931,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'binance', // Approval was on binance
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'binance:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now(),
@@ -1903,7 +2015,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         stopLoss: 49000,
         takeProfit: 52000,
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         strategy: 'ScalperV2',
         orderId: 'ord-wal-01',
         now: new Date().toISOString()
@@ -1918,7 +2030,7 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
         approvedSymbols: ['BTC', 'BTCUSDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         accountFingerprint: 'bybit:mainnet',
         orderType: 'MARKET',
         approvedAt: Date.now() - 1200000,
@@ -1957,3 +2069,4 @@ describe('Strict Budget Gate Integration Tests (Stage 2.10 - 2.11D)', () => {
     });
   });
 });
+

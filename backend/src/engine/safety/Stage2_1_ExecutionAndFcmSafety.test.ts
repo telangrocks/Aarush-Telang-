@@ -32,7 +32,7 @@ vi.mock("../../exchanges", async (importOriginal) => {
       executeIdempotentOrder: vi.fn().mockResolvedValue({ id: 'ord-123', status: 'closed', filled: { toNumber: () => 0.02 }, amount: { toNumber: () => 0.02 }, average: { toNumber: () => 50100 } }),
       executeIdempotentOcoOrder: vi.fn()
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -104,6 +104,8 @@ describe("Stage 2.1 Server-Side Execution Authorization and FCM Compatibility Su
           bind: vi.fn().mockReturnThis(),
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
+            exchange_environment: 'demo',
+            exchange_connection_status: 'CONNECTED',
             exchange_api_key_encrypted: 'mock_enc_key',
             exchange_api_key_iv: 'mock_iv',
             exchange_api_key_salt: 'mock_salt',
@@ -120,7 +122,7 @@ describe("Stage 2.1 Server-Side Execution Authorization and FCM Compatibility Su
 
     mockEnv = {
       DB: mockDb,
-      ENVIRONMENT: 'test',
+      ENVIRONMENT: 'demo',
       FCM_SERVER_KEY: 'test-server-key'
     };
 
@@ -136,7 +138,7 @@ describe("Stage 2.1 Server-Side Execution Authorization and FCM Compatibility Su
     mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('strategy', 'ScalperV2');
     mockStorage.set('coinId', 'BTC/USDT');
-    mockStorage.set('alerts', [alert]);
+    mockStorage.set('alerts', [{ ...alert, approvalGeneration: alert.approvalGeneration ?? 1 }]);
     mockStorage.set('approvedCandidateRecord', {
       approvalGeneration: 1,
       userId: 'user-stage21-123',
@@ -144,13 +146,55 @@ describe("Stage 2.1 Server-Side Execution Authorization and FCM Compatibility Su
       approvedSymbols: ['BTCUSDT', 'BTC/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-stage21-123',
+      budgetUsdt: 1000,
+      approvedSymbols: ['BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
+    if (alert.isExecutable !== false && typeof alert.quantity === 'number' && Number.isFinite(alert.quantity) && alert.quantity > 0) {
+      mockStorage.set(`executionAuth:${alert.id}`, {
+        grantId: `grant-${alert.id}`,
+        alertId: alert.id,
+        userId: 'user-stage21-123',
+        alarmGeneration: alert.generation ?? 1,
+        approvalGeneration: alert.approvalGeneration ?? 1,
+        symbol: alert.symbol.replace(/[\/_-]/g, '').toUpperCase(),
+        side: alert.side,
+        budgetUsdt: 1000,
+        approvedQuantity: alert.quantity,
+        signalPrice: alert.signalPrice,
+        stopLoss: alert.stopLoss,
+        takeProfit: alert.takeProfit,
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:testnet',
+        issuedAt: Date.now(),
+        expiresAt: null,
+        status: 'ACTIVE',
+        consumedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+      });
+    }
 
     const bot = new TradingBot(mockState, mockEnv);
     const req = new Request('http://bot/init', {
@@ -522,3 +566,4 @@ describe("Stage 2.1 Server-Side Execution Authorization and FCM Compatibility Su
     }
   });
 });
+

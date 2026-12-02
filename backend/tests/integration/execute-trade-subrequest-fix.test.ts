@@ -3,6 +3,7 @@ import BigNumber from 'bignumber.js';
 import { BybitAdapter } from '../../src/infrastructure/exchange/adapters/BybitAdapter';
 import { TradingBot } from '../../src/trading-bot';
 import { ExchangeManager } from '../../src/exchanges';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 vi.mock('../../src/crypto', () => ({
   decrypt: vi.fn().mockResolvedValue('mock_decrypted_secret'),
@@ -17,7 +18,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
       await adapter.connect({
         apiKey: 'test-key',
         secret: 'test-secret',
-        environment: 'testnet',
+        environment: 'demo',
       });
 
       const requestCalls: any[] = [];
@@ -85,7 +86,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
       await adapter.connect({
         apiKey: 'test-key',
         secret: 'test-secret',
-        environment: 'testnet',
+        environment: 'demo',
       });
 
       const requestCalls: any[] = [];
@@ -113,7 +114,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
       await adapter.connect({
         apiKey: 'test-key',
         secret: 'test-secret',
-        environment: 'testnet',
+        environment: 'demo',
       });
 
       (adapter as any).makeRequest = vi.fn().mockResolvedValue({
@@ -137,7 +138,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
       await adapter.connect({
         apiKey: 'test-key',
         secret: 'test-secret',
-        environment: 'testnet',
+        environment: 'demo',
       });
 
       (adapter as any).makeRequest = vi.fn().mockResolvedValue({
@@ -180,7 +181,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
     let createOrderSpy: any;
 
     beforeEach(() => {
-      mockStorage = new Map<string, any>();
+      mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
       mockState = {
         storage: {
           get: vi.fn().mockImplementation(async (key: string) => mockStorage.get(key)),
@@ -222,6 +223,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
                   return {
                     exchange_name: 'bybit',
                     exchange_environment: 'demo',
+                    exchange_connection_status: 'CONNECTED',
                     exchange_region: 'global',
                     exchange_api_key: 'test_key',
                     exchange_api_secret_encrypted: 'mock_encrypted_secret',
@@ -241,7 +243,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
 
       mockEnv = {
         DB: mockDb,
-        ENVIRONMENT: 'testnet',
+        ENVIRONMENT: 'demo',
         REGION: 'global',
         GLOBAL_TRADING_HALT: 'false',
         APP_INSTANCE_ID: 'inst_1',
@@ -260,10 +262,27 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
         environment: 'demo',
-        accountFingerprint: 'bybit:demo',
+        accountFingerprint: 'bybit:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'usr_test',
+        budgetUsdt: 25.00,
+        approvedSymbols: ['HYPE', 'HYPEUSDT', 'HYPE/USDT'],
+        monitoredSymbols: ['HYPE/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:testnet',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -324,7 +343,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
         stopLoss: 87.86,
         takeProfit: 88.35,
         positionSize: 25.00,
-        quantity: 0.3,
+        quantity: 0.2,
         estimatedPnl: 1.85,
         timestamp: new Date().toISOString(),
         status: 'pending',
@@ -376,7 +395,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
         stopLoss: 87.86,
         takeProfit: 88.35,
         positionSize: 25.00,
-        quantity: 0.3,
+        quantity: 0.2,
         estimatedPnl: 1.85,
         timestamp: new Date().toISOString(),
         status: 'pending',
@@ -432,7 +451,7 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
         stopLoss: 87.86,
         takeProfit: 88.35,
         positionSize: 25.00,
-        quantity: 0.3,
+        quantity: 0.2,
         estimatedPnl: 1.85,
         timestamp: new Date().toISOString(),
         status: 'pending',
@@ -461,3 +480,4 @@ describe('Patch 1: Subrequest Fix Verification Tests', () => {
     });
   });
 });
+

@@ -14,6 +14,7 @@ import { VWAPStrategy } from '../../src/engine/strategies/vwap/VWAPStrategy';
 import { StrategyContext } from '../../src/engine/context/StrategyContext';
 import { MarketSnapshot, NormalizedCandle } from '../../src/engine/market-data/MarketSnapshot';
 import { Timeframe } from '../../src/engine/market-data/Timeframe';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 // Mock crypto
 vi.mock('../../src/crypto', () => ({
@@ -80,7 +81,7 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockStorage = new Map<string, any>();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
     dbQueries = [];
 
     mockState = {
@@ -152,6 +153,7 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
                   return {
                     exchange_name: 'bybit',
                     exchange_environment: 'demo',
+                    exchange_connection_status: 'CONNECTED',
                     exchange_region: 'global',
                     exchange_api_key: 'test_api_key',
                     exchange_api_secret_encrypted: 'mock_encrypted_secret',
@@ -176,11 +178,11 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
 
     // Mock exchange provider with full interface compliance
     vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue({
-      fetchTicker: vi.fn().mockResolvedValue({
-        symbol: 'BTCUSDT',
-        last: 50000,
-        bid: 49999,
-        ask: 50001,
+      fetchTicker: vi.fn().mockImplementation(async (sym?: string) => {
+        if (sym && sym.includes('ETH')) {
+          return { symbol: 'ETHUSDT', last: 3000, bid: 2999, ask: 3001 };
+        }
+        return { symbol: 'BTCUSDT', last: 50000, bid: 49999, ask: 50001 };
       }),
       fetchBalance: vi.fn().mockResolvedValue({
         free: { USDT: 10000 },
@@ -211,20 +213,52 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
             cost: { min: new BigNumber(5) },
           },
         },
-      ]),
-      fetchMarket: vi.fn().mockResolvedValue({
-        id: 'BTCUSDT',
-        symbol: 'BTC/USDT',
-        base: 'BTC',
-        quote: 'USDT',
-        category: 'linear',
-        contractType: 'LinearPerpetual',
-        precision: { price: 0.1, amount: 0.001 },
-        limits: {
-          price: { min: new BigNumber(0.1), max: new BigNumber(1000000) },
-          amount: { min: new BigNumber(0.001), max: new BigNumber(100) },
-          cost: { min: new BigNumber(5) },
+        {
+          id: 'ETHUSDT',
+          symbol: 'ETH/USDT',
+          base: 'ETH',
+          quote: 'USDT',
+          category: 'linear',
+          contractType: 'LinearPerpetual',
+          precision: { price: 0.1, amount: 0.01 },
+          limits: {
+            price: { min: new BigNumber(0.1), max: new BigNumber(100000) },
+            amount: { min: new BigNumber(0.01), max: new BigNumber(1000) },
+            cost: { min: new BigNumber(5) },
+          },
         },
+      ]),
+      fetchMarket: vi.fn().mockImplementation(async (sym?: string) => {
+        if (sym && sym.includes('ETH')) {
+          return {
+            id: 'ETHUSDT',
+            symbol: 'ETH/USDT',
+            base: 'ETH',
+            quote: 'USDT',
+            category: 'linear',
+            contractType: 'LinearPerpetual',
+            precision: { price: 0.1, amount: 0.01 },
+            limits: {
+              price: { min: new BigNumber(0.1), max: new BigNumber(100000) },
+              amount: { min: new BigNumber(0.01), max: new BigNumber(1000) },
+              cost: { min: new BigNumber(5) },
+            },
+          };
+        }
+        return {
+          id: 'BTCUSDT',
+          symbol: 'BTC/USDT',
+          base: 'BTC',
+          quote: 'USDT',
+          category: 'linear',
+          contractType: 'LinearPerpetual',
+          precision: { price: 0.1, amount: 0.001 },
+          limits: {
+            price: { min: new BigNumber(0.1), max: new BigNumber(1000000) },
+            amount: { min: new BigNumber(0.001), max: new BigNumber(100) },
+            cost: { min: new BigNumber(5) },
+          },
+        };
       }),
       createOrder: vi.fn().mockImplementation(async (req: any) => ({
         id: 'ord-bybit-pass2-123',
@@ -389,6 +423,23 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-test-dedup',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT'],
+      monitoredSymbols: ['BTC/USDT', 'ETH/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
 
     // Mock executeCycle:
     // - For BTC/USDT: emit both 5m and 15m signals (both suppressed by single active alert gate)
@@ -497,6 +548,23 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-test-fcm',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
 
     const { StrategyOrchestrator: MockOrchestrator } = await import('../../src/engine/orchestrator/StrategyOrchestrator');
     vi.spyOn(MockOrchestrator.prototype, 'executeCycle').mockResolvedValue([
@@ -548,9 +616,14 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       positionSize: 100,
       quantity: 0.002,
       status: 'pending' as const,
+      source: 'AUTONOMOUS' as const,
+      generation: 1,
+      approvalGeneration: 1,
       timestamp: new Date().toISOString(),
     };
 
+    mockStorage.set('isActive', true);
+    mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('userId', 'user-wal-test');
     mockStorage.set('strategy', 'scalper-v2');
     mockStorage.set('alerts', [tradeAlert]);
@@ -566,6 +639,23 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-wal-test',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -614,9 +704,14 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       positionSize: 100,
       quantity: 0.002,
       status: 'pending' as const,
+      source: 'AUTONOMOUS' as const,
+      generation: 1,
+      approvalGeneration: 1,
       timestamp: new Date().toISOString(),
     };
 
+    mockStorage.set('isActive', true);
+    mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('userId', 'user-d1-positions-test');
     mockStorage.set('strategy', 'scalper-v2');
     mockStorage.set('alerts', [tradeAlert]);
@@ -632,6 +727,23 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-d1-positions-test',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -674,9 +786,14 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       positionSize: 100,
       quantity: 0.002,
       status: 'pending' as const,
+      source: 'AUTONOMOUS' as const,
+      generation: 1,
+      approvalGeneration: 1,
       timestamp: new Date().toISOString(),
     };
 
+    mockStorage.set('isActive', true);
+    mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('userId', 'user-d1-audit-test');
     mockStorage.set('strategy', 'scalper-v2');
     mockStorage.set('alerts', [tradeAlert]);
@@ -692,6 +809,23 @@ describe('Pass 2 Architecture Verification: Independent Timeframe Pipelines', ()
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-d1-audit-test',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 

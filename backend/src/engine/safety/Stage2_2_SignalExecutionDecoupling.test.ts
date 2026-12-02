@@ -113,7 +113,7 @@ vi.mock("../../exchanges", async (importOriginal) => {
       }),
       executeIdempotentOrder: vi.fn().mockImplementation((...args: any[]) => mockCreateOrder(...args)),
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -212,7 +212,8 @@ describe("Stage 2.2 — Backend Signal Qualification / Execution Eligibility Dec
           bind: vi.fn().mockReturnValue({
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'testnet',
+              exchange_environment: 'realnet',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'mock_key',
               exchange_api_secret_encrypted: 'mock_secret',
@@ -247,11 +248,28 @@ describe("Stage 2.2 — Backend Signal Qualification / Execution Eligibility Dec
       approvedSymbols: ['BTCUSDT', 'BTC/USDT', 'DOGEUSDT', 'DOGE/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-stage22',
+      budgetUsdt: 1000,
+      approvedSymbols: ['BTCUSDT', 'BTC/USDT', 'DOGEUSDT', 'DOGE/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -658,6 +676,7 @@ describe("Stage 2.2 — Backend Signal Qualification / Execution Eligibility Dec
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 1,
+      approvalGeneration: 1,
       source: 'AUTONOMOUS',
       dispatchState: 'SENT',
       isExecutable: false,
@@ -703,6 +722,7 @@ describe("Stage 2.2 — Backend Signal Qualification / Execution Eligibility Dec
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 1,
+      approvalGeneration: 1,
       source: 'AUTONOMOUS',
       dispatchState: 'SENT',
       isExecutable: undefined // Legacy alert
@@ -723,6 +743,7 @@ describe("Stage 2.2 — Backend Signal Qualification / Execution Eligibility Dec
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 1,
+      approvalGeneration: 1,
       source: 'AUTONOMOUS',
       dispatchState: 'SENT',
       isExecutable: undefined // Legacy alert
@@ -730,6 +751,29 @@ describe("Stage 2.2 — Backend Signal Qualification / Execution Eligibility Dec
 
     mockStorage.set('alerts', [legacyValidAlert, legacyMissingQtyAlert]);
     (bot as any).runtimeState.alerts = [legacyValidAlert, legacyMissingQtyAlert];
+    mockStorage.set(`executionAuth:${legacyValidAlert.id}`, {
+      grantId: 'grant-legacy-valid',
+      alertId: legacyValidAlert.id,
+      userId: 'user-stage22',
+      alarmGeneration: 1,
+      approvalGeneration: 1,
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      budgetUsdt: 1000,
+      approvedQuantity: 0.02,
+      signalPrice: 50000,
+      stopLoss: 49500,
+      takeProfit: 51000,
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
 
     // Attempt execution on legacy alert with missing quantity
     const reqMissing = new Request('https://bot/execute-trade', {
@@ -766,3 +810,4 @@ describe("Stage 2.2 — Backend Signal Qualification / Execution Eligibility Dec
     expect(mockCreateOrder).toHaveBeenCalledTimes(1);
   });
 });
+

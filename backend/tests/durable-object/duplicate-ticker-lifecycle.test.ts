@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { TradingBot } from "../../src/trading-bot";
 import BigNumber from "bignumber.js";
+import { attachAutoExecutionGrantSeeding } from "../helpers/seedTestExecutionGrants";
 
 // Mock security crypto
 vi.mock("../../src/crypto", () => ({
@@ -36,7 +37,7 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
       }),
       executeIdempotentOcoOrder: vi.fn(),
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -62,19 +63,22 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockStorage = new Map();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map());
 
     mockAdapterInstance = {
-      fetchTicker: vi.fn().mockImplementation((sym: string) => Promise.resolve({
-        symbol: sym.replace('/', ''),
-        last: 50000,
-        bid: 49990,
-        ask: 50010,
-        high: 51000,
-        low: 49000,
-        volume: 1000,
-        quoteVolume: 50000000,
-      })),
+      fetchTicker: vi.fn().mockImplementation((sym: string) => {
+        const price = sym.includes('ETH') ? 3000 : 50000;
+        return Promise.resolve({
+          symbol: sym.replace('/', ''),
+          last: price,
+          bid: price * 0.999,
+          ask: price * 1.001,
+          high: price * 1.02,
+          low: price * 0.98,
+          volume: 1000,
+          quoteVolume: 50000000,
+        });
+      }),
       fetchKlines: vi.fn().mockImplementation((sym: string) => {
         const basePrice = sym.includes('ETH') ? 3000 : 50000;
         const step = sym.includes('ETH') ? 1.0 : 10.0;
@@ -211,7 +215,8 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'testnet',
+              exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key_iv: 'iv',
               exchange_api_key_encrypted: 'enc',
@@ -231,7 +236,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
       DB: mockDb,
       ENCRYPTION_KEY: "mock_key_0123456789012345678901",
       FCM_SERVER_KEY: "mock_fcm_key",
-      ENVIRONMENT: "test",
+      ENVIRONMENT: "demo",
       GLOBAL_TRADING_HALT: "false",
     };
 
@@ -242,11 +247,28 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-dup-test',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT'],
+      monitoredSymbols: ['BTC/USDT', 'ETH/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -275,6 +297,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         timestamp: new Date().toISOString(),
       }
@@ -330,6 +353,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         timestamp: new Date().toISOString(),
       }
@@ -409,6 +433,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -424,6 +449,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "15m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -479,6 +505,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 0, // Invalid position size fails pre-dispatch validation!
         quantity: 0.002,
@@ -513,6 +540,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -556,6 +584,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -591,6 +620,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "15m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -643,6 +673,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -676,6 +707,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -750,6 +782,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "15m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -826,6 +859,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "15m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -893,6 +927,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "5m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -947,6 +982,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "15m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -1038,6 +1074,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "15m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -1080,11 +1117,28 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-def02-concurrency',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -1167,6 +1221,7 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
         status: "pending",
         timeframe: "15m",
         generation: 1,
+        approvalGeneration: 1,
         source: "AUTONOMOUS",
         positionSize: 100,
         quantity: 0.002,
@@ -1187,3 +1242,4 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
     expect(mockAdapterInstance.createOrder).toHaveBeenCalledTimes(1);
   });
 });
+

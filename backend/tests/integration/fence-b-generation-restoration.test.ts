@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { TradingBot } from '../../src/trading-bot';
 import BigNumber from 'bignumber.js';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 // Mock security crypto
 vi.mock('../../src/crypto', () => ({
@@ -50,7 +51,7 @@ vi.mock('../../src/exchanges', async (importOriginal) => {
         takeProfit: 52000,
       }),
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -62,7 +63,7 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
   let mockDb: any;
 
   beforeEach(() => {
-    mockStorage = new Map();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map());
     mockState = {
       id: { toString: () => 'mock-do-id' },
       storage: {
@@ -145,6 +146,7 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
               exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'test_key',
               exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -174,6 +176,23 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 2,
+      alarmGeneration: 2,
+      userId: 'user-restored-1',
+      budgetUsdt: 1000,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
   });
@@ -212,6 +231,7 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
         timestamp: new Date(Date.now() - 45_000).toISOString(),
         status: 'pending',
         generation: 2,
+        approvalGeneration: 2,
         source: 'AUTONOMOUS',
       },
     ]);
@@ -271,14 +291,19 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
     expect(body.code).toBe('STALE_AUTONOMOUS_GENERATION');
   });
 
-  it('RC-2: Fence B rejects autonomous alert when signal age exceeds 5-minute TTL', async () => {
+  it('RC-2: Fence B does NOT expire valid autonomous alert past 5 minutes when generation and execution grant remain active', async () => {
     const bot = new TradingBot(mockState, mockEnv);
 
     mockStorage.set('userId', 'user-restored-1');
     mockStorage.set('isActive', true);
-    mockStorage.set('lock:alarmGeneration', 1);
+    mockStorage.set('lock:alarmGeneration', 2);
+    mockStorage.set('activeSessionAuthorization', {
+      ...mockStorage.get('activeSessionAuthorization'),
+      alarmGeneration: 2,
+      approvalGeneration: 2,
+    });
 
-    const alertId = 'alert-stale-ttl';
+    const alertId = 'alert-aged-valid';
     mockStorage.set('alerts', [
       {
         id: alertId,
@@ -292,9 +317,10 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
         quantity: 0.01,
         strategy: 'ScalperV2',
         side: 'BUY',
-        timestamp: new Date(Date.now() - 310_000).toISOString(), // 5m 10s old (> 300,000ms)
+        timestamp: new Date(Date.now() - 310_000).toISOString(), // 5m 10s old (zero wall-clock TTL)
         status: 'pending',
-        generation: 1,
+        generation: 2,
+        approvalGeneration: 2,
         source: 'AUTONOMOUS',
       },
     ]);
@@ -308,8 +334,8 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
     const res = await bot.fetch(req);
     const body = await res.json<any>();
 
-    expect(res.status).toBe(400);
-    expect(body.error).toContain('Signal has expired');
+    expect(res.status).toBe(200);
+    expect(body.success).toBe(true);
   });
 
   it('RC-2: Fence B rejects autonomous alert when bot is inactive', async () => {
@@ -520,3 +546,4 @@ describe('CryptoPulse Restoration Regression Tests — Fence B & Order Precision
     expect(verifyResult.emergencyClosed).toBe(false);
   });
 });
+

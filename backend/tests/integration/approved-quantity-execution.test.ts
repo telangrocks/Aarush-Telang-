@@ -11,6 +11,7 @@ import { BackendDiagnosticSink } from '../../src/telemetry/BackendDiagnosticSink
 import { StrategyRegistry } from '../../src/engine/strategies/StrategyRegistry';
 import { ExchangeManager } from '../../src/exchanges/ExchangeManager';
 import BigNumber from 'bignumber.js';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
   let mockStorage: Map<string, any>;
@@ -19,7 +20,7 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
   let mockSink: any;
 
   beforeEach(() => {
-    mockStorage = new Map<string, any>();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
     mockState = {
       storage: {
         get: vi.fn(async (key: string) => mockStorage.get(key)),
@@ -45,7 +46,8 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
       first: vi.fn().mockResolvedValue({
         id: 'usr_test_1',
         exchange_name: 'bybit',
-        exchange_environment: 'testnet',
+        exchange_environment: 'demo',
+        exchange_connection_status: 'CONNECTED',
         exchange_api_key_encrypted: 'mock_key',
         exchange_api_secret_encrypted: 'mock_secret',
         fcm_token: 'valid_fcm_token_123',
@@ -65,7 +67,7 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
       },
       ENCRYPTION_KEY: 'test-encryption-key-must-be-32b!',
       FCM_SERVER_KEY: 'mock_server_key',
-      ENVIRONMENT: 'testing',
+      ENVIRONMENT: 'demo',
     };
 
     mockSink = new BackendDiagnosticSink({ db: null });
@@ -191,11 +193,28 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
         approvedSymbols: ['1000PEPE', '1000PEPEUSDT', '1000PEPE/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'testnet',
+        environment: 'demo',
         accountFingerprint: 'bybit:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'usr_test_1',
+        budgetUsdt: 5555.0,
+        approvedSymbols: ['1000PEPE', '1000PEPEUSDT', '1000PEPE/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT'],
+        monitoredSymbols: ['1000PEPE/USDT', 'SOL/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:testnet',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -267,6 +286,7 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -306,6 +326,7 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -343,6 +364,7 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -381,6 +403,7 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -402,8 +425,8 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
       expect(data.code).toBe('MISMATCHED_ALERT_SIDE');
     });
 
-    it('rejects stale alert (> 300,000ms TTL) with HTTP 400 Signal has expired', async () => {
-      const staleTimestamp = new Date(Date.now() - 350000).toISOString(); // 5.8 minutes ago
+    it('enforces live market SL/TP protection instead of 300,000ms wall-clock signal expiry', async () => {
+      const olderTimestamp = new Date(Date.now() - 350000).toISOString(); // 5.8 minutes ago (no wall-clock expiry)
       const alert: TradeAlert = {
         id: 'alert_stale_test',
         symbol: 'SOL/USDT',
@@ -417,9 +440,10 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
         quantity: 50,
         strategy: 'ScalperV2',
         side: 'BUY',
-        timestamp: staleTimestamp,
+        timestamp: olderTimestamp,
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -434,9 +458,11 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
       });
 
       const res = await bot.fetch(req);
-      expect(res.status).toBe(400);
+      // Mock live price 0.004962 breaches stopLoss 93.0 -> rejected by live market safety (409), NOT arbitrary 5m TTL
+      expect(res.status).toBe(409);
       const data = await res.json<any>();
-      expect(data.error).toContain('Signal has expired');
+      expect(data.code).toBe('PRICE_BREACHED_STOP_LOSS');
+      expect(data.error).not.toContain('Signal has expired');
     });
 
     it('accepts exact approved quantity and submits identical quantity to exchange', async () => {
@@ -458,6 +484,7 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 1,
+        approvalGeneration: 1,
         source: 'AUTONOMOUS',
       };
       mockStorage.set('alerts', [alert]);
@@ -490,3 +517,4 @@ describe('End-to-End Approved Quantity Verification & Safety Tests', () => {
     });
   });
 });
+

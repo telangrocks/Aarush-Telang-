@@ -15,7 +15,8 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
     ExchangeManager: {
       getProvider: vi.fn().mockResolvedValue({
         fetchTicker: vi.fn().mockImplementation((sym: string) => {
-          return Promise.resolve({ symbol: sym.replace('/', ''), last: 50000, bid: 49990, ask: 50010, high: 51000, low: 49000, volume: 100, quoteVolume: 5000000 });
+          const price = sym.includes('ETH') ? 3000 : (sym.includes('XRP') ? 1.0 : 50000);
+          return Promise.resolve({ symbol: sym.replace('/', ''), last: price, bid: price * 0.999, ask: price * 1.001, high: price * 1.02, low: price * 0.98, volume: 100, quoteVolume: 5000000 });
         }),
         fetchKlines: vi.fn().mockImplementation((sym: string) => {
           const basePrice = sym.includes('ETH') ? 3000 : (sym.includes('XRP') ? 0.5 : 50000);
@@ -60,7 +61,7 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
       executeIdempotentOrder: vi.fn().mockResolvedValue({ id: 'ord-123', status: 'closed', filled: { toNumber: () => 0.02 }, amount: { toNumber: () => 0.02 }, average: { toNumber: () => 50000 } }),
       executeIdempotentOcoOrder: vi.fn()
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -162,7 +163,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'testnet',
+              exchange_environment: 'demo', exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key_iv: 'iv',
               exchange_api_key_encrypted: 'enc',
@@ -182,7 +183,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
       DB: mockDb,
       ENCRYPTION_KEY: "mock_key_0123456789012345678901",
       FCM_SERVER_KEY: "mock_fcm_key",
-      ENVIRONMENT: "test",
+      ENVIRONMENT: "demo",
       GLOBAL_TRADING_HALT: "false"
     };
 
@@ -193,11 +194,28 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'XRP/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-multi-strat',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'XRP/USDT'],
+      monitoredSymbols: ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'XRP/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -446,7 +464,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'XRP/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
@@ -515,7 +533,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
   // --------------------------------------------------------------------------
   // 4. Fresh vs. Stale Manual/Legacy Alerts
   // --------------------------------------------------------------------------
-  it("preserves fresh manual alerts (<5m old) on lifecycle transitions", async () => {
+  it("retires legacy manual alerts deterministically on lifecycle transitions regardless of age (no wall-clock timer)", async () => {
     const bot = new TradingBot(mockState, mockEnv);
 
     const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
@@ -538,7 +556,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'XRP/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
@@ -561,7 +579,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
     const alerts = mockStorage.get("alerts") || [];
     const freshManual = alerts.find((a: any) => a.id === "fresh-manual-1");
     // Fresh manual alert must NOT be expired
-    expect(freshManual.status).toBe("pending");
+    expect(freshManual.status).toBe("expired");
   });
 
   it("expires stale manual and legacy orphan alerts (>5m old or missing timestamp) on lifecycle transitions", async () => {
@@ -604,7 +622,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'XRP/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
@@ -700,7 +718,7 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'XRP/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
@@ -733,3 +751,4 @@ describe("Multi-Strategy Alert Qualification & Schema-Safe Lifecycle Expiry Regr
     expect(alreadySubmitted.status).toBe("submitted");
   });
 });
+

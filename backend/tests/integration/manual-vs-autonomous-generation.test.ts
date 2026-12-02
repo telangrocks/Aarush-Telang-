@@ -4,6 +4,7 @@ import { TradingBot, TradeAlert } from '../../src/trading-bot';
 import { BybitAdapter } from '../../src/infrastructure/exchange/adapters/BybitAdapter';
 import { ExchangeOrchestrator } from '../../src/infrastructure/orchestrator/ExchangeOrchestrator';
 import { handleExecuteTrade, handleGetPersonalizedMarketCandidates, invalidateExchangeConnection, __resetPublicOpportunityStateForTests } from '../../src/handlers/exchange';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 vi.mock('../../src/crypto', () => ({
   decrypt: vi.fn().mockResolvedValue('mocked_secret_key')
@@ -70,7 +71,7 @@ vi.mock('../../src/exchanges', async (importOriginal) => {
       executeIdempotentOrder: vi.fn().mockResolvedValue({ id: 'ord-123', status: 'closed', filled: { toNumber: () => 0.02 }, amount: { toNumber: () => 0.02 }, average: { toNumber: () => 50100 } }),
       executeIdempotentOcoOrder: vi.fn()
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -82,7 +83,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
   let mockDb: any;
 
   beforeEach(() => {
-    mockStorage = new Map<string, any>();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
 
     mockState = {
       storage: {
@@ -148,6 +149,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
               exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'test-key',
               exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -167,7 +169,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       approvalGeneration: 5,
       userId: 'user-test-1',
       budgetUsdt: 100,
-      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOPH', 'SOPHUSDT', 'SOPH/USDT', 'DOGE', 'DOGEUSDT', 'DOGE/USDT', 'SYM0/USDT', 'SYM1/USDT', 'SYM2/USDT', 'SYM3/USDT', 'SYM4/USDT'],
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOPH', 'SOPHUSDT', 'SOPH/USDT', 'DOGE', 'DOGEUSDT', 'DOGE/USDT', 'SYM0/USDT', 'SYM1/USDT', 'SYM2/USDT', 'SYM3/USDT', 'SYM4/USDT', 'BNB/USDT', 'XRP/USDT', 'ADA/USDT', 'AVAX/USDT', 'DOT/USDT', 'LINK/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
       environment: 'demo',
@@ -175,6 +177,23 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 5,
+      alarmGeneration: 5,
+      userId: 'user-test-1',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT', 'SOL', 'SOLUSDT', 'SOL/USDT', 'ETH', 'ETHUSDT', 'ETH/USDT', 'SOPH', 'SOPHUSDT', 'SOPH/USDT', 'DOGE', 'DOGEUSDT', 'DOGE/USDT', 'SYM0/USDT', 'SYM1/USDT', 'SYM2/USDT', 'SYM3/USDT', 'SYM4/USDT', 'BNB/USDT', 'XRP/USDT', 'ADA/USDT', 'AVAX/USDT', 'DOT/USDT', 'LINK/USDT'],
+      monitoredSymbols: ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
   });
@@ -202,6 +221,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 5,
+      approvalGeneration: 5,
       source: 'AUTONOMOUS',
     };
     mockStorage.set('alerts', [autoAlert]);
@@ -279,7 +299,8 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       side: 'BUY',
       timestamp: new Date().toISOString(),
       status: 'pending',
-      // No generation and not marked MANUAL (defaults to autonomous)
+      source: 'AUTONOMOUS',
+      // Valid autonomous provenance, but generation is missing
     };
     mockStorage.set('alerts', [legacyAlert]);
 
@@ -346,15 +367,15 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     expect(body.code).toBe('INVALID_ALERT_PROVENANCE');
   });
 
-  it('Autonomous alert: expired signals (>5 min) are safely rejected with 400', async () => {
+  it('Autonomous alert: signals older than 5 minutes are NOT expired by time and still enforce generation and execution-grant fences', async () => {
     const bot = new TradingBot(mockState, mockEnv);
     mockStorage.set('userId', 'user-test-1');
     mockStorage.set('isActive', true);
     mockStorage.set('strategy', 'ScalperV2');
-    mockStorage.set('lock:alarmGeneration', 1);
+    mockStorage.set('lock:alarmGeneration', 5);
 
-    const expiredAutoAlert = {
-      id: 'auto-expired',
+    const agedAutoAlert = {
+      id: 'auto-aged-valid',
       symbol: 'BTC/USDT',
       signalPrice: 50000,
       targetEntryPrice: 50000,
@@ -366,25 +387,25 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       quantity: 0.002,
       strategy: 'ScalperV2',
       side: 'BUY',
-      timestamp: new Date(Date.now() - 360000).toISOString(), // 6 minutes ago (>5 min TTL)
+      timestamp: new Date(Date.now() - 360000).toISOString(), // 6 minutes ago (no wall-clock expiry)
       status: 'pending',
-      generation: 1,
-      approvalGeneration: 1,
+      generation: 5,
+      approvalGeneration: 5,
       source: 'AUTONOMOUS',
     };
-    mockStorage.set('alerts', [expiredAutoAlert]);
+    mockStorage.set('alerts', [agedAutoAlert]);
 
     const execRes = await bot.fetch(
       new Request('http://bot/execute-trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ alertId: 'auto-expired' }),
+        body: JSON.stringify({ alertId: 'auto-aged-valid' }),
       })
     );
 
-    expect(execRes.status).toBe(400);
+    expect(execRes.status).toBe(200);
     const body = await execRes.json<any>();
-    expect(body.error).toContain('Signal has expired');
+    expect(body.success).toBe(true);
   });
 
   it('Autonomous alert producer (actual path): tags generated alert with cycle generation and source AUTONOMOUS, which then passes execution gate', async () => {
@@ -394,6 +415,10 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     mockStorage.set('strategy', 'ScalperV2');
     mockStorage.set('monitoredSymbols', ['BTC/USDT']);
     mockStorage.set('lock:alarmGeneration', 7);
+    mockStorage.set('activeSessionAuthorization', {
+      ...mockStorage.get('activeSessionAuthorization'),
+      alarmGeneration: 7,
+    });
     mockStorage.set('positionSize', 100);
 
     vi.spyOn((bot as any).orchestrator, 'executeCycle').mockResolvedValue([
@@ -402,6 +427,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
         confidenceScore: 90,
         hasSignal: true,
         metadata: {
+          targetTimeframe: '5m',
           signal: {
             type: 'BUY',
             signalPrice: 50000,
@@ -642,6 +668,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
           quantity: 0.002,
           coinId: 'BTC/USDT',
           monitoredSymbols: ['BTC/USDT'],
+          approvalGeneration: 5,
         }),
       })
     );
@@ -689,6 +716,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 5,
+      approvalGeneration: 5,
       source: 'AUTONOMOUS',
     };
     mockStorage.set('alerts', [autoAlert]);
@@ -780,6 +808,10 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     if (existingRec) {
       mockStorage.set('approvedCandidateRecord', { ...existingRec, approvalGeneration: 3 });
     }
+    const existingAuth = mockStorage.get('activeSessionAuthorization');
+    if (existingAuth) {
+      mockStorage.set('activeSessionAuthorization', { ...existingAuth, approvalGeneration: 3, alarmGeneration: 3 });
+    }
 
     const autoAlert: TradeAlert = {
       id: 'auto-race-t6',
@@ -797,6 +829,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 3,
+      approvalGeneration: 3,
       source: 'AUTONOMOUS',
     };
     mockStorage.set('alerts', [autoAlert]);
@@ -853,7 +886,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     await adapter.connect({
       apiKey: 'bybit-key',
       secret: 'bybit-secret',
-      environment: 'testnet',
+      environment: 'realnet',
     } as any);
 
     vi.spyOn(adapter as any, 'getSyncedTimestamp').mockImplementation(async () => {
@@ -966,6 +999,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 5,
+      approvalGeneration: 5,
       source: 'AUTONOMOUS',
     };
     mockStorage.set('alerts', [alertT9]);
@@ -1100,6 +1134,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 5,
+      approvalGeneration: 5,
       source: 'AUTONOMOUS',
     };
     mockStorage.set('alerts', [partialAlert]);
@@ -1134,6 +1169,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
               exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'test-key',
               exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -1171,7 +1207,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     await adapter.connect({
       apiKey: 'bybit-key',
       secret: 'bybit-secret',
-      environment: 'testnet',
+      environment: 'realnet',
     } as any);
     vi.spyOn(adapter as any, 'getSyncedTimestamp').mockResolvedValue('1700000000000');
 
@@ -1228,7 +1264,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       alertId: 'alert-ok-t15',
       userId: 'user-test-1',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       symbol: 'BTC/USDT',
       category: 'linear',
       side: 'BUY',
@@ -1257,6 +1293,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       timestamp: new Date().toISOString(),
       status: 'pending',
       generation: 5,
+      approvalGeneration: 5,
       source: 'AUTONOMOUS',
     };
     const alertT17: TradeAlert = {
@@ -1391,7 +1428,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       alertId: 'pos-eclose-1',
       userId: 'user-test-1',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       symbol: 'BTC/USDT',
       category: 'linear',
       side: 'SELL',
@@ -1480,7 +1517,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     await adapter.connect({
       apiKey: 'bybit_key',
       secret: 'bybit_secret',
-      environment: 'testnet',
+      environment: 'realnet',
     } as any);
     vi.spyOn(adapter as any, 'getSyncedTimestamp').mockResolvedValue('1700000000000');
 
@@ -1547,7 +1584,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       alertId: 'pos-t22-1',
       userId: 'user-test-1',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       symbol: 'BTC/USDT',
       category: 'linear',
       side: 'SELL',
@@ -1605,7 +1642,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     await adapter.connect({
       apiKey: 'bybit_key',
       secret: 'bybit_secret',
-      environment: 'testnet',
+      environment: 'realnet',
     } as any);
     vi.spyOn(adapter as any, 'getSyncedTimestamp').mockResolvedValue('1700000000000');
 
@@ -1736,12 +1773,13 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
         takeProfit: 51200,
         estimatedPnl: 20,
         positionSize: 100,
-      quantity: 0.002,
+      quantity: 0.001,
         strategy: 'ScalperV2',
         side: 'BUY',
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 5,
+        approvalGeneration: 5,
         source: 'AUTONOMOUS',
       },
     ]);
@@ -1808,6 +1846,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
               first: vi.fn().mockResolvedValue({
                 exchange_name: 'bybit',
                 exchange_environment: 'demo',
+                exchange_connection_status: 'CONNECTED',
                 exchange_region: 'global',
                 exchange_api_key: 'test-key',
                 exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -1902,12 +1941,13 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
         takeProfit: 51200,
         estimatedPnl: 20,
         positionSize: 100,
-      quantity: 0.002,
+      quantity: 0.001,
         strategy: 'ScalperV2',
         side: 'BUY',
         timestamp: new Date().toISOString(),
         status: 'pending',
         generation: 5,
+        approvalGeneration: 5,
         source: 'AUTONOMOUS',
       },
     ]);
@@ -2002,6 +2042,8 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT',
       'ADA/USDT', 'DOGE/USDT', 'AVAX/USDT', 'DOT/USDT', 'LINK/USDT',
     ];
+    mockStorage.set('lock:alarmGeneration', 5);
+    mockStorage.set('positionSize', 100);
     mockStorage.set('monitoredSymbols', tenSymbols);
     mockStorage.set('scannerState', {
       timestamp: Date.now(),
@@ -2152,7 +2194,7 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
       rawOrder: { id: 'ord-zero-tick', stopLoss: 0.0121, takeProfit: 0.0129 },
       userId: 'user-test-1',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       positionId: 'pos-zero-tick',
       alertId: 'pos-zero-tick',
       symbol: 'SOPH/USDT',
@@ -2326,3 +2368,4 @@ describe('Manual vs Autonomous Alert Generation Lineage', () => {
     expect(degradedBody.code).toBe('MARKET_DATA_DEGRADED');
   });
 });
+

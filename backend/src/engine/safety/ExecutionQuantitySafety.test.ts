@@ -31,7 +31,7 @@ vi.mock("../../exchanges", async (importOriginal) => {
       executeIdempotentOrder: vi.fn().mockResolvedValue({ id: 'ord-123', status: 'closed', filled: { toNumber: () => 0.02 }, amount: { toNumber: () => 0.02 }, average: { toNumber: () => 50100 } }),
       executeIdempotentOcoOrder: vi.fn()
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -104,7 +104,8 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'demo',
+              exchange_environment: 'realnet',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'key',
               exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -135,14 +136,40 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
       approvedSymbols: ['BTCUSDT', 'BTC/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'demo',
-      accountFingerprint: 'bybit:demo',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-test-1',
+      budgetUsdt: 1000,
+      approvedSymbols: ['BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
   });
+
+  const syncAuth = (userId: string, budgetUsdt = 1000) => {
+    mockStorage.set('userId', userId);
+    mockStorage.set('activeSessionAuthorization', {
+      ...mockStorage.get('activeSessionAuthorization'),
+      userId,
+      budgetUsdt,
+    });
+  };
 
   it("1. Rejects missing quantity with requireApprovedQuantity omitted -> HTTP 409 and 0 Bybit calls", async () => {
     const bot = new TradingBot(mockState, mockEnv);
@@ -182,7 +209,7 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
 
   it("2. Rejects missing quantity with requireApprovedQuantity: false -> HTTP 409 and 0 Bybit calls", async () => {
     const bot = new TradingBot(mockState, mockEnv);
-    mockStorage.set('userId', 'user-test-2');
+    syncAuth('user-test-2');
     mockStorage.set('alerts', [{
       id: 'alert-no-qty-flag-false',
       symbol: 'BTC/USDT',
@@ -223,7 +250,7 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
       const invalidQty = invalidQuantities[i];
       const alertId = `alert-invalid-qty-${i}`;
       const bot = new TradingBot(mockState, mockEnv);
-      mockStorage.set('userId', 'user-test-3');
+      syncAuth('user-test-3');
       mockStorage.set('alerts', [{
         id: alertId,
         symbol: 'BTC/USDT',
@@ -260,7 +287,7 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
 
   it("4. Rejects tampered client quantity that differs from stored approved quantity -> HTTP 409 and 0 Bybit calls", async () => {
     const bot = new TradingBot(mockState, mockEnv);
-    mockStorage.set('userId', 'user-test-4');
+    syncAuth('user-test-4');
     mockStorage.set('alerts', [{
       id: 'alert-tamper-qty',
       symbol: 'BTC/USDT',
@@ -296,7 +323,7 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
 
   it("5. Rejects missing quantity even when a large requestedBudget ($10,000) is provided -> No budget synthesis", async () => {
     const bot = new TradingBot(mockState, mockEnv);
-    mockStorage.set('userId', 'user-test-5');
+    syncAuth('user-test-5', 10000);
     mockStorage.set('alerts', [{
       id: 'alert-large-budget-no-qty',
       symbol: 'BTC/USDT',
@@ -338,7 +365,7 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
 
   it("6. Legitimate execution succeeds when alert carries authoritative approved quantity matching client quantity", async () => {
     const bot = new TradingBot(mockState, mockEnv);
-    mockStorage.set('userId', 'user-test-6');
+    syncAuth('user-test-6');
     mockStorage.set('alerts', [{
       id: 'alert-legit-approved-qty',
       symbol: 'BTC/USDT',
@@ -358,6 +385,29 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
       generation: 1,
       approvalGeneration: 1
     }]);
+    mockStorage.set('executionAuth:alert-legit-approved-qty', {
+      grantId: 'grant-legit-approved-qty',
+      alertId: 'alert-legit-approved-qty',
+      userId: 'user-test-6',
+      alarmGeneration: 1,
+      approvalGeneration: 1,
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      budgetUsdt: 1000,
+      approvedQuantity: 0.01,
+      signalPrice: 50100,
+      stopLoss: 49000,
+      takeProfit: 52000,
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
 
     const req = new Request('http://bot/execute-trade', {
       method: 'POST',
@@ -377,3 +427,4 @@ describe("Phase 1 Execution Quantity Safety Invariant Regression Suite", () => {
     expect(executeOrderSpy).toHaveBeenCalledTimes(1);
   });
 });
+

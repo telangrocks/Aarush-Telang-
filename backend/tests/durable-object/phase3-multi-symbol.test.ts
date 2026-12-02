@@ -94,7 +94,7 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
       }),
       executeIdempotentOcoOrder: vi.fn(),
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -197,7 +197,7 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'testnet',
+              exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'mock_api_key',
               exchange_api_secret_encrypted: 'mock_secret',
@@ -208,7 +208,7 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
           run: vi.fn().mockResolvedValue({ success: true }),
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'testnet',
+            exchange_environment: 'realnet', exchange_connection_status: 'CONNECTED',
             exchange_region: 'global',
             exchange_api_key: 'mock_api_key',
             exchange_api_secret_encrypted: 'mock_secret',
@@ -231,11 +231,13 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
         confidenceScore: 85,
         hasSignal: true,
         metadata: {
+          targetTimeframe: '5m',
           signal: {
             type: 'BUY',
             signalPrice: 100,
             stopLoss: 95,
             takeProfit: 110,
+            timeframe: '5m',
             riskAssessment: {
               positionSizeRecommendation: 200,
             },
@@ -251,7 +253,7 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ['SOL/USDT', 'ETH/USDT', 'BTC/USDT', 'FAIL/USDT', 'PASS/USDT', 'REGIME_REJECT/USDT', 'REGIME_ACCEPT/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
@@ -310,7 +312,7 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ['ETH/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
@@ -387,11 +389,28 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ["SOL/USDT", "ETH/USDT", "BTC/USDT"],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-p3-3',
+      budgetUsdt: 100,
+      approvedSymbols: ["SOL/USDT", "ETH/USDT", "BTC/USDT"],
+      monitoredSymbols: ["SOL/USDT", "ETH/USDT", "BTC/USDT"],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -426,11 +445,28 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ["FAIL/USDT", "PASS/USDT"],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-p3-4',
+      budgetUsdt: 100,
+      approvedSymbols: ["FAIL/USDT", "PASS/USDT"],
+      monitoredSymbols: ["FAIL/USDT", "PASS/USDT"],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -444,11 +480,13 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
           confidenceScore: 90,
           hasSignal: true,
           metadata: {
+            targetTimeframe: "5m",
             signal: {
               type: "BUY",
               signalPrice: 100,
               stopLoss: 95,
               takeProfit: 110,
+              timeframe: "5m",
               riskAssessment: { positionSizeRecommendation: 200 },
             },
           },
@@ -493,15 +531,32 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ["REGIME_REJECT/USDT", "REGIME_ACCEPT/USDT"],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-p3-5',
+      budgetUsdt: 100,
+      approvedSymbols: ["REGIME_REJECT/USDT", "REGIME_ACCEPT/USDT"],
+      monitoredSymbols: ["REGIME_REJECT/USDT", "REGIME_ACCEPT/USDT"],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
 
-    vi.spyOn(MarketRegimeEngine, "evaluate").mockImplementation((highs: number[], lows: number[], closes: number[], currentPrice: number) => {
+    const evalSpy = vi.spyOn(MarketRegimeEngine, "evaluate").mockImplementation((highs: number[], lows: number[], closes: number[], currentPrice: number) => {
       // Simulate evaluate
       return {
         regime: "TRENDING",
@@ -514,7 +569,7 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
     });
 
     let callCount = 0;
-    vi.spyOn(MarketRegimeEngine, "isStrategyAllowed").mockImplementation(() => {
+    const allowedSpy = vi.spyOn(MarketRegimeEngine, "isStrategyAllowed").mockImplementation(() => {
       callCount++;
       if (callCount <= 2) {
         return { allowed: false, reason: "Market regime not compatible for candidate 1" };
@@ -522,17 +577,22 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       return { allowed: true, reason: "Compatible" };
     });
 
-    await bot.alarm();
+    try {
+      await bot.alarm();
 
-    // Both candidates were processed by executeCycle
-    expect(mockExecuteCycle).toHaveBeenCalledTimes(2);
+      // Both candidates were processed by executeCycle
+      expect(mockExecuteCycle).toHaveBeenCalledTimes(2);
 
-    // In Stage 2 architecture, MarketRegime is an authoritative mandatory gate (Gate 4.5).
-    // Disallowed candidate (REGIME_REJECT/USDT) is suppressed; allowed candidate (REGIME_ACCEPT/USDT) generates an alert.
-    const alerts = mockStorage.get("alerts");
-    expect(alerts).toBeDefined();
-    expect(alerts.length).toBe(1);
-    expect(alerts[0].symbol).toBe("REGIME_ACCEPT/USDT");
+      // In Stage 2 architecture, MarketRegime is an authoritative mandatory gate (Gate 4.5).
+      // Disallowed candidate (REGIME_REJECT/USDT) is suppressed; allowed candidate (REGIME_ACCEPT/USDT) generates an alert.
+      const alerts = mockStorage.get("alerts");
+      expect(alerts).toBeDefined();
+      expect(alerts.length).toBe(1);
+      expect(alerts[0].symbol).toBe("REGIME_ACCEPT/USDT");
+    } finally {
+      evalSpy.mockRestore();
+      allowedSpy.mockRestore();
+    }
   });
 
   // =========================================================================
@@ -570,11 +630,28 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ["SOL/USDT", "ETH/USDT"],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-p3-6',
+      budgetUsdt: 100,
+      approvedSymbols: ["SOL/USDT", "ETH/USDT"],
+      monitoredSymbols: ["SOL/USDT", "ETH/USDT"],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
     mockStorage.set("alerts", [existingAlert]);
@@ -615,8 +692,13 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       side: "BUY" as const,
       timestamp: new Date().toISOString(),
       status: "pending" as const,
+      source: "AUTONOMOUS" as const,
+      generation: 1,
+      approvalGeneration: 1,
     };
 
+    mockStorage.set("isActive", true);
+    mockStorage.set("lock:alarmGeneration", 1);
     mockStorage.set("userId", "user-p3-7");
     mockStorage.set("coinId", "BTC/USDT"); // Legacy primary coinId is BTC/USDT
     mockStorage.set("monitoredSymbols", ["BTC/USDT", "SOL/USDT", "ETH/USDT"]);
@@ -627,14 +709,54 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ["BTC/USDT", "SOL/USDT", "ETH/USDT"],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
       symbolMetadataSnapshot: {}
     });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-p3-7',
+      budgetUsdt: 100,
+      approvedSymbols: ["BTC/USDT", "SOL/USDT", "ETH/USDT"],
+      monitoredSymbols: ["BTC/USDT", "SOL/USDT", "ETH/USDT"],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
+      symbolMetadataSnapshot: {}
+    });
     mockStorage.set("alerts", [ethAlert]);
+    mockStorage.set(`executionAuth:${ethAlert.id}`, {
+      grantId: `grant-${ethAlert.id}`,
+      alertId: ethAlert.id,
+      userId: 'user-p3-7',
+      alarmGeneration: 1,
+      approvalGeneration: 1,
+      symbol: 'ETHUSDT',
+      side: 'BUY',
+      budgetUsdt: 100,
+      approvedQuantity: ethAlert.quantity,
+      signalPrice: ethAlert.signalPrice,
+      stopLoss: ethAlert.stopLoss,
+      takeProfit: ethAlert.takeProfit,
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      issuedAt: Date.now(),
+      expiresAt: null,
+      status: 'ACTIVE',
+      consumedAt: null,
+      revokedAt: null,
+      revocationReason: null,
+    });
 
     const execReq = new Request("http://bot/execute-trade", {
       method: "POST",
@@ -770,11 +892,28 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
       approvedSymbols: ["BTC/USDT", "ETH/USDT"],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-p3-coalesce',
+      budgetUsdt: 100,
+      approvedSymbols: ["BTC/USDT", "ETH/USDT"],
+      monitoredSymbols: ["BTC/USDT", "ETH/USDT"],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -871,4 +1010,5 @@ describe("Phase 3 Multi-Symbol Monitoring & Execution", () => {
     expect(alerts.length).toBe(2);
   });
 });
+
 

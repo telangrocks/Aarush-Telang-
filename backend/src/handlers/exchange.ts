@@ -26,7 +26,14 @@ import { PublicMarketDataService } from "../infrastructure/market-data/PublicMar
 import { isExcludedAsset } from "../domain/trading/AssetClassification";
 import { extractUsdtBalance } from "../utils/balance";
 import { ApprovedCandidateRecord, normalizeCanonicalSymbol } from "../trading-bot";
-import { emitStageSpan, runWithTelemetryContext } from "../infrastructure/monitoring/PipelineTelemetry";
+import {
+  emitStageSpan,
+  emitBackendErrorSpan,
+  fetchWithTraceContext,
+  getTelemetryContext,
+  runWithTelemetryContext,
+  checkStagingExchangeEnvironment,
+} from "../infrastructure/monitoring/PipelineTelemetry";
 
 const DISCOVERY_CACHE = new LruTtlCache<string, any[]>(500, 30000);
 const CACHE_TTL_MS = 30000;
@@ -95,7 +102,7 @@ export function buildPublicOpportunityCacheKey(
   candleDepth: number = PUBLIC_CANDLE_STORE_DEPTH
 ): string {
   const canonicalExchange = (exchangeName || "bybit").toLowerCase().trim() || "bybit";
-  const canonicalEnv = (environment || "mainnet").toLowerCase().trim() || "mainnet";
+  const canonicalEnv = (environment || "realnet").toLowerCase().trim() || "realnet";
   const canonicalReg = (region || "india").toLowerCase().trim() || "india";
   const configSignature = [
     `b${maxCandidates}`,
@@ -176,6 +183,43 @@ function getOrCreateScopedPublicCandleStore(
   const delegatingPublicCandleProvider = {
     fetchCandles: (symbol: string, tf: any, limit: number) => fetchSeries(false, symbol, tf, limit),
     fetchKlines: (symbol: string, tf: any, limit: number) => fetchSeries(true, symbol, tf, limit),
+    canBatch: () =>
+      Boolean(
+        holder.env?.PUBLIC_MARKET_COORDINATOR ||
+          typeof holder.adapter?.fetchKlinesBatch === "function"
+      ),
+    fetchKlinesBatch: async (
+      items: Array<{ symbol: string; interval: string; limit: number; minRequired?: number }>
+    ) => {
+      if (holder.env?.PUBLIC_MARKET_COORDINATOR) {
+        if (!holder.exchangeName || !holder.environment || !holder.region) {
+          throw new Error("Coordinator market-data scope (exchange/environment/region) is missing.");
+        }
+        return await PublicMarketDataService.getInstance().getKlinesBatch(
+          holder.env,
+          items,
+          holder.exchangeName,
+          holder.environment,
+          holder.region
+        );
+      }
+      if (typeof holder.adapter?.fetchKlinesBatch === "function") {
+        return await holder.adapter.fetchKlinesBatch(items);
+      }
+      const results: Record<string, { ok: boolean; data?: any[]; error?: string }> = {};
+      await Promise.allSettled(
+        items.map(async (item) => {
+          const key = `${item.symbol}:${item.interval}`;
+          try {
+            const klines = await fetchSeries(true, item.symbol, item.interval, item.limit);
+            results[key] = { ok: true, data: klines };
+          } catch (err: any) {
+            results[key] = { ok: false, error: err?.message || String(err) };
+          }
+        })
+      );
+      return results;
+    },
   };
 
   holder.store = new MultiTimeframeCandleStore(delegatingPublicCandleProvider as any, maxCandles);
@@ -245,6 +289,19 @@ export function selectBoundedDiscoveryMarkets(
 
   const seenSymbols = new Set<string>();
   const eligibleAfterStage1And25: { market: any; ticker: any; px: number }[] = [];
+  const budgetRejectedForTelemetry: Array<{
+    symbol: string;
+    turnover: number;
+    px: number;
+    minOrderQty: number;
+    minNotional: number;
+    qtyStep: number;
+    maxOrderQty?: number;
+    spreadPct: number;
+    computedQty: number;
+    computedNotional: number;
+    rejectionReason: string;
+  }> = [];
   const scored: { market: any; turnover: number }[] = [];
 
   const toNum = (v: any, fallback = 0): number => {
@@ -344,10 +401,92 @@ export function selectBoundedDiscoveryMarkets(
         minNotional: minNotional > 0 ? minNotional : 0,
         maxOrderQty: applicableMax,
       });
-      if (!elig.isExecutable) continue;
+      if (!elig.isExecutable) {
+        const rejTurnover = toNum(t.quoteVolume24h ?? t.quoteVolume, 0);
+        const rejBid = toNum(t.bid ?? t._bid, px);
+        const rejAsk = toNum(t.ask ?? t._ask, px);
+        const rejSpreadPct = rejBid > 0 && rejAsk > 0 && rejAsk >= rejBid ? ((rejAsk - rejBid) / px) * 100 : 0;
+        budgetRejectedForTelemetry.push({
+          symbol: String(m.symbol || m.id || sym),
+          turnover: rejTurnover,
+          px,
+          minOrderQty: elig.minOrderQty,
+          minNotional: elig.minNotional,
+          qtyStep: elig.qtyStep,
+          maxOrderQty: applicableMax,
+          spreadPct: rejSpreadPct,
+          computedQty: elig.quantizedQty,
+          computedNotional: elig.postRoundingNotional,
+          rejectionReason: elig.rejectionReason || 'INELIGIBLE',
+        });
+        continue;
+      }
     }
 
     eligibleAfterStage1And25.push({ market: m, ticker: t, px });
+  }
+
+  // Emit bounded TICKER_REJECTED spans (top 25 by 24h turnover) ONLY when a telemetry context
+  // is active so rejected symbols are directly observable in Grafana under the same trace_id
+  // without causing unbounded telemetry volume or test-log noise.
+  if (userAllocation !== null && userAllocation > 0 && budgetRejectedForTelemetry.length > 0) {
+    const activeCtx = getTelemetryContext();
+    if (activeCtx) {
+      budgetRejectedForTelemetry.sort((a, b) => b.turnover - a.turnover);
+      const topRejected = budgetRejectedForTelemetry.slice(0, 25);
+      for (const rej of topRejected) {
+        emitStageSpan({
+          journey: 'JOURNEY_A_DISCOVERY',
+          discoveryCycleId: activeCtx.discoveryCycleId,
+          stage: 2,
+          tier: 'TIER_2',
+          eventType: 'TICKER_REJECTED',
+          status: 'PASS',
+          severity: 'INFO',
+          symbol: rej.symbol,
+          component: 'ExecutionEligibilityGate',
+          sourceFile: 'backend/src/handlers/exchange.ts',
+          message: `${rej.symbol} rejected: ${rej.rejectionReason}`,
+          inputSummary: {
+            allocatedBudgetUsdt: userAllocation,
+            lastPrice: rej.px,
+            minOrderQty: rej.minOrderQty,
+            minNotionalValue: rej.minNotional,
+            qtyStep: rej.qtyStep,
+            ...(rej.maxOrderQty !== undefined ? { maxOrderQty: rej.maxOrderQty } : {}),
+            volume24h: rej.turnover,
+            spreadPct: rej.spreadPct,
+          },
+          outputSummary: {
+            eligible: false,
+            computedQty: rej.computedQty,
+            computedNotional: rej.computedNotional,
+            rejectionReason: rej.rejectionReason,
+          },
+        });
+      }
+      if (eligibleAfterStage1And25.length === 0) {
+        emitStageSpan({
+          journey: 'JOURNEY_A_DISCOVERY',
+          discoveryCycleId: activeCtx.discoveryCycleId,
+          stage: 2,
+          tier: 'TIER_2',
+          eventType: 'STAGE2_FILTER_SUMMARY',
+          status: 'WARN',
+          severity: 'WARNING',
+          component: 'selectBoundedDiscoveryMarkets',
+          sourceFile: 'backend/src/handlers/exchange.ts',
+          message: `Universe=${markets.length}, Eligible=0, Quality=0, Affordable=0, Rejected=${budgetRejectedForTelemetry.length}`,
+          outputSummary: {
+            instrumentsReceived: markets.length,
+            eligibleCount: 0,
+            qualityCount: 0,
+            acceptedCount: 0,
+            rejectedCount: budgetRejectedForTelemetry.length,
+          },
+        });
+      }
+    }
   }
 
   if (eligibleAfterStage1And25.length <= maxCandidates) {
@@ -413,7 +552,7 @@ export async function invalidateExchangeConnection(
     try {
       const botId = tradingBotsBinding.idFromName(userId);
       const bot = tradingBotsBinding.get(botId);
-      await bot.fetch(new Request("http://bot/exchange-invalidated", { method: "POST" })).catch(() => null);
+      await fetchWithTraceContext(bot, new Request("http://bot/exchange-invalidated", { method: "POST" })).catch(() => null);
     } catch (_) {}
   }
 }
@@ -503,6 +642,20 @@ export async function handleValidateExchange(
     let provider: any;
     let actualHost = "unknown";
     let actualEndpoint = "/v5/account/wallet-balance";
+
+    const stagingCheck = checkStagingExchangeEnvironment(c.env, normEnv);
+    if (!stagingCheck.allowed) {
+      c.status(stagingCheck.status as any);
+      return c.json({
+        success: false,
+        code: stagingCheck.code as ExchangeErrorCode,
+        message: stagingCheck.error,
+        hint: "Staging exchange environment rejected. Failing closed.",
+        version: "1.0",
+        correlationId,
+      });
+    }
+
     try {
       provider = await ExchangeManager.createUncachedProvider(exchangeName as ExchangeName, {
         environment: normEnv,
@@ -612,10 +765,22 @@ export async function handleValidateExchange(
       });
     } catch (valErr: any) {
       const classified = classifyException(valErr, exchangeName, correlationId);
+      emitBackendErrorSpan({
+        error: valErr,
+        eventType: "EXCHANGE_VALIDATE_ERROR",
+        stage: 1,
+        component: "handleValidateExchange",
+        sourceFile: "backend/src/handlers/exchange.ts",
+        exchange: exchangeName,
+        environment: normEnv,
+        userId,
+        statusCode: 400,
+        errorCode: classified.code,
+      });
       console.error(`[EXCHANGE_VALIDATE_FAILED] correlationId=${correlationId} exchange=${exchangeName} code=${classified.code} msg="${classified.friendlyMessage}" cfRay=${cfRay} (${classified.technicalDetail}):`, valErr);
       c.status(400);
       let hint = classified.hint;
-      if (classified.code === "AUTHENTICATION_FAILED" && normEnv !== "mainnet") {
+      if (classified.code === "AUTHENTICATION_FAILED" && normEnv !== "realnet") {
         hint = `Authentication failed. Please verify that your API key is for the '${normEnv}' environment.`;
       }
       const origCode = valErr?.rawCode ?? (valErr instanceof UnifiedError ? valErr.originalExchangeErrorCode : undefined);
@@ -686,6 +851,7 @@ export async function handleConnectExchange(
   c: Context<{ Bindings: Env }>,
 ): Promise<Response> {
   let exchangeNameForLog = "unknown";
+  const correlationId = crypto.randomUUID();
   try {
     const payload = c.get("jwtPayload") as { sub: string };
     const userId = payload.sub;
@@ -744,6 +910,19 @@ export async function handleConnectExchange(
       password: cleanApiPassphrase,
       region: resolvedRegion,
     };
+
+    const stagingCheck = checkStagingExchangeEnvironment(c.env, normEnv);
+    if (!stagingCheck.allowed) {
+      c.status(stagingCheck.status as any);
+      return c.json({
+        success: false,
+        code: stagingCheck.code as ExchangeErrorCode,
+        message: stagingCheck.error,
+        hint: "Staging exchange environment rejected. Failing closed.",
+        version: "1.0",
+        correlationId,
+      });
+    }
 
     const validationStartTime = Date.now();
     let provider: any = null;
@@ -819,10 +998,22 @@ export async function handleConnectExchange(
         try { await provider.disconnect(); } catch (_) {}
       }
       const classified = classifyException(valErr, exchangeName);
+      emitBackendErrorSpan({
+        error: valErr,
+        eventType: "EXCHANGE_CONNECT_VALIDATION_ERROR",
+        stage: 1,
+        component: "handleConnectExchange",
+        sourceFile: "backend/src/handlers/exchange.ts",
+        exchange: exchangeName,
+        environment: normEnv,
+        userId,
+        statusCode: 400,
+        errorCode: classified.code,
+      });
       console.error(`[exchange-auth] connect validation failed for ${exchangeName} (${classified.technicalDetail}):`, valErr);
       c.status(400);
       let hint = classified.hint;
-      if (classified.code === "AUTHENTICATION_FAILED" && normEnv !== "mainnet") {
+      if (classified.code === "AUTHENTICATION_FAILED" && normEnv !== "realnet") {
         hint = `Authentication failed. Please verify that your API key is for the '${normEnv}' environment.`;
       }
       const origCode = valErr instanceof UnifiedError ? valErr.originalExchangeErrorCode : undefined;
@@ -864,7 +1055,7 @@ export async function handleConnectExchange(
 
     let isBotActive = false;
     try {
-      const statusRes = await bot.fetch(new Request("http://bot/status"));
+      const statusRes = await fetchWithTraceContext(bot, new Request("http://bot/status"));
       if (statusRes.ok) {
         const statusData = await statusRes.json<{ isActive: boolean }>();
         isBotActive = Boolean(statusData?.isActive);
@@ -878,7 +1069,7 @@ export async function handleConnectExchange(
 
     if (isBotActive) {
       try {
-        const deactRes = await bot.fetch(new Request("http://bot/deactivate", { method: "POST" }));
+        const deactRes = await fetchWithTraceContext(bot, new Request("http://bot/deactivate", { method: "POST" }));
         if (!deactRes.ok) {
           throw new Error(`Bot deactivate returned HTTP ${deactRes.status}`);
         }
@@ -948,7 +1139,7 @@ export async function handleConnectExchange(
     let lastReloadError: string = "Unknown reload error";
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        const reloadRes = await bot.fetch(new Request("http://bot/reload-credentials", { method: "POST" }));
+        const reloadRes = await fetchWithTraceContext(bot, new Request("http://bot/reload-credentials", { method: "POST" }));
         if (reloadRes.ok) {
           reloadSucceeded = true;
           break;
@@ -973,6 +1164,16 @@ export async function handleConnectExchange(
     return c.json({ success: true, message: "Exchange connected successfully", exchangeName, environment: normEnv, region: resolvedRegion });
   } catch (e: unknown) {
     const classified = classifyException(e, exchangeNameForLog);
+    emitBackendErrorSpan({
+      error: e,
+      eventType: "EXCHANGE_CONNECT_ERROR",
+      stage: 1,
+      component: "handleConnectExchange",
+      sourceFile: "backend/src/handlers/exchange.ts",
+      exchange: exchangeNameForLog,
+      statusCode: 400,
+      errorCode: classified.code,
+    });
     console.error(`[exchange-auth] connect outer exception (${classified.technicalDetail}):`, e);
     c.status(400);
     return c.json({
@@ -1126,6 +1327,16 @@ export async function handleGetExchangeBalances(
         code: "INVALID_ENVIRONMENT",
         message: "Exchange environment is missing or invalid. Please reconnect your exchange in settings.",
         hint: "Select either Demo or Mainnet when connecting your exchange account.",
+      });
+    }
+    const balanceStagingCheck = checkStagingExchangeEnvironment(c.env, environment);
+    if (!balanceStagingCheck.allowed) {
+      c.status(balanceStagingCheck.status as any);
+      return c.json({
+        success: false,
+        code: balanceStagingCheck.code as ExchangeErrorCode,
+        message: balanceStagingCheck.error,
+        hint: "Staging exchange environment rejected. Failing closed.",
       });
     }
 
@@ -1390,6 +1601,18 @@ export async function handleGetPersonalizedMarketCandidates(
         message: "Exchange environment is missing or invalid. Please reconnect your exchange account.",
       });
     }
+    const stagingCheck = checkStagingExchangeEnvironment(c.env, canonicalEnv);
+    if (!stagingCheck.allowed) {
+      USER_EXCHANGE_ROUTING_CACHE.delete(userId);
+      c.status(stagingCheck.status as any);
+      return c.json({
+        success: false,
+        code: stagingCheck.code as ExchangeErrorCode,
+        stage: "3. Exchange record loaded",
+        error: stagingCheck.error,
+        message: stagingCheck.error,
+      });
+    }
     console.log(`[DIAGNOSTIC] Stage 3: Exchange record loaded: exchange_name=${user.exchange_name}, env=${canonicalEnv}`);
 
     const queryBudget = c.req.query("budget");
@@ -1423,7 +1646,7 @@ export async function handleGetPersonalizedMarketCandidates(
       try {
         const botId = c.env.TRADING_BOTS.idFromName(userId);
         bot = c.env.TRADING_BOTS.get(botId);
-        const reserveResp = await bot.fetch(new Request("http://bot/reserve-candidate-generation", {
+        const reserveResp = await fetchWithTraceContext(bot, new Request("http://bot/reserve-candidate-generation", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ userId })
@@ -1665,7 +1888,7 @@ export async function handleGetPersonalizedMarketCandidates(
       console.log(`[DIAGNOSTIC] Stage 9: 0 eligible markets after bounded pre-selection (universe=${activeMarkets.length}, budget=${userAllocation}). Returning empty array without scanner invocation.`);
       if (bot) {
         try {
-          const emptyResp = await bot.fetch(new Request("http://bot/commit-empty-candidates", {
+          const emptyResp = await fetchWithTraceContext(bot, new Request("http://bot/commit-empty-candidates", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ generation: approvalGeneration })
@@ -1699,7 +1922,11 @@ export async function handleGetPersonalizedMarketCandidates(
           qtyStep: m?.precision?.amount ?? (t?.qtyStep || 0.0001),
           minOrderQty: m?.limits?.amount?.min ?? (t?.minOrderQty || 0.001),
           minNotional: m?.limits?.cost?.min ?? (t?.minNotional || 5),
-          maxOrderQty: m?.limits?.amount?.max ?? t?.maxQty ?? undefined
+          maxOrderQty: m?.limits?.amount?.max ?? t?.maxQty ?? undefined,
+          marketMaxQty: m?.limits?.marketAmount?.max ?? t?.marketMaxQty ?? undefined,
+          tickSize: m?.precision?.price ?? t?.tickSize ?? 0.01,
+          minPrice: m?.limits?.price?.min ?? t?.minPrice ?? undefined,
+          maxPrice: m?.limits?.price?.max ?? t?.maxPrice ?? undefined,
         };
       }
 
@@ -1724,12 +1951,12 @@ export async function handleGetPersonalizedMarketCandidates(
         accountFingerprint,
         orderType: queryOrderType,
         approvedAt: Date.now(),
-        expiresAt: Date.now() + 10 * 60 * 1000,
+        expiresAt: null,
         symbolMetadataSnapshot
       };
 
       try {
-        const discResp = await bot.fetch(new Request("http://bot/discovery-approved-candidates", {
+        const discResp = await fetchWithTraceContext(bot, new Request("http://bot/discovery-approved-candidates", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ record: discoveryRecord })
@@ -1743,6 +1970,94 @@ export async function handleGetPersonalizedMarketCandidates(
         return c.json({ success: false, error: "Failed to commit discovery candidate approval." });
       }
     }
+
+    const commitFinalCandidatesToBot = async (
+      candidateList: any[],
+      cacheHit: boolean,
+    ): Promise<Response | null> => {
+      if (!bot) return null;
+      const finalTickerMap = new Map<string, any>(
+        tickers.map((t: any) => [normalizeCanonicalSymbol(t.pairName || `${t.symbol}/USDT`), t])
+      );
+      const symbolMetadataSnapshot: Record<string, any> = {};
+      for (const cand of candidateList) {
+        const canonicalSym = normalizeCanonicalSymbol(cand.symbol || cand.pairName);
+        const matchedT = finalTickerMap.get(canonicalSym);
+        symbolMetadataSnapshot[canonicalSym] = {
+          priceAtApproval: cand.price || 0,
+          qtyStep: cand.qtyStep || 0.0001,
+          minOrderQty: cand.minOrderQty || 0.001,
+          minNotional: cand.minNotional || 5,
+          maxOrderQty: cand.maxQty || undefined,
+          marketMaxQty: matchedT?.marketMaxQty ?? undefined,
+          tickSize: cand.tickSize ?? matchedT?.tickSize ?? 0.01,
+          minPrice: cand.minPrice ?? matchedT?.minPrice ?? undefined,
+          maxPrice: cand.maxPrice ?? matchedT?.maxPrice ?? undefined,
+        };
+      }
+
+      const finalSymbols: string[] = [];
+      for (const cand of candidateList) {
+        const pairSym = normalizeCanonicalSymbol(cand.pairName || cand.symbol);
+        if (pairSym && !finalSymbols.includes(pairSym)) finalSymbols.push(pairSym);
+        if (cand.symbol) {
+          const baseSym = normalizeCanonicalSymbol(cand.symbol);
+          if (baseSym && !finalSymbols.includes(baseSym)) finalSymbols.push(baseSym);
+        }
+      }
+
+      const finalRecord: ApprovedCandidateRecord = {
+        approvalGeneration,
+        userId,
+        budgetUsdt: userAllocation,
+        approvedSymbols: finalSymbols,
+        approvalState: 'FINAL_APPROVED',
+        exchangeName: String(exchangeName),
+        environment: String(environment),
+        accountFingerprint,
+        orderType: queryOrderType,
+        approvedAt: Date.now(),
+        expiresAt: null,
+        symbolMetadataSnapshot
+      };
+
+      try {
+        const finalResp = await fetchWithTraceContext(bot, new Request("http://bot/commit-final-approved-candidates", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ record: finalRecord })
+        }));
+        if (!finalResp.ok) {
+          c.status(500);
+          return c.json({ success: false, error: "Failed to persist final candidate approval to trading session." });
+        }
+        emitStageSpan({
+          journey: "JOURNEY_A_DISCOVERY",
+          discoveryCycleId,
+          approvalGeneration,
+          stage: 2,
+          tier: "TIER_1",
+          eventType: "DISCOVERY_APPROVED_HANDOFF",
+          status: "PASS",
+          severity: "INFO",
+          userId,
+          component: "handleGetPersonalizedMarketCandidates",
+          sourceFile: "backend/src/handlers/exchange.ts",
+          message: `Committed FINAL_APPROVED generation=${approvalGeneration} (${finalSymbols.length} symbol keys, cacheHit=${cacheHit})`,
+          outputSummary: {
+            approvalGeneration,
+            approvedCount: finalSymbols.length,
+            acceptedCount: candidateList.length,
+            allocatedBudgetUsdt: userAllocation,
+            cacheHit,
+          },
+        });
+        return null;
+      } catch (finalErr) {
+        c.status(500);
+        return c.json({ success: false, error: "Failed to commit final candidate approval." });
+      }
+    };
 
     const rulesSnapshotFingerprint = activeMarkets
       .map((m: any) => `${m.symbol || m.id}:${m?.precision?.amount ?? m?.info?.lotSizeFilter?.qtyStep ?? ''}:${m?.limits?.amount?.min ?? m?.info?.lotSizeFilter?.minOrderQty ?? ''}:${m?.limits?.cost?.min ?? m?.info?.lotSizeFilter?.minNotionalValue ?? ''}:${m?.limits?.amount?.max ?? m?.info?.lotSizeFilter?.maxOrderQty ?? ''}:${m?.limits?.marketAmount?.max ?? m?.info?.lotSizeFilter?.maxMktOrderQty ?? ''}`)
@@ -1759,9 +2074,14 @@ export async function handleGetPersonalizedMarketCandidates(
           return typeof livePx === 'number' && livePx > 0 ? { ...cand, price: livePx } : cand;
         });
       if (revalidatedCached.length === cachedWithRules.length && revalidatedCached.length > 0) {
-        console.log(`[DIAGNOSTIC] Cache hit (live-eligibility revalidated) for ${cacheKey}`);
+        const commitErrorResp = await commitFinalCandidatesToBot(revalidatedCached, true);
+        if (commitErrorResp) {
+          return commitErrorResp;
+        }
+        console.log(`[DIAGNOSTIC] Cache hit (live-eligibility revalidated + FINAL_APPROVED committed) for ${cacheKey}`);
         if (typeof c.header === 'function') {
           c.header("X-Eligible-Market-Count", String(boundedMarkets.length));
+          c.header("X-Approval-Generation", String(approvalGeneration));
         }
         return c.json(revalidatedCached);
       }
@@ -1838,7 +2158,7 @@ export async function handleGetPersonalizedMarketCandidates(
     if (bot) {
       if (candidates.length === 0) {
         try {
-          const emptyResp = await bot.fetch(new Request("http://bot/commit-empty-candidates", {
+          const emptyResp = await fetchWithTraceContext(bot, new Request("http://bot/commit-empty-candidates", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ generation: approvalGeneration })
@@ -1852,76 +2172,9 @@ export async function handleGetPersonalizedMarketCandidates(
           return c.json({ success: false, error: "Failed to persist empty candidate state." });
         }
       } else {
-        const symbolMetadataSnapshot: Record<string, any> = {};
-        for (const cand of candidates) {
-          const canonicalSym = normalizeCanonicalSymbol(cand.symbol || cand.pairName);
-          symbolMetadataSnapshot[canonicalSym] = {
-            priceAtApproval: cand.price || 0,
-            qtyStep: cand.qtyStep || 0.0001,
-            minOrderQty: cand.minOrderQty || 0.001,
-            minNotional: cand.minNotional || 5,
-            maxOrderQty: cand.maxQty || undefined
-          };
-        }
-
-        const finalSymbols: string[] = [];
-        for (const cand of candidates) {
-          const pairSym = normalizeCanonicalSymbol(cand.pairName || cand.symbol);
-          if (pairSym && !finalSymbols.includes(pairSym)) finalSymbols.push(pairSym);
-          if (cand.symbol) {
-            const baseSym = normalizeCanonicalSymbol(cand.symbol);
-            if (baseSym && !finalSymbols.includes(baseSym)) finalSymbols.push(baseSym);
-          }
-        }
-
-        const finalRecord: ApprovedCandidateRecord = {
-          approvalGeneration,
-          userId,
-          budgetUsdt: userAllocation,
-          approvedSymbols: finalSymbols,
-          approvalState: 'FINAL_APPROVED',
-          exchangeName: String(exchangeName),
-          environment: String(environment),
-          accountFingerprint,
-          orderType: queryOrderType,
-          approvedAt: Date.now(),
-          expiresAt: Date.now() + 10 * 60 * 1000,
-          symbolMetadataSnapshot
-        };
-
-        try {
-          const finalResp = await bot.fetch(new Request("http://bot/commit-final-approved-candidates", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ record: finalRecord })
-          }));
-          if (!finalResp.ok) {
-            c.status(500);
-            return c.json({ success: false, error: "Failed to persist final candidate approval to trading session." });
-          }
-          emitStageSpan({
-            journey: "JOURNEY_A_DISCOVERY",
-            discoveryCycleId,
-            approvalGeneration,
-            stage: 2,
-            tier: "TIER_1",
-            eventType: "DISCOVERY_APPROVED_HANDOFF",
-            status: "PASS",
-            severity: "INFO",
-            userId,
-            component: "handleGetPersonalizedMarketCandidates",
-            sourceFile: "backend/src/handlers/exchange.ts",
-            message: `Committed FINAL_APPROVED generation=${approvalGeneration} (${finalSymbols.length} symbol keys)`,
-            outputSummary: {
-              approvalGeneration,
-              approvedCount: finalSymbols.length,
-              acceptedCount: candidates.length,
-              allocatedBudgetUsdt: userAllocation,
-            },
-          });
-        } catch (finalErr) {
-          c.status(500);
-          return c.json({ success: false, error: "Failed to commit final candidate approval." });
+        const commitErrorResp = await commitFinalCandidatesToBot(candidates, false);
+        if (commitErrorResp) {
+          return commitErrorResp;
         }
       }
     }
@@ -1942,6 +2195,15 @@ export async function handleGetPersonalizedMarketCandidates(
     );
 
   } catch (fatalErr: any) {
+    emitBackendErrorSpan({
+      error: fatalErr,
+      eventType: "MARKET_CANDIDATES_FATAL_ERROR",
+      stage: 9,
+      component: "handleGetPersonalizedMarketCandidates",
+      sourceFile: "backend/src/handlers/exchange.ts",
+      statusCode: 500,
+      extraDetails: { currentStage },
+    });
     console.error(`[DIAGNOSTIC] Stage '${currentStage}' FATAL UNCAUGHT EXCEPTION:`, fatalErr?.message, fatalErr?.stack);
     c.status(500);
     return c.json({
@@ -2036,9 +2298,71 @@ export async function handleGetMarketOpportunities(
         message: "Exchange environment is missing or invalid. Please connect an exchange first.",
       });
     }
+    const envStagingCheck = checkStagingExchangeEnvironment(c.env, environment);
+    if (!envStagingCheck.allowed) {
+      c.status(envStagingCheck.status as any);
+      return c.json({
+        success: false,
+        code: envStagingCheck.code as ExchangeErrorCode,
+        error: envStagingCheck.error,
+        message: envStagingCheck.error,
+      });
+    }
     const region = resolveCanonicalRoutingRegion(user?.exchange_region);
 
-    const publicCacheKey = buildPublicOpportunityCacheKey(
+    const explicitLightweightMode =
+      String(c.req?.query?.("mode") || "").trim().toLowerCase() === "lightweight";
+    const rawBudget = c.req?.query?.("budget") ?? c.req?.query?.("tradeAmount");
+    let userAllocation: number | null = null;
+    if (!explicitLightweightMode) {
+      if (rawBudget !== undefined && rawBudget !== null && String(rawBudget).trim() !== "") {
+        const parsedBudget = parseFloat(String(rawBudget));
+        if (isNaN(parsedBudget) || parsedBudget <= 0) {
+          c.status(400);
+          return c.json({
+            success: false,
+            code: "INVALID_BUDGET",
+            error: "A positive budget is required when specifying budget for opportunity discovery.",
+            message: "A positive budget is required when specifying budget for opportunity discovery.",
+          });
+        }
+        userAllocation = parsedBudget;
+      } else if (c.env?.TRADING_BOTS && typeof c.env.TRADING_BOTS.idFromName === "function") {
+        try {
+          const botId = c.env.TRADING_BOTS.idFromName(userId);
+          const bot = c.env.TRADING_BOTS.get(botId);
+          const preActResp = await fetchWithTraceContext(
+            bot,
+            new Request("http://bot/verify-approval?scope=pre_activation")
+          );
+          let resolvedBudget: number | null = null;
+          if (preActResp && preActResp.ok) {
+            const preActData = await preActResp.json<{ valid?: boolean; budgetUsdt?: number }>();
+            if (preActData?.valid && typeof preActData.budgetUsdt === "number" && preActData.budgetUsdt > 0) {
+              resolvedBudget = preActData.budgetUsdt;
+            }
+          }
+          if (resolvedBudget === null) {
+            const activeResp = await fetchWithTraceContext(
+              bot,
+              new Request("http://bot/verify-approval?scope=active_session")
+            );
+            if (activeResp && activeResp.ok) {
+              const activeData = await activeResp.json<{ valid?: boolean; budgetUsdt?: number }>();
+              if (activeData?.valid && typeof activeData.budgetUsdt === "number" && activeData.budgetUsdt > 0) {
+                resolvedBudget = activeData.budgetUsdt;
+              }
+            }
+          }
+          if (resolvedBudget !== null) {
+            userAllocation = resolvedBudget;
+          }
+        } catch (_) {}
+      }
+    }
+    const queryOrderType = String(c.req?.query?.("orderType") || "ALL").toUpperCase();
+
+    const basePublicCacheKey = buildPublicOpportunityCacheKey(
       exchangeName,
       environment,
       region,
@@ -2046,14 +2370,57 @@ export async function handleGetMarketOpportunities(
       PUBLIC_OPPORTUNITY_MAX_CANDIDATES,
       PUBLIC_CANDLE_STORE_DEPTH
     );
+    const isLightweightNoBudgetMode = explicitLightweightMode || userAllocation === null;
+    const publicCacheKey =
+      !isLightweightNoBudgetMode && userAllocation !== null
+        ? `${basePublicCacheKey}:budget_${userAllocation}_${queryOrderType}`
+        : `${basePublicCacheKey}:lightweight_overview`;
+
+    const discoveryCycleId = `OPP-${Date.now()}-${correlationId.slice(0, 8)}`;
+    const emitLightweightOverviewSpan = (resultData: ScannerScanResult, cacheHit: boolean) => {
+      const activeCtx = getTelemetryContext();
+      if (!activeCtx) return;
+      emitStageSpan({
+        journey: "JOURNEY_A_DISCOVERY",
+        discoveryCycleId: activeCtx.discoveryCycleId || discoveryCycleId,
+        stage: 1,
+        tier: "TIER_2",
+        eventType: "LIGHTWEIGHT_OVERVIEW_SERVED",
+        status: "PASS",
+        severity: "INFO",
+        userId,
+        component: "handleGetMarketOpportunities",
+        sourceFile: "backend/src/handlers/exchange.ts",
+        message: `Lightweight market overview served (${resultData.screenedCount} symbols, 0 historical candles, cacheHit=${cacheHit})`,
+        inputSummary: {
+          explicitLightweightMode,
+          mode: explicitLightweightMode ? "lightweight" : "no_budget_default",
+        },
+        outputSummary: {
+          discoveryMode: "LIGHTWEIGHT_OVERVIEW",
+          explicitLightweightMode,
+          cacheHit,
+          universeSize: resultData.universeSize,
+          eligibleCount: resultData.eligibleCount,
+          screenedCount: resultData.screenedCount,
+          deepScanCount: resultData.telemetry?.deepScanCount ?? 0,
+          historicalCandlesFetched: 0,
+        },
+      });
+    };
 
     const cached = SHARED_OPPORTUNITY_CACHE.get(publicCacheKey);
     if (cached && Date.now() - cached.timestamp < OPPORTUNITY_CACHE_TTL_MS) {
       console.log(`[DIAGNOSTIC] /market/opportunities shared cache hit for ${publicCacheKey}`);
+      if (isLightweightNoBudgetMode) {
+        emitLightweightOverviewSpan(cached.data, true);
+      }
+      if (typeof c.header === "function") {
+        c.header("X-Discovery-Mode", isLightweightNoBudgetMode ? "LIGHTWEIGHT_OVERVIEW" : "BUDGET_ELIGIBLE_MTF");
+      }
       return formatOpportunitiesResponse(c, structuredClone(cached.data));
     }
 
-    const discoveryCycleId = `OPP-${Date.now()}-${correlationId.slice(0, 8)}`;
     const scanResult = await runWithTelemetryContext(
       { journey: "JOURNEY_A_DISCOVERY", discoveryCycleId, userId, environment },
       () =>
@@ -2069,14 +2436,39 @@ export async function handleGetMarketOpportunities(
         region,
       });
 
-      const markets = await publicAdapter.fetchMarkets();
-      const tickers = await publicAdapter.fetchTickers();
-      const boundedMarkets = selectBoundedDiscoveryMarkets(
-        markets || [],
-        tickers || [],
-        null,
-        PUBLIC_OPPORTUNITY_MAX_CANDIDATES
-      );
+      const publicService = PublicMarketDataService.getInstance();
+      let markets: any[] = [];
+      let tickers: any[] = [];
+      if (c.env?.PUBLIC_MARKET_COORDINATOR) {
+        try {
+          markets = await publicService.getMarkets(c.env, exchangeName, environment, region);
+          tickers = await publicService.getTickers(c.env, exchangeName, environment, region);
+        } catch (coordErr: any) {
+          const degradedError: any = new Error(
+            coordErr?.message || "Market data temporarily degraded or unavailable during opportunity scan."
+          );
+          degradedError.__isMarketDataDegraded = true;
+          throw degradedError;
+        }
+      } else {
+        markets = await publicAdapter.fetchMarkets();
+        tickers = await publicAdapter.fetchTickers();
+      }
+      const boundedMarkets =
+        userAllocation !== null
+          ? selectBoundedDiscoveryMarkets(
+              markets || [],
+              tickers || [],
+              userAllocation,
+              PUBLIC_OPPORTUNITY_MAX_CANDIDATES,
+              queryOrderType
+            )
+          : selectBoundedDiscoveryMarkets(
+              markets || [],
+              tickers || [],
+              null,
+              PUBLIC_OPPORTUNITY_MAX_CANDIDATES
+            );
 
       if (boundedMarkets.length === 0) {
         const emptyScanResult: ScannerScanResult = {
@@ -2092,6 +2484,43 @@ export async function handleGetMarketOpportunities(
         };
         // Do not cache empty universe results globally across users so transient empty upstream lists can recover immediately
         return deepFreezeObject(structuredClone(emptyScanResult));
+      }
+
+      // Strict Budget-First Invariant:
+      // When no explicit budget and no valid active TradingBot approval exist,
+      // perform lightweight market/ticker discovery ONLY with ZERO historical candle fetches.
+      if (userAllocation === null) {
+        const blockCandleFetch = () => {
+          throw new Error("Historical candle retrieval is forbidden in no-budget public overview mode.");
+        };
+        const lightweightOnlyProvider = {
+          fetchMarkets: () => Promise.resolve(boundedMarkets),
+          fetchTickers: () => Promise.resolve(tickers),
+          fetchCandles: blockCandleFetch,
+          fetchKlines: blockCandleFetch,
+          fetchKlinesBatch: blockCandleFetch,
+          getKlines: blockCandleFetch,
+          getKlinesBatch: blockCandleFetch,
+          getSnapshot: blockCandleFetch,
+          canBatch: () => false,
+        };
+        const lightweightScanner = new MarketOpportunityScanner(
+          lightweightOnlyProvider as any,
+          DEFAULT_SCANNER_CONFIG
+        );
+        const lightweightResult = await lightweightScanner.scan({
+          markets: boundedMarkets,
+          tickers,
+          lightweightOnly: true,
+        });
+        const immutableLightweight = deepFreezeObject(structuredClone(lightweightResult));
+        if (lightweightResult.screenedCount > 0) {
+          SHARED_OPPORTUNITY_CACHE.set(publicCacheKey, {
+            timestamp: Date.now(),
+            data: immutableLightweight,
+          });
+        }
+        return immutableLightweight;
       }
 
       const candleStoreKey = `${exchangeName}:${environment}:${region}:cd${PUBLIC_CANDLE_STORE_DEPTH}`;
@@ -2110,7 +2539,12 @@ export async function handleGetMarketOpportunities(
         DEFAULT_SCANNER_CONFIG,
         candleStore
       );
-      const result = await scanner.scan({ markets: boundedMarkets, tickers });
+      const result = await scanner.scan({
+        markets: boundedMarkets,
+        tickers,
+        tradeAmountUsdt: userAllocation,
+        orderType: queryOrderType,
+      });
 
       if (
         !result ||
@@ -2129,6 +2563,12 @@ export async function handleGetMarketOpportunities(
         })
     );
 
+    if (isLightweightNoBudgetMode) {
+      emitLightweightOverviewSpan(scanResult, false);
+    }
+    if (typeof c.header === "function") {
+      c.header("X-Discovery-Mode", isLightweightNoBudgetMode ? "LIGHTWEIGHT_OVERVIEW" : "BUDGET_ELIGIBLE_MTF");
+    }
     return formatOpportunitiesResponse(c, structuredClone(scanResult));
   } catch (fatalErr: any) {
     if (fatalErr?.__isMarketDataDegraded) {
@@ -2139,6 +2579,14 @@ export async function handleGetMarketOpportunities(
         error: "Market data temporarily degraded or unavailable during opportunity scan.",
       });
     }
+    emitBackendErrorSpan({
+      error: fatalErr,
+      eventType: "MARKET_OPPORTUNITIES_FATAL_ERROR",
+      stage: 9,
+      component: "handleGetMarketOpportunities",
+      sourceFile: "backend/src/handlers/exchange.ts",
+      statusCode: 500,
+    });
     console.error(`[DIAGNOSTIC] /market/opportunities FATAL EXCEPTION:`, fatalErr?.message, fatalErr?.stack);
     c.status(500);
     return c.json({
@@ -2294,8 +2742,101 @@ export async function handleGetKlines(
       return c.json({ error: "symbol query parameter is required" });
     }
 
+    const ALLOWED_KLINE_INTERVALS = new Set(["1m", "3m", "5m", "15m", "30m", "1h", "4h"]);
+    if (!ALLOWED_KLINE_INTERVALS.has(interval)) {
+      c.status(400);
+      return c.json({
+        success: false,
+        code: "INVALID_TIMEFRAME",
+        error: `Unsupported kline interval '${interval}'. Supported intervals: 1m, 3m, 5m, 15m, 30m, 1h, 4h.`,
+        message: `Unsupported kline interval '${interval}'. Supported intervals: 1m, 3m, 5m, 15m, 30m, 1h, 4h.`,
+      });
+    }
+
+    const rawBudget = c.req?.query?.("budget") ?? c.req?.query?.("tradeAmount");
+    let explicitBudget: number | null = null;
+    if (rawBudget !== undefined && rawBudget !== null && String(rawBudget).trim() !== "") {
+      const parsedBudget = parseFloat(String(rawBudget));
+      if (isNaN(parsedBudget) || parsedBudget <= 0) {
+        c.status(400);
+        return c.json({
+          success: false,
+          code: "INVALID_BUDGET",
+          error: "A positive budget is required when specifying budget for kline retrieval.",
+          message: "A positive budget is required when specifying budget for kline retrieval.",
+        });
+      }
+      explicitBudget = parsedBudget;
+    }
+
     const payload = c.get("jwtPayload") as { sub: string };
     const userId = payload.sub;
+
+    type ScopedVerifyApprovalPayload = {
+      valid: boolean;
+      scope?: string;
+      reason?: string;
+      budgetUsdt?: number;
+      orderType?: string;
+      symbolMetadata?: any;
+    };
+    let verifyData: ScopedVerifyApprovalPayload | null = null;
+
+    if (c.env?.TRADING_BOTS && typeof c.env.TRADING_BOTS.idFromName === "function") {
+      try {
+        const botId = c.env.TRADING_BOTS.idFromName(userId);
+        const bot = c.env.TRADING_BOTS.get(botId);
+        const rawScopeParam = c.req?.query?.("scope")?.trim();
+        const rawGenParam =
+          c.req?.query?.("approvalGeneration")?.trim() ||
+          c.req?.query?.("generation")?.trim() ||
+          c.req?.header?.("X-Approval-Generation")?.trim() ||
+          "";
+
+        if (rawScopeParam && rawScopeParam !== "pre_activation" && rawScopeParam !== "active_session") {
+          c.status(400);
+          return c.json({
+            success: false,
+            code: "INVALID_VERIFICATION_SCOPE",
+            error: "Verification scope must be 'pre_activation' or 'active_session'.",
+          });
+        }
+
+        const scopesToCheck: Array<"pre_activation" | "active_session"> = rawScopeParam
+          ? [rawScopeParam as "pre_activation" | "active_session"]
+          : ["pre_activation", "active_session"];
+
+        for (const scope of scopesToCheck) {
+          const verifyUrl = `http://bot/verify-approval?scope=${scope}&symbol=${encodeURIComponent(symbol)}${
+            explicitBudget !== null ? `&budget=${encodeURIComponent(String(explicitBudget))}` : ""
+          }${rawGenParam ? `&generation=${encodeURIComponent(rawGenParam)}` : ""}`;
+          const verifyResp = await fetchWithTraceContext(bot, new Request(verifyUrl));
+          if (!verifyResp.ok) {
+            c.status(500);
+            return c.json({ success: false, error: "Failed to verify symbol approval with trading session." });
+          }
+          const candidateVerify: ScopedVerifyApprovalPayload = await verifyResp.json();
+          verifyData = candidateVerify;
+          if (candidateVerify?.valid) {
+            break;
+          }
+        }
+
+        if (!verifyData?.valid) {
+          c.status(403);
+          return c.json({
+            success: false,
+            code: "SYMBOL_NOT_APPROVED",
+            reason: verifyData?.reason,
+            error: `Symbol '${symbol}' is not approved by budget gate. Historical klines are restricted to budget-eligible symbols.`,
+            message: `Symbol '${symbol}' is not approved by budget gate. Historical klines are restricted to budget-eligible symbols.`,
+          });
+        }
+      } catch (verifyErr: any) {
+        c.status(500);
+        return c.json({ success: false, error: `Error verifying budget approval: ${verifyErr?.message || verifyErr}` });
+      }
+    }
 
     const user = await c.env.DB.prepare(
       "SELECT exchange_name, exchange_environment, exchange_region FROM users WHERE id = ?",
@@ -2317,24 +2858,179 @@ export async function handleGetKlines(
         error: "Exchange environment is missing or invalid. Please reconnect your exchange first.",
       });
     }
+    const normStagingCheck = checkStagingExchangeEnvironment(c.env, normEnv);
+    if (!normStagingCheck.allowed) {
+      c.status(normStagingCheck.status as any);
+      return c.json({
+        success: false,
+        code: normStagingCheck.code as ExchangeErrorCode,
+        error: normStagingCheck.error,
+      });
+    }
     const normReg = resolveCanonicalRoutingRegion(user.exchange_region);
+    const adapter = await ExchangeManager.getProvider(user.exchange_name as ExchangeName, {
+      environment: normEnv,
+      region: normReg,
+    });
+
+    const effectiveBudget =
+      explicitBudget !== null
+        ? explicitBudget
+        : typeof verifyData?.budgetUsdt === "number" && verifyData.budgetUsdt > 0
+        ? verifyData.budgetUsdt
+        : null;
+
+    if (effectiveBudget !== null && effectiveBudget > 0) {
+      let meta = verifyData?.symbolMetadata;
+      const hasValidMeta = (m: any): boolean =>
+        Boolean(m && Number(m.qtyStep) > 0 && Number(m.minOrderQty) > 0 && Number(m.minNotional) > 0);
+
+      if (!hasValidMeta(meta)) {
+        let matchedMarket: any = null;
+        if (c.env?.PUBLIC_MARKET_COORDINATOR) {
+          try {
+            const allMarkets = await PublicMarketDataService.getInstance().getMarkets(
+              c.env,
+              user.exchange_name as ExchangeName,
+              normEnv,
+              normReg
+            );
+            const normTarget = normalizeCanonicalSymbol(symbol);
+            matchedMarket =
+              (allMarkets || []).find(
+                (m: any) =>
+                  normalizeCanonicalSymbol(m?.symbol || m?.id || "") === normTarget ||
+                  String(m?.symbol || "").toUpperCase() === symbol.toUpperCase()
+              ) || null;
+          } catch (_) {}
+        }
+        if (!matchedMarket && typeof (adapter as any).fetchMarket === "function") {
+          try {
+            matchedMarket = await (adapter as any).fetchMarket(symbol);
+          } catch (_) {}
+        }
+        if (matchedMarket) {
+          const step = parseNumericField(matchedMarket.stepSize ?? matchedMarket.precision?.amount);
+          const minQ = parseNumericField(matchedMarket.minOrderQty ?? matchedMarket.limits?.amount?.min);
+          const minN = parseNumericField(matchedMarket.minNotional ?? matchedMarket.limits?.cost?.min);
+          const maxQ = parseNumericField(matchedMarket.maxOrderQty ?? matchedMarket.limits?.amount?.max);
+          const mktMaxQ = parseNumericField(matchedMarket.marketMaxOrderQty ?? matchedMarket.limits?.marketAmount?.max);
+          if (
+            step.present && step.valid && step.value > 0 &&
+            minQ.present && minQ.valid && minQ.value > 0 &&
+            minN.present && minN.valid && minN.value > 0
+          ) {
+            meta = {
+              qtyStep: step.value,
+              minOrderQty: minQ.value,
+              minNotional: minN.value,
+              maxOrderQty: maxQ.present && maxQ.valid && maxQ.value > 0 ? maxQ.value : undefined,
+              marketMaxQty: mktMaxQ.present && mktMaxQ.valid && mktMaxQ.value > 0 ? mktMaxQ.value : undefined,
+            };
+          }
+        }
+      }
+
+      if (!hasValidMeta(meta)) {
+        c.status(503);
+        return c.json({
+          success: false,
+          code: "MARKET_DATA_UNAVAILABLE",
+          error: `Authoritative exchange instrument constraints unavailable for '${symbol}'. Failing closed before kline retrieval.`,
+          message: `Authoritative exchange instrument constraints unavailable for '${symbol}'. Failing closed before kline retrieval.`,
+        });
+      }
+
+      let livePrice = 0;
+      try {
+        const liveTicker = c.env?.PUBLIC_MARKET_COORDINATOR
+          ? await PublicMarketDataService.getInstance().getSingleTicker(
+              c.env,
+              symbol,
+              user.exchange_name as ExchangeName,
+              normEnv,
+              normReg
+            )
+          : await adapter.fetchTicker(symbol);
+        const pxField = parseNumericField(liveTicker?.last ?? (liveTicker as any)?.price);
+        if (pxField.present && pxField.valid && pxField.value > 0) {
+          livePrice = pxField.value;
+        }
+      } catch (_) {}
+
+      if (livePrice <= 0) {
+        c.status(503);
+        return c.json({
+          success: false,
+          code: "MARKET_DATA_UNAVAILABLE",
+          error: `Live ticker price unavailable for '${symbol}'. Failing closed before kline retrieval.`,
+          message: `Live ticker price unavailable for '${symbol}'. Failing closed before kline retrieval.`,
+        });
+      }
+
+      const orderType = String(c.req?.query?.("orderType") || verifyData?.orderType || "ALL").toUpperCase();
+      const maxQty = Number(meta.maxOrderQty) > 0 ? Number(meta.maxOrderQty) : undefined;
+      const mktMaxQty = Number(meta.marketMaxQty) > 0 ? Number(meta.marketMaxQty) : undefined;
+      let applicableMax: number | undefined = undefined;
+      if (orderType === "LIMIT") {
+        applicableMax = maxQty;
+      } else if (orderType === "MARKET") {
+        applicableMax = mktMaxQty ?? maxQty;
+      } else if (maxQty !== undefined && mktMaxQty !== undefined) {
+        applicableMax = Math.min(maxQty, mktMaxQty);
+      } else {
+        applicableMax = maxQty ?? mktMaxQty;
+      }
+      const eligibility = ExecutionEligibilityGate.evaluate({
+        tradeAmountUsdt: effectiveBudget,
+        currentPrice: livePrice,
+        qtyStep: Number(meta.qtyStep),
+        minOrderQty: Number(meta.minOrderQty),
+        minNotional: Number(meta.minNotional),
+        maxOrderQty: applicableMax,
+      });
+      if (!eligibility.isExecutable) {
+        c.status(403);
+        return c.json({
+          success: false,
+          code: "SYMBOL_INELIGIBLE_AT_CURRENT_PRICE",
+          reason: eligibility.rejectionReason,
+          error: `Symbol '${symbol}' is not eligible under budget ${effectiveBudget} USDT at current price ${livePrice} (${eligibility.rejectionReason || "INELIGIBLE"}).`,
+          message: `Symbol '${symbol}' is not eligible under budget ${effectiveBudget} USDT at current price ${livePrice} (${eligibility.rejectionReason || "INELIGIBLE"}).`,
+        });
+      }
+    }
+
     const klinesCacheKey = `${user.exchange_name}:${normEnv}:${normReg}:${symbol}:${interval}:${limit}`;
     const cachedKlines = KLINES_CACHE.get(klinesCacheKey);
     if (cachedKlines) {
       return c.json(cachedKlines);
     }
 
-    const adapter = await ExchangeManager.getProvider(user.exchange_name as ExchangeName, {
-      environment: normEnv,
-      region: normReg,
-    });
-
-    const klines = await adapter.fetchKlines(symbol, interval, limit);
+    const klines = c.env?.PUBLIC_MARKET_COORDINATOR
+      ? await PublicMarketDataService.getInstance().getKlines(
+          c.env,
+          symbol,
+          interval,
+          limit,
+          user.exchange_name as ExchangeName,
+          normEnv,
+          normReg
+        )
+      : await adapter.fetchKlines(symbol, interval, limit);
     KLINES_CACHE.set(klinesCacheKey, klines);
 
     return c.json(klines);
   } catch (e: unknown) {
     const error = e as Error;
+    emitBackendErrorSpan({
+      error: e,
+      eventType: "MARKET_KLINES_ERROR",
+      stage: 3,
+      component: "handleGetKlines",
+      sourceFile: "backend/src/handlers/exchange.ts",
+      statusCode: 500,
+    });
     c.status(500);
     return c.json({ error: "Error fetching klines", message: error.message });
   }
@@ -2347,15 +3043,41 @@ export async function handleGetTechnicalAnalysis(
     const payload = c.get("jwtPayload") as { sub: string };
     const userId = payload.sub;
 
-    const { symbol, strategy, config } = await c.req.json<{
+    const reqBody = await c.req.json<{
       symbol: string;
       strategy: string;
       config?: any;
+      budget?: number | string;
+      tradeAmount?: number | string;
+      orderType?: string;
     }>();
+    const { symbol, strategy, config } = reqBody;
 
     if (!symbol || !strategy) {
       c.status(400);
       return c.json({ error: "symbol and strategy are required" });
+    }
+
+    const rawBudget =
+      reqBody.budget ??
+      reqBody.tradeAmount ??
+      config?.budget ??
+      config?.tradeAmount ??
+      c.req?.query?.("budget") ??
+      c.req?.query?.("tradeAmount");
+    let explicitBudget: number | null = null;
+    if (rawBudget !== undefined && rawBudget !== null && String(rawBudget).trim() !== "") {
+      const parsedBudget = parseFloat(String(rawBudget));
+      if (isNaN(parsedBudget) || parsedBudget <= 0) {
+        c.status(400);
+        return c.json({
+          success: false,
+          code: "INVALID_BUDGET",
+          error: "A positive budget is required when specifying budget for technical analysis.",
+          message: "A positive budget is required when specifying budget for technical analysis.",
+        });
+      }
+      explicitBudget = parsedBudget;
     }
 
     if (config && config.environment !== undefined && !normalizeEnvironment(config.environment)) {
@@ -2391,7 +3113,7 @@ export async function handleGetTechnicalAnalysis(
       try {
         const botId = c.env.TRADING_BOTS.idFromName(userId);
         const bot = c.env.TRADING_BOTS.get(botId);
-        const analysisResp = await bot.fetch(new Request("http://bot/analysis-status"));
+        const analysisResp = await fetchWithTraceContext(bot, new Request("http://bot/analysis-status"));
         if (analysisResp.ok) {
           const analysisData: any = await analysisResp.json();
           const requestedNormalized = strategy ? StrategyRegistry.getInstance().normalizeStrategyId(strategy)?.toLowerCase() : null;
@@ -2414,26 +3136,65 @@ export async function handleGetTechnicalAnalysis(
       }
     }
 
-    // Strict Budget Gate: On-demand Technical Analysis preview requires prior Budget Gate approval
+    // Strict Budget Gate: On-demand Technical Analysis preview requires explicit scoped approval
+    type ScopedTaVerifyApprovalPayload = {
+      valid: boolean;
+      scope?: string;
+      reason?: string;
+      budgetUsdt?: number;
+      orderType?: string;
+      symbolMetadata?: any;
+    };
+    let verifyData: ScopedTaVerifyApprovalPayload | null = null;
     if (c.env.TRADING_BOTS) {
       try {
         const botId = c.env.TRADING_BOTS.idFromName(userId);
         const bot = c.env.TRADING_BOTS.get(botId);
-        const verifyResp = await bot.fetch(new Request(`http://bot/verify-approval?symbol=${encodeURIComponent(symbol)}`));
-        if (verifyResp.ok) {
-          const verifyData = await verifyResp.json<{ valid: boolean; reason?: string }>();
-          if (!verifyData.valid) {
-            c.status(403);
-            return c.json({
-              success: false,
-              code: "SYMBOL_NOT_APPROVED",
-              error: `Symbol '${symbol}' is not approved by budget gate. Please select an approved coin from the market scanner.`,
-              message: `Symbol '${symbol}' is not approved by budget gate. Please select an approved coin from the market scanner.`
-            });
+        const rawScopeParam = c.req?.query?.("scope")?.trim();
+        const rawGenParam =
+          c.req?.query?.("approvalGeneration")?.trim() ||
+          c.req?.query?.("generation")?.trim() ||
+          c.req?.header?.("X-Approval-Generation")?.trim() ||
+          "";
+
+        if (rawScopeParam && rawScopeParam !== "pre_activation" && rawScopeParam !== "active_session") {
+          c.status(400);
+          return c.json({
+            success: false,
+            code: "INVALID_VERIFICATION_SCOPE",
+            error: "Verification scope must be 'pre_activation' or 'active_session'.",
+          });
+        }
+
+        const scopesToCheck: Array<"pre_activation" | "active_session"> = rawScopeParam
+          ? [rawScopeParam as "pre_activation" | "active_session"]
+          : ["pre_activation", "active_session"];
+
+        for (const scope of scopesToCheck) {
+          const verifyUrl = `http://bot/verify-approval?scope=${scope}&symbol=${encodeURIComponent(symbol)}${
+            explicitBudget !== null ? `&budget=${encodeURIComponent(String(explicitBudget))}` : ""
+          }${rawGenParam ? `&generation=${encodeURIComponent(rawGenParam)}` : ""}`;
+          const verifyResp = await fetchWithTraceContext(bot, new Request(verifyUrl));
+          if (!verifyResp.ok) {
+            c.status(500);
+            return c.json({ success: false, error: "Failed to verify symbol approval with trading session." });
           }
-        } else {
-          c.status(500);
-          return c.json({ success: false, error: "Failed to verify symbol approval with trading session." });
+          const candidateVerify: ScopedTaVerifyApprovalPayload = await verifyResp.json();
+          verifyData = candidateVerify;
+          if (candidateVerify?.valid) {
+            break;
+          }
+        }
+
+        if (!verifyData?.valid) {
+          c.status(403);
+          return c.json({
+            success: false,
+            code: "SYMBOL_NOT_APPROVED",
+            reason: verifyData?.reason,
+            error: `Symbol '${symbol}' is not approved by budget gate. Please select an approved coin from the market scanner.`,
+            message: `Symbol '${symbol}' is not approved by budget gate. Please select an approved coin from the market scanner.`
+          });
         }
       } catch (verifyErr: any) {
         c.status(500);
@@ -2475,6 +3236,16 @@ export async function handleGetTechnicalAnalysis(
         code: "INVALID_ENVIRONMENT",
         error: "Exchange environment is missing or invalid. Please reconnect your exchange first.",
         message: "Exchange environment is missing or invalid. Please reconnect your exchange first.",
+      });
+    }
+    const taStagingCheck = checkStagingExchangeEnvironment(c.env, normEnv);
+    if (!taStagingCheck.allowed) {
+      c.status(taStagingCheck.status as any);
+      return c.json({
+        success: false,
+        code: taStagingCheck.code as ExchangeErrorCode,
+        error: taStagingCheck.error,
+        message: taStagingCheck.error,
       });
     }
 
@@ -2528,14 +3299,166 @@ export async function handleGetTechnicalAnalysis(
       region: resolveCanonicalRoutingRegion(user.exchange_region),
     });
 
-    const ticker = await adapter.fetchTicker(symbol);
+    // Instantiate AdapterCandleProvider before fetching ticker so that MarketDataEngine.getSnapshot()
+    // inside orchestrator.executeCycle() reuses the cached ticker with 0 duplicate ticker requests.
+    const candleProvider = new AdapterCandleProvider(adapter);
+    const ticker = await candleProvider.fetchTicker(symbol);
 
     if (!ticker) {
       c.status(404);
       return c.json({ error: `Symbol '${symbol}' is not available on your connected exchange.` });
     }
 
-    const candleProvider = new AdapterCandleProvider(adapter);
+    // Revalidate live budget eligibility at current price BEFORE fetching historical candles
+    const effectiveBudget =
+      explicitBudget !== null
+        ? explicitBudget
+        : typeof verifyData?.budgetUsdt === "number" && verifyData.budgetUsdt > 0
+        ? verifyData.budgetUsdt
+        : null;
+
+    if (effectiveBudget !== null && effectiveBudget > 0) {
+      let meta = verifyData?.symbolMetadata;
+      const hasValidMeta = (m: any): boolean =>
+        Boolean(m && Number(m.qtyStep) > 0 && Number(m.minOrderQty) > 0 && Number(m.minNotional) > 0);
+
+      if (!hasValidMeta(meta)) {
+        let matchedMarket: any = null;
+        if (c.env?.PUBLIC_MARKET_COORDINATOR) {
+          try {
+            const allMarkets = await PublicMarketDataService.getInstance().getMarkets(
+              c.env,
+              user.exchange_name as ExchangeName,
+              normEnv,
+              resolveCanonicalRoutingRegion(user.exchange_region)
+            );
+            const normTarget = normalizeCanonicalSymbol(symbol);
+            matchedMarket =
+              (allMarkets || []).find(
+                (m: any) =>
+                  normalizeCanonicalSymbol(m?.symbol || m?.id || "") === normTarget ||
+                  String(m?.symbol || "").toUpperCase() === symbol.toUpperCase()
+              ) || null;
+          } catch (_) {}
+        }
+        if (!matchedMarket && typeof (adapter as any).fetchMarket === "function") {
+          try {
+            matchedMarket = await (adapter as any).fetchMarket(symbol);
+          } catch (_) {}
+        }
+        if (!matchedMarket && typeof (adapter as any).fetchMarkets === "function") {
+          try {
+            const allMarkets = await (adapter as any).fetchMarkets();
+            const normTarget = normalizeCanonicalSymbol(symbol);
+            matchedMarket =
+              (allMarkets || []).find(
+                (m: any) =>
+                  normalizeCanonicalSymbol(m?.symbol || m?.id || "") === normTarget ||
+                  String(m?.symbol || "").toUpperCase() === symbol.toUpperCase()
+              ) || null;
+          } catch (_) {}
+        }
+        if (matchedMarket) {
+          const step = parseNumericField(matchedMarket.stepSize ?? matchedMarket.precision?.amount);
+          const minQ = parseNumericField(matchedMarket.minOrderQty ?? matchedMarket.limits?.amount?.min);
+          const minN = parseNumericField(matchedMarket.minNotional ?? matchedMarket.limits?.cost?.min);
+          const maxQ = parseNumericField(matchedMarket.maxOrderQty ?? matchedMarket.limits?.amount?.max);
+          const mktMaxQ = parseNumericField(matchedMarket.marketMaxOrderQty ?? matchedMarket.limits?.marketAmount?.max);
+          if (step.present && step.valid && step.value > 0 && minQ.present && minQ.valid && minQ.value > 0 && minN.present && minN.valid && minN.value > 0) {
+            meta = {
+              qtyStep: step.value,
+              minOrderQty: minQ.value,
+              minNotional: minN.value,
+              maxOrderQty: maxQ.present && maxQ.valid && maxQ.value > 0 ? maxQ.value : undefined,
+              marketMaxQty: mktMaxQ.present && mktMaxQ.valid && mktMaxQ.value > 0 ? mktMaxQ.value : undefined,
+            };
+          }
+        }
+      }
+
+      if (!hasValidMeta(meta)) {
+        emitBackendErrorSpan(
+          {
+            error: new Error(`Authoritative exchange instrument constraints unavailable for '${symbol}'.`),
+            eventType: "TECHNICAL_ANALYSIS_MARKET_DATA_UNAVAILABLE",
+            stage: 2,
+            component: "handleGetTechnicalAnalysis",
+            sourceFile: "backend/src/handlers/exchange.ts",
+            userId,
+            symbol,
+            statusCode: 503,
+            extraDetails: { code: "MARKET_DATA_UNAVAILABLE", reason: "MISSING_INSTRUMENT_CONSTRAINTS" },
+          },
+          c.env
+        );
+        c.status(503);
+        return c.json({
+          success: false,
+          code: "MARKET_DATA_UNAVAILABLE",
+          error: `Authoritative exchange instrument constraints unavailable for '${symbol}'. Failing closed before technical analysis.`,
+          message: `Authoritative exchange instrument constraints unavailable for '${symbol}'. Failing closed before technical analysis.`,
+        });
+      }
+
+      const livePxField = parseNumericField((ticker as any)?.last ?? (ticker as any)?.price);
+      const livePx = livePxField.present && livePxField.valid ? livePxField.value : 0;
+      if (livePx <= 0) {
+        emitBackendErrorSpan(
+          {
+            error: new Error(`Live ticker price unavailable for '${symbol}'.`),
+            eventType: "TECHNICAL_ANALYSIS_MARKET_DATA_UNAVAILABLE",
+            stage: 2,
+            component: "handleGetTechnicalAnalysis",
+            sourceFile: "backend/src/handlers/exchange.ts",
+            userId,
+            symbol,
+            statusCode: 503,
+            extraDetails: { code: "MARKET_DATA_UNAVAILABLE", reason: "INVALID_LIVE_PRICE" },
+          },
+          c.env
+        );
+        c.status(503);
+        return c.json({
+          success: false,
+          code: "MARKET_DATA_UNAVAILABLE",
+          error: `Live ticker price unavailable for '${symbol}'. Failing closed before technical analysis.`,
+          message: `Live ticker price unavailable for '${symbol}'. Failing closed before technical analysis.`,
+        });
+      }
+
+      const orderType = String(reqBody.orderType || config?.orderType || verifyData?.orderType || "ALL").toUpperCase();
+      const maxQty = Number(meta.maxOrderQty) > 0 ? Number(meta.maxOrderQty) : undefined;
+      const mktMaxQty = Number(meta.marketMaxQty) > 0 ? Number(meta.marketMaxQty) : undefined;
+      let applicableMax: number | undefined = undefined;
+      if (orderType === "LIMIT") {
+        applicableMax = maxQty;
+      } else if (orderType === "MARKET") {
+        applicableMax = mktMaxQty ?? maxQty;
+      } else if (maxQty !== undefined && mktMaxQty !== undefined) {
+        applicableMax = Math.min(maxQty, mktMaxQty);
+      } else {
+        applicableMax = maxQty ?? mktMaxQty;
+      }
+      const eligibility = ExecutionEligibilityGate.evaluate({
+        tradeAmountUsdt: effectiveBudget,
+        currentPrice: livePx,
+        qtyStep: Number(meta.qtyStep),
+        minOrderQty: Number(meta.minOrderQty),
+        minNotional: Number(meta.minNotional),
+        maxOrderQty: applicableMax,
+      });
+      if (!eligibility.isExecutable) {
+        c.status(403);
+        return c.json({
+          success: false,
+          code: "SYMBOL_INELIGIBLE_AT_CURRENT_PRICE",
+          reason: eligibility.rejectionReason,
+          error: `Symbol '${symbol}' is not eligible under budget ${effectiveBudget} USDT at current price ${livePx} (${eligibility.rejectionReason || "INELIGIBLE"}).`,
+          message: `Symbol '${symbol}' is not eligible under budget ${effectiveBudget} USDT at current price ${livePx} (${eligibility.rejectionReason || "INELIGIBLE"}).`,
+        });
+      }
+    }
+
     const dataEngine = new MarketDataEngine(candleProvider);
     const orchestrator = new StrategyOrchestrator();
     orchestrator.setMarketDataEngine(dataEngine);
@@ -2605,6 +3528,14 @@ export async function handleGetTechnicalAnalysis(
     const error = e as Error;
     const msg = error?.message || String(e);
     const code = (e as any)?.code;
+    emitBackendErrorSpan({
+      error: e,
+      eventType: "TECHNICAL_ANALYSIS_ERROR",
+      stage: 5,
+      component: "handleGetTechnicalAnalysis",
+      sourceFile: "backend/src/handlers/exchange.ts",
+      errorCode: code,
+    });
 
     // Authentication / Credential errors -> 401
     const isAuthError =
@@ -2683,7 +3614,8 @@ export async function handleActivateTradingBot(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/activate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2697,6 +3629,13 @@ export async function handleActivateTradingBot(
   } catch (e: unknown) {
     const error = e as Error;
     const errMsg = error?.message || String(e);
+    emitBackendErrorSpan({
+      error: e,
+      eventType: "TRADING_BOT_ACTIVATE_ERROR",
+      stage: 1,
+      component: "handleActivateTradingBot",
+      sourceFile: "backend/src/handlers/exchange.ts",
+    });
     const isInternalInfrastructureError =
       errMsg.includes("Durable Object") ||
       errMsg.includes("free tier") ||
@@ -2742,7 +3681,8 @@ export async function handleGetTradingBotStatus(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/status", { method: "GET" }),
     );
 
@@ -2766,7 +3706,8 @@ export async function handleGetAnalysisStatus(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/analysis-status", { method: "GET" }),
     );
 
@@ -2776,6 +3717,13 @@ export async function handleGetAnalysisStatus(
   } catch (e: unknown) {
     const error = e as Error;
     const errMsg = error?.message || String(e);
+    emitBackendErrorSpan({
+      error: e,
+      eventType: "TRADING_BOT_ACTIVATE_ERROR",
+      stage: 1,
+      component: "handleActivateTradingBot",
+      sourceFile: "backend/src/handlers/exchange.ts",
+    });
     console.warn(`[trading-bot] analysis-status fallback due to:`, errMsg);
     c.status(200);
     return c.json({
@@ -2826,7 +3774,8 @@ export async function handleExecuteTrade(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/execute-trade", { 
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2840,6 +3789,14 @@ export async function handleExecuteTrade(
     return c.json(data);
   } catch (e: unknown) {
     const error = e as Error;
+    emitBackendErrorSpan({
+      error: e,
+      eventType: "EXECUTE_TRADE_HANDLER_ERROR",
+      stage: 8,
+      component: "handleExecuteTrade",
+      sourceFile: "backend/src/handlers/exchange.ts",
+      statusCode: 500,
+    });
     c.status(500);
     return c.json({ success: false, message: error.message || "Failed to execute trade" });
   }
@@ -2874,7 +3831,8 @@ export async function handleMockTrade(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/mock-trade", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2902,7 +3860,8 @@ export async function handleDeactivateTradingBot(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/deactivate", { method: "POST" }),
     );
 
@@ -2925,7 +3884,8 @@ export async function handleStopTradingBot(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/stop-trade", { method: "POST" }),
     );
 
@@ -2948,7 +3908,8 @@ export async function handleGetBotAlerts(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/alerts", { method: "GET" }),
     );
 
@@ -2984,7 +3945,8 @@ export async function handleAcknowledgeAlert(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/acknowledge", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3024,7 +3986,8 @@ export async function handleDismissAlert(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request("http://bot/dismiss-alert", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3058,7 +4021,8 @@ export async function handleGetExecutionStatus(
     const botId = c.env.TRADING_BOTS.idFromName(userId);
     const bot = c.env.TRADING_BOTS.get(botId);
 
-    const response = await bot.fetch(
+    const response = await fetchWithTraceContext(
+      bot,
       new Request(`http://bot/execution-status?positionId=${encodeURIComponent(positionId)}`, {
         method: "GET",
       }),

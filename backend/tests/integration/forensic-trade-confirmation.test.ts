@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import BigNumber from 'bignumber.js';
 import { TradingBot } from '../../src/trading-bot';
 import { ExchangeManager } from '../../src/exchanges';
+import { attachAutoExecutionGrantSeeding } from '../helpers/seedTestExecutionGrants';
 
 vi.mock('../../src/crypto', () => ({
   decrypt: vi.fn().mockResolvedValue('mock_decrypted_secret'),
@@ -17,7 +18,7 @@ describe('Forensic Investigation: Trade Confirmation Flow', () => {
   let capturedBybitOrder: any;
 
   beforeEach(() => {
-    mockStorage = new Map<string, any>();
+    mockStorage = attachAutoExecutionGrantSeeding(new Map<string, any>());
     capturedBybitOrder = null;
 
     mockState = {
@@ -68,6 +69,7 @@ describe('Forensic Investigation: Trade Confirmation Flow', () => {
                 return {
                   exchange_name: 'bybit',
                   exchange_environment: 'demo',
+                  exchange_connection_status: 'CONNECTED',
                   exchange_region: 'global',
                   exchange_api_key: 'test_key',
                   exchange_api_secret_encrypted: 'mock_encrypted_secret',
@@ -93,7 +95,7 @@ describe('Forensic Investigation: Trade Confirmation Flow', () => {
                   status: 'OPEN',
                   entry_status: 'FILLED',
                   exchange: 'bybit',
-                  environment: 'mainnet',
+                  environment: 'realnet',
                   strategy: 'ScalperV2',
                   order_id: 'bybit_ord_12345'
                 };
@@ -123,6 +125,23 @@ describe('Forensic Investigation: Trade Confirmation Flow', () => {
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user_test_1',
+      budgetUsdt: 25.00,
+      approvedSymbols: ['SOPH', 'SOPHUSDT', 'SOPH/USDT'],
+      monitoredSymbols: ['SOPH/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:demo',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -383,3 +402,4 @@ describe('Forensic Investigation: Trade Confirmation Flow', () => {
     expect(capturedBybitOrder).toBeNull(); // ZERO duplicate order sent to Bybit!
   });
 });
+

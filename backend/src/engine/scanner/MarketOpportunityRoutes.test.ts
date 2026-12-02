@@ -97,7 +97,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'mainnet',
+            exchange_environment: 'realnet',
           }),
         }),
       }),
@@ -130,6 +130,9 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
     expect(res.opportunities.length).toBe(1);
     expect(res.telemetry).toBeDefined();
     expect(res.telemetry.universeSize).toBe(2);
+    expect(res.telemetry.deepScanCount).toBe(0);
+    // Strict budget-first invariant: no-budget overview fetches 0 historical candles
+    expect(mockAdapter.fetchCandles).not.toHaveBeenCalled();
   });
 
   it('filters /market/opportunities by direction query parameter', async () => {
@@ -138,8 +141,8 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
       { id: 'ETHUSDT', symbol: 'ETH/USDT', quote: 'USDT', active: true, category: 'linear' },
     ];
     const mockTickers = [
-      { symbol: 'BTC/USDT', last: 50000, bid: 49990, ask: 50010, quoteVolume: 20_000_000, high: 51000, low: 49000 },
-      { symbol: 'ETH/USDT', last: 3000, bid: 2999, ask: 3001, quoteVolume: 15_000_000, high: 3100, low: 2900 },
+      { symbol: 'BTC/USDT', last: 50000, bid: 49990, ask: 50010, quoteVolume: 20_000_000, high: 51000, low: 49000, percentage: 3.5 },
+      { symbol: 'ETH/USDT', last: 3000, bid: 2999, ask: 3001, quoteVolume: 15_000_000, high: 3100, low: 2900, percentage: -2.8 },
     ];
 
     const mockAdapter = {
@@ -158,7 +161,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'testnet', // ensure separate cache key
+            exchange_environment: 'realnet', // ensure separate cache key
           }),
         }),
       }),
@@ -182,6 +185,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
     expect(res.opportunities.length).toBe(1);
     expect(res.opportunities[0].dominantDirection).toBe('SHORT');
     expect(res.opportunities[0].symbol).toBe('ETH/USDT');
+    expect(mockAdapter.fetchCandles).not.toHaveBeenCalled();
   });
 
   it('delegates to MarketOpportunityScanner in handleGetPersonalizedMarketCandidates with backward-compatible shape', async () => {
@@ -207,7 +211,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'mainnet',
+            exchange_environment: 'realnet',
           }),
         }),
       }),
@@ -267,7 +271,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'mainnet',
+            exchange_environment: 'realnet',
           }),
         }),
       }),
@@ -304,7 +308,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'mainnet',
+            exchange_environment: 'realnet',
           }),
         }),
       }),
@@ -382,7 +386,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
             exchange_name: 'bybit',
-            exchange_environment: 'mainnet',
+            exchange_environment: 'realnet',
           }),
         }),
       }),
@@ -433,7 +437,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
             executionOrder.push('worker:db_user_and_exchange_loaded');
             return {
               exchange_name: 'bybit',
-              exchange_environment: 'mainnet',
+              exchange_environment: 'realnet',
             };
           }),
         }),
@@ -1009,7 +1013,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
           bind: vi.fn().mockReturnValue({
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'mainnet',
+              exchange_environment: 'realnet',
             }),
           }),
         }),
@@ -1185,7 +1189,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
 
       vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue(mockAdapter as any);
 
-      let currentEnv = 'mainnet';
+      let currentEnv = 'realnet';
       const mockDb = {
         prepare: vi.fn().mockReturnValue({
           bind: vi.fn().mockReturnValue({
@@ -1300,6 +1304,29 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         timeframe: '5m',
       };
       storageMap.set('alerts', [alertObj]);
+      storageMap.set(`executionAuth:${alertObj.id}`, {
+        grantId: `grant-${alertObj.id}`,
+        alertId: alertObj.id,
+        userId: 'user-exec-boundary',
+        alarmGeneration: 1,
+        approvalGeneration: 1,
+        symbol: 'DOGEUSDT',
+        side: 'BUY',
+        budgetUsdt: 50,
+        approvedQuantity: 50,
+        signalPrice: 1,
+        stopLoss: 0.9,
+        takeProfit: 1.2,
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'fp-1',
+        issuedAt: Date.now(),
+        expiresAt: null,
+        status: 'ACTIVE',
+        consumedAt: null,
+        revokedAt: null,
+        revocationReason: null,
+      });
       storageMap.set('approvedCandidateRecord', {
         approvalGeneration: 1,
         userId: 'user-exec-boundary',
@@ -1312,6 +1339,23 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
         orderType: 'MARKET',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 600000,
+        symbolMetadataSnapshot: {}
+      });
+      storageMap.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'user-exec-boundary',
+        budgetUsdt: 50,
+        approvedSymbols: ['DOGE', 'DOGEUSDT', 'DOGE/USDT'],
+        monitoredSymbols: ['DOGE/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'fp-1',
+        orderType: 'MARKET',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -1341,6 +1385,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
                 first: vi.fn().mockResolvedValue({
                   exchange_name: 'bybit',
                   exchange_environment: 'demo',
+                  exchange_connection_status: 'CONNECTED',
                   exchange_api_key_iv: encApi.iv,
                   exchange_api_key_encrypted: encApi.encrypted,
                   exchange_api_key_salt: encApi.salt,
@@ -1423,6 +1468,31 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
           if (k.startsWith('intent:')) storageMap.delete(k);
         }
         storageMap.set('alerts', alertsList);
+        for (const a of alertsList) {
+          storageMap.set(`executionAuth:${a.id}`, {
+            grantId: `grant-${a.id}`,
+            alertId: a.id,
+            userId: 'user-exec-boundary',
+            alarmGeneration: a.generation ?? 1,
+            approvalGeneration: a.approvalGeneration ?? 1,
+            symbol: String(a.symbol || 'DOGEUSDT').replace(/[\/_-]/g, '').toUpperCase(),
+            side: String(a.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY',
+            budgetUsdt: 50,
+            approvedQuantity: a.quantity ?? 50,
+            signalPrice: a.signalPrice ?? 1,
+            stopLoss: a.stopLoss ?? 0.9,
+            takeProfit: a.takeProfit ?? 1.2,
+            exchangeName: 'bybit',
+            environment: 'demo',
+            accountFingerprint: 'fp-1',
+            issuedAt: Date.now(),
+            expiresAt: null,
+            status: 'ACTIVE',
+            consumedAt: null,
+            revokedAt: null,
+            revocationReason: null,
+          });
+        }
         let initPromise: Promise<any> | null = null;
         const b = new TradingBot(
           {
@@ -1543,7 +1613,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
               first: vi.fn().mockResolvedValue({
                 id: 'user-cors-test',
                 exchange_name: 'bybit',
-                exchange_environment: 'mainnet',
+              exchange_environment: 'demo',
               }),
               all: vi.fn().mockResolvedValue({ results: [] }),
             }),
@@ -1732,7 +1802,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
       const mockDb = {
         prepare: vi.fn().mockReturnValue({
           bind: vi.fn().mockReturnValue({
-            first: vi.fn().mockResolvedValue({ exchange_name: 'bybit', exchange_environment: 'mainnet' }),
+            first: vi.fn().mockResolvedValue({ exchange_name: 'bybit', exchange_environment: 'realnet' }),
           }),
         }),
       };
@@ -1894,7 +1964,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
       // Instantiate the actual PublicMarketDataCoordinator Durable Object
       const mockStorage = { get: vi.fn(), put: vi.fn(), delete: vi.fn(), list: vi.fn() };
       const mockState: any = { storage: mockStorage, blockConcurrencyWhile: (fn: any) => fn() };
-      const coordinator = new PublicMarketDataCoordinator(mockState, { ENVIRONMENT: 'production' } as any);
+      const coordinator = new PublicMarketDataCoordinator(mockState, { ENVIRONMENT: 'demo' } as any);
 
       const mockCoordinatorNamespace = {
         idFromName: (name: string) => ({ toString: () => name }),
@@ -1909,7 +1979,7 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
             first: vi.fn().mockResolvedValue({
               id: 'user-e2e-do-verify',
               exchange_name: 'bybit',
-              exchange_environment: 'mainnet',
+              exchange_environment: 'demo',
               exchange_region: 'india',
             }),
             all: vi.fn().mockResolvedValue({ results: [] }),
@@ -2021,3 +2091,4 @@ describe('Market Opportunity Endpoints (Phase 2)', () => {
     }, 25000);
   });
 });
+
