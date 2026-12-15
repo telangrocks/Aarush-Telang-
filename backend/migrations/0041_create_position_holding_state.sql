@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS position_holding_state (
   position_id TEXT PRIMARY KEY,
   strategy_id TEXT NOT NULL,
   entry_timeframe TEXT,
-  opened_at INTEGER NOT NULL,
+  opened_at INTEGER,
   min_hold_ms INTEGER,
   max_hold_ms INTEGER,
   session_aware INTEGER NOT NULL DEFAULT 0,
@@ -13,7 +13,14 @@ CREATE TABLE IF NOT EXISTS position_holding_state (
   filled_qty REAL NOT NULL DEFAULT 0,
   remaining_qty REAL NOT NULL DEFAULT 0,
   stale INTEGER NOT NULL DEFAULT 0,
-  last_checked_at INTEGER
+  last_checked_at INTEGER,
+  closed_at INTEGER,
+  realized_pnl REAL,
+  fees_paid REAL,
+  last_reconciled_at INTEGER,
+  composite_identity TEXT NOT NULL DEFAULT '',
+  category TEXT,
+  position_idx INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS position_holding_stats (
@@ -31,3 +38,6 @@ CREATE TABLE IF NOT EXISTS position_holding_stats (
   exit_ts INTEGER NOT NULL,
   closed_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_phs_status ON position_holding_state (status);
+CREATE INDEX IF NOT EXISTS idx_phs_composite ON position_holding_state (composite_identity);

@@ -22,6 +22,7 @@ import { StructuredLogger } from './infrastructure/telemetry/Telemetry';
 import { UnifiedError } from './exchanges/models/UnifiedError';
 import { resolveCanonicalRoutingRegion } from './utils/region';
 import { ReconciliationEngine } from './engine/reconciliation/ReconciliationEngine';
+import { createCycleCredentialLoader, resolveHoldingAdapter, shouldFetchHoldingPositions } from './infrastructure/position/HoldingAdapterResolver';
 import { FinalDispatchSafetyGate } from './engine/safety/FinalDispatchSafetyGate';
 import { ExecutionPriceValidator } from './engine/safety/ExecutionPriceValidator';
 import { BybitAdapter } from './infrastructure/exchange/adapters/BybitAdapter';
@@ -8605,51 +8606,54 @@ export class TradingBot {
           }
         }
 
-        // Phase 2A (corrected): read-only holding observation runs ONLY after WAL recovery + pending sync succeed.
-        if (this.env.ENABLE_HOLDING_MANAGER === 'true') {
-          try {
-            const adapter = (this as any).exchangeAdapter || null;
-            const { recoverHoldingState } = await import('./infrastructure/position/HoldingRestartRecovery');
-            await recoverHoldingState(this.env, adapter, this.runtimeState.activePositions || []);
-            const { observeHoldingPositions } = await import('./infrastructure/position/HoldingObservationHook');
-            await observeHoldingPositions(this.env, this.runtimeState.activePositions || []);
+        // Same-cycle live D1 credential loader (strictly scoped to this single alarm invocation; zero cross-cycle caching)
+        // Step 1 behavior change: successes are cached for the cycle; a null/failed load is NOT cached and is
+        // retried at most once per alarm invocation (max 2 attempts), so a transient failure cannot poison
+        // the trading cycle. Previously the first failure was cached for the whole cycle (0 retries).
+        const cycleCredentialLoader = createCycleCredentialLoader((uid: string) => this.getOrLoadExchangeCredentials(uid));
+        const getCycleCredentials = (uid: string) => cycleCredentialLoader.load(uid);
 
-            // Phase 2B: reconciliation (flag-gated, non-fatal)
-            let bybitPositions: any[] = [];
-            let paginationComplete = false;
-            try {
-              if (adapter && typeof adapter.fetchPositions === 'function') {
-                bybitPositions = await adapter.fetchPositions('linear');
-                paginationComplete = true;
+        // Phase 2A/2B (Step 1): flag-gated read-only holding observation + reconciliation.
+        // Runs only after WAL pending-position sync. Exchange reads throttled to at most one
+        // fetchPositions per 60s per user; the single snapshot is shared with recovery/reconcile.
+        if ((this.env as any).ENABLE_HOLDING_MANAGER === 'true') {
+          try {
+            const holdingUserId = (this.runtimeState.userId as string) || (await this.state.storage.get<string>('userId'));
+            const holdingCreds = holdingUserId ? await getCycleCredentials(holdingUserId) : null;
+            const holdingEnv = normalizeEnvironment(holdingCreds?.environment);
+            const holdingEnvAllowed = !!(holdingCreds?.exchangeName && holdingEnv && checkStagingExchangeEnvironment(this.env, holdingEnv).allowed);
+            const holdingAdapter = await resolveHoldingAdapter({
+              env: this.env,
+              userId: holdingUserId,
+              credentials: holdingCreds,
+              environmentAllowed: holdingEnvAllowed,
+              createProvider: (exchangeName: string, config: any) => ExchangeManager.getProvider(exchangeName as ExchangeName, config),
+            });
+            const { recoverHoldingState } = await import('./infrastructure/position/HoldingRestartRecovery');
+            const { observeHoldingPositions } = await import('./infrastructure/position/HoldingObservationHook');
+            let holdingSnapshot: { bybitPositions: any[]; paginationComplete: boolean } | null | undefined = undefined;
+            if (holdingAdapter && holdingUserId) {
+              const fetchKey = `holding:lastFetchAt:${holdingUserId}`;
+              const lastFetchAt = await this.state.storage.get<number>(fetchKey);
+              if (shouldFetchHoldingPositions(lastFetchAt, Date.now())) {
+                await this.state.storage.put(fetchKey, Date.now());
+                try {
+                  const bybitPositions = await holdingAdapter.fetchPositions('linear');
+                  holdingSnapshot = { bybitPositions, paginationComplete: true };
+                } catch (fetchErr) {
+                  console.warn('[HoldingRecon] fetchPositions failed (non-fatal):', fetchErr);
+                  holdingSnapshot = { bybitPositions: [], paginationComplete: false };
+                }
+              } else {
+                holdingSnapshot = null;
               }
-            } catch (e) {
-              console.warn('[HoldingRecon] fetchPositions failed (non-fatal):', e);
-              paginationComplete = false;
             }
-            if (paginationComplete) {
-              const { reconcileHoldingPositions } = await import('./infrastructure/position/PositionReconciliationService');
-              await reconcileHoldingPositions({
-                env: this.env,
-                activePositions: this.runtimeState.activePositions || [],
-                bybitPositions,
-                paginationComplete,
-              });
-            }
+            await recoverHoldingState(this.env, holdingAdapter, this.runtimeState.activePositions || [], holdingSnapshot);
+            await observeHoldingPositions(this.env, this.runtimeState.activePositions || []);
           } catch (e) {
             console.warn('[PositionHoldingManager] holding pipeline failed (non-fatal):', e);
           }
         }
-
-        // Same-cycle live D1 credential loader (strictly scoped to this single alarm invocation; zero cross-cycle caching)
-        let cycleCredentialsLoaded = false;
-        let cycleCredentials: Awaited<ReturnType<TradingBot['getOrLoadExchangeCredentials']>> = null;
-        const getCycleCredentials = async (uid: string) => {
-          if (!cycleCredentialsLoaded) {
-            cycleCredentialsLoaded = true;
-            cycleCredentials = await this.getOrLoadExchangeCredentials(uid);
-          }
-          return cycleCredentials;
-        };
 
         // Phase 3: Bounded WAL Reconciliation & Emergency-Close Recovery Sweep (Runs even if deactivated)
         const MAX_RECOVERY_INTENTS_PER_ALARM = 2;
@@ -8992,7 +8996,7 @@ export class TradingBot {
         const isActive = this.runtimeState.isActive;
         if (!isActive) {
           if (await this.hasActiveExposure()) {
-            await this.monitorOpenPositions(cycleCredentialsLoaded ? cycleCredentials : undefined);
+            await this.monitorOpenPositions(cycleCredentialLoader.peek() ?? undefined);
           }
           return;
         }
@@ -11122,7 +11126,7 @@ export class TradingBot {
 
         const lastPositionCheckAt = (await this.state.storage.get('lastPositionCheckAt')) as number | undefined;
         if (!lastPositionCheckAt || Date.now() - lastPositionCheckAt > POSITION_CHECK_INTERVAL_MS) {
-          await this.monitorOpenPositions(cycleCredentialsLoaded ? cycleCredentials : undefined);
+          await this.monitorOpenPositions(cycleCredentialLoader.peek() ?? undefined);
           await this.state.storage.put('lastPositionCheckAt', Date.now());
         }
       });

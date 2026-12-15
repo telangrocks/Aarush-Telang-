@@ -93,7 +93,7 @@ binding = "AI"
 [[env.staging.d1_databases]]
 binding = "DB"
 database_name = "crypto_pulse_db_staging"
-database_id = "7c7de835-0df9-4eb5-96be-761573281196"
+database_id = "7ac1114e-0a10-4ae6-a96e-30788dc953f7"
 migrations_dir = "migrations"
 
 [env.staging.durable_objects]
@@ -115,6 +115,7 @@ crons = []
 
 [env.staging.vars]
 ENVIRONMENT = "demo"
+ENABLE_HOLDING_MANAGER = "true"
 SIGNAL_MANAGER_MODE = "SHADOW"
 STAGING_ISOLATION_MODE = "demo"
 TELEMETRY_SINK_MODE = "grafana"
