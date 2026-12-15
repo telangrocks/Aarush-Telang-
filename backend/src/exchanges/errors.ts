@@ -72,7 +72,7 @@ export const FRIENDLY_MESSAGES: Record<ExchangeErrorCode, ExchangeErrorInfo> = {
   INVALID_ENVIRONMENT: {
     code: "INVALID_ENVIRONMENT",
     friendlyMessage: "The specified exchange environment is missing or unsupported.",
-    hint: "Select a valid exchange environment ('demo' or 'mainnet') and try again.",
+    hint: "Select a valid exchange environment ('demo' or 'realnet') and try again.",
   },
   INVALID_API_KEY: {
     code: "INVALID_API_KEY",

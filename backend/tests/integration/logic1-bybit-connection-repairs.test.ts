@@ -138,7 +138,7 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
           })),
         };
 
-        const { state } = createMockDurableObjectState({
+        const { state, setAlarmSpy, deleteAlarmSpy } = createMockDurableObjectState({
           isActive: botInitiallyActive,
           userId: TEST_USER_ID,
         });
@@ -155,6 +155,7 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
         const primed = await (liveBot as any).getOrLoadExchangeCredentials(TEST_USER_ID);
         expect(primed?.apiKey).toBe('OLD_API_KEY_123456');
         expect((liveBot as any).cachedCredentials?.apiKey).toBe('OLD_API_KEY_123456');
+        const credentialLoaderSpy = vi.spyOn(liveBot as any, 'getOrLoadExchangeCredentials');
 
         const botFetchRequests: string[] = [];
         botEnv.TRADING_BOTS = {
@@ -215,11 +216,15 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
 
         // Verify DO in-memory cache was deterministically cleared
         expect((liveBot as any).cachedCredentials).toBeNull();
+        expect(credentialLoaderSpy).not.toHaveBeenCalled();
+        expect(deleteAlarmSpy).toHaveBeenCalled();
+        expect(setAlarmSpy).not.toHaveBeenCalled();
 
         // Verify subsequent DO credential load reads the newly persisted credentials from D1
         const reloaded = await (liveBot as any).getOrLoadExchangeCredentials(TEST_USER_ID);
         expect(reloaded?.apiKey).toBe('NEW_API_KEY_789012');
         expect(reloaded?.secret).toBe('NEW_API_SEC_789012');
+        expect(credentialLoaderSpy).toHaveBeenCalledTimes(1);
       }
     });
 
@@ -597,13 +602,12 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
       const encKey = await encrypt('KEY_123456', TEST_ENC_KEY);
       const encSec = await encrypt('SEC_123456', TEST_ENC_KEY);
 
-      const expectedRestBaseByEnv: Record<'demo' | 'testnet' | 'mainnet', string> = {
+      const expectedRestBaseByEnv: Record<'demo' | 'realnet', string> = {
         demo: 'https://api-demo.bybit.com',
-        testnet: 'https://api-testnet.bybit.com',
-        mainnet: 'https://api.bybit.com',
+        realnet: 'https://api.bybit.com',
       };
 
-      for (const envMode of ['demo', 'testnet', 'mainnet'] as const) {
+      for (const envMode of ['demo', 'realnet'] as const) {
         const probeAdapter = new BybitAdapter();
         await probeAdapter.connect({
           apiKey: 'KEY_123456',
@@ -763,6 +767,23 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
             approvedSymbols: ['BTC/USDT'],
             expiresAt: Date.now() + 300_000,
           },
+          activeSessionAuthorization: {
+            state: 'ACTIVE_SESSION_AUTHORIZED',
+            approvalGeneration: 1,
+            alarmGeneration: 1,
+            userId: TEST_USER_ID,
+            budgetUsdt: 10,
+            approvedSymbols: ['BTC/USDT'],
+            monitoredSymbols: ['BTC/USDT'],
+            exchangeName: 'bybit',
+            environment: 'demo',
+            accountFingerprint: 'bybit:demo',
+            orderType: 'ALL',
+            approvedAt: Date.now(),
+            activatedAt: Date.now(),
+            authorizedAt: Date.now(),
+            symbolMetadataSnapshot: {},
+          },
           alerts: [
             {
               id: 'alert-env-test',
@@ -887,7 +908,7 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
             exchangeName: 'bybit',
             apiKey: 'WITHDRAW_KEY_123',
             apiSecret: 'WITHDRAW_SEC_123',
-            environment: 'mainnet',
+            environment: 'realnet',
           }),
         },
         mockEnv
@@ -908,7 +929,7 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
             exchangeName: 'bybit',
             apiKey: 'WITHDRAW_KEY_123',
             apiSecret: 'WITHDRAW_SEC_123',
-            environment: 'mainnet',
+            environment: 'realnet',
           }),
         },
         mockEnv
@@ -997,3 +1018,4 @@ describe('Logic 1 — Bybit Connection Four-Finding Final Repair Suite', () => {
     });
   });
 });
+

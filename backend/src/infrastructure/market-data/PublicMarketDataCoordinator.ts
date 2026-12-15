@@ -13,7 +13,20 @@ import { CandleValidator } from '../exchange/CandleValidator';
 import { StructuredLogger } from '../telemetry/Telemetry';
 import { RetryPolicy } from '../orchestrator/RetryPolicy';
 import { SymbolResolver } from '../../utils/SymbolResolver';
-import { checkStagingExchangeEnvironment, validateStagingIsolationEnv } from '../monitoring/PipelineTelemetry';
+import {
+  TelemetrySelfDiagnosticTracker,
+  checkStagingExchangeEnvironment,
+  createEmptyProducerDeliveryStats,
+  createScopedTelemetryEmitter,
+  emitBackendErrorSpan,
+  flushTelemetry,
+  flushTelemetryBounded,
+  mergeProducerDeliveryStats,
+  resolveRequestTraceId,
+  runWithTelemetryContext,
+  validateStagingIsolationEnv,
+} from '../monitoring/PipelineTelemetry';
+import type { ProducerDeliveryStats, TelemetryEmitter } from '../../../../shared/monitoring';
 
 function tryNormalizeTickerCacheKey(symbol: string): string | null {
   try {
@@ -81,7 +94,13 @@ export function findTickerBySymbol(
  */
 export class PublicMarketDataCoordinator {
   private readonly logger = new StructuredLogger();
-  private readonly scheduler = new ExchangeRequestScheduler(new InMemorySchedulerStorage());
+  private readonly schedulerStorage = new InMemorySchedulerStorage();
+  private readonly scheduler = new ExchangeRequestScheduler(this.schedulerStorage);
+  // Dedicated public batch pacing for POST /klines-batch (25ms spacing <= 40 req/s, well under Bybit's
+  // 600 req / 5s public REST limit), sharing the exact same 105 req / 60s sliding-window storage as /klines.
+  private readonly batchScheduler = new ExchangeRequestScheduler(this.schedulerStorage, {
+    p3MinPacingMs: 25,
+  });
   private readonly coalescer = new SingleFlightCoalescer<any>();
   private readonly retryPolicy = new RetryPolicy();
   private readonly candleStore: MultiTimeframeCandleStore;
@@ -97,9 +116,30 @@ export class PublicMarketDataCoordinator {
   private readonly OPPORTUNITY_TTL_MS = 30 * 1000; // 30 seconds
 
   private exchangeName: ExchangeName = 'bybit';
-  private environment: ExchangeEnvironment = 'mainnet';
+  private environment: ExchangeEnvironment = 'realnet';
   private region: ExchangeRegion = 'india';
   private adapterPromise: Promise<any> | null = null;
+  private doTelemetryStats: ProducerDeliveryStats = createEmptyProducerDeliveryStats();
+  private selfDiagnosticTracker = new TelemetrySelfDiagnosticTracker('public-market-coordinator');
+
+  private getSafeDoWaitUntil(): ((p: Promise<unknown>) => void) | undefined {
+    try {
+      if (this.state && typeof this.state.waitUntil === 'function') {
+        return (p: Promise<unknown>) => this.state.waitUntil(p);
+      }
+    } catch {}
+    return undefined;
+  }
+
+  private createExecutionEmitter(): TelemetryEmitter {
+    return createScopedTelemetryEmitter('public-market-coordinator', this.env, {
+      selfDiagnosticTracker: this.selfDiagnosticTracker,
+      includeSelfDiagnostic: true,
+      onFlushComplete: (delta) => {
+        mergeProducerDeliveryStats(this.doTelemetryStats, delta);
+      },
+    });
+  }
 
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {
     const stagingCfg = validateStagingIsolationEnv(env);
@@ -136,130 +176,245 @@ export class PublicMarketDataCoordinator {
   }
 
   public async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname;
+    const fetchEmitter = this.createExecutionEmitter();
+    const waitUntil = this.getSafeDoWaitUntil();
+    const traceId = resolveRequestTraceId(request.headers);
+    const botId = this.state?.id?.toString?.();
+    let fatalFetchError = false;
+    let path = 'unknown';
 
-    // Optional environment overrides via headers or query params (fail-closed if explicitly provided and invalid)
-    const hasEnvQuery = url.searchParams.has('environment');
-    const hasEnvHeader = request.headers.has('x-exchange-environment');
-    if (hasEnvQuery || hasEnvHeader) {
-      const envParam = hasEnvQuery ? url.searchParams.get('environment') : request.headers.get('x-exchange-environment');
-      const stagingEnvCheck = checkStagingExchangeEnvironment(this.env, envParam);
-      if (!stagingEnvCheck.allowed) {
-        return Response.json(
-          {
-            success: false,
-            code: stagingEnvCheck.code,
-            error: stagingEnvCheck.error,
-          },
-          { status: stagingEnvCheck.status }
-        );
-      }
-      const normEnv = normalizeEnvironment(envParam);
-      if (!normEnv) {
-        return Response.json(
-          {
-            success: false,
-            code: 'INVALID_ENVIRONMENT',
-            error: `Invalid or unsupported exchange environment: '${String(envParam ?? '')}'.`,
-          },
-          { status: 400 }
-        );
-      }
-      if (this.environment !== normEnv) {
-        this.environment = normEnv;
-        this.adapterPromise = null;
-      }
-    } else {
-      const activeStagingCheck = checkStagingExchangeEnvironment(this.env, this.environment);
-      if (!activeStagingCheck.allowed) {
-        return Response.json(
-          {
-            success: false,
-            code: activeStagingCheck.code,
-            error: activeStagingCheck.error,
-          },
-          { status: activeStagingCheck.status }
-        );
-      }
-    }
-    const regionParam = url.searchParams.get('region') || request.headers.get('x-exchange-region');
-    if (regionParam) {
-      this.region = resolveCanonicalRoutingRegion(regionParam);
-    }
+    return runWithTelemetryContext(
+      {
+        journey: 'SYSTEM',
+        environment: this.environment,
+        botId,
+        traceId,
+        emitter: fetchEmitter,
+        waitUntil,
+      },
+      async () => {
+        try {
+          const url = new URL(request.url);
+          path = url.pathname;
 
-    try {
-      switch (path) {
-        case '/markets': {
-          const markets = await this.getMarkets();
-          return Response.json(markets);
-        }
-
-        case '/tickers': {
-          const tickers = await this.getTickers();
-          return Response.json(tickers);
-        }
-
-        case '/ticker': {
-          const symbol = url.searchParams.get('symbol');
-          if (!symbol) {
-            return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
+          // Optional environment overrides via headers or query params (fail-closed if explicitly provided and invalid)
+          const hasEnvQuery = url.searchParams.has('environment');
+          const hasEnvHeader = request.headers.has('x-exchange-environment');
+          if (hasEnvQuery || hasEnvHeader) {
+            const envParam = hasEnvQuery ? url.searchParams.get('environment') : request.headers.get('x-exchange-environment');
+            const stagingEnvCheck = checkStagingExchangeEnvironment(this.env, envParam);
+            if (!stagingEnvCheck.allowed) {
+              return Response.json(
+                {
+                  success: false,
+                  code: stagingEnvCheck.code,
+                  error: stagingEnvCheck.error,
+                },
+                { status: stagingEnvCheck.status }
+              );
+            }
+            const normEnv = normalizeEnvironment(envParam);
+            if (!normEnv) {
+              return Response.json(
+                {
+                  success: false,
+                  code: 'INVALID_ENVIRONMENT',
+                  error: `Invalid or unsupported exchange environment: '${String(envParam ?? '')}'.`,
+                },
+                { status: 400 }
+              );
+            }
+            if (this.environment !== normEnv) {
+              this.environment = normEnv;
+              this.adapterPromise = null;
+            }
+          } else {
+            const activeStagingCheck = checkStagingExchangeEnvironment(this.env, this.environment);
+            if (!activeStagingCheck.allowed) {
+              return Response.json(
+                {
+                  success: false,
+                  code: activeStagingCheck.code,
+                  error: activeStagingCheck.error,
+                },
+                { status: activeStagingCheck.status }
+              );
+            }
           }
-          const ticker = await this.getSingleTicker(symbol);
-          if (!ticker) {
-            return Response.json({ error: `Ticker for ${symbol} not found` }, { status: 404 });
+          const regionParam = url.searchParams.get('region') || request.headers.get('x-exchange-region');
+          if (regionParam) {
+            this.region = resolveCanonicalRoutingRegion(regionParam);
           }
-          return Response.json(ticker);
-        }
 
-        case '/klines': {
-          const symbol = url.searchParams.get('symbol');
-          const interval = url.searchParams.get('interval') || url.searchParams.get('timeframe') || '5m';
-          const limitStr = url.searchParams.get('limit') || '100';
-          const limit = Math.min(parseInt(limitStr, 10) || 100, 205);
-
-          if (!symbol) {
-            return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
-          }
-          const klines = await this.getKlines(symbol, interval, limit);
-          return Response.json(klines);
-        }
-
-        case '/opportunities': {
-          const opportunities = await this.getOpportunities();
-          return Response.json(opportunities);
-        }
-
-        case '/stats': {
-          const nowMs = Date.now();
-          return Response.json({
-            exchangeName: this.exchangeName,
-            environment: this.environment,
-            region: this.region,
-            marketsCached: this.cachedMarkets !== null,
-            tickersCached: this.cachedTickers !== null,
-            klineCacheSize: this.klineCache.size(),
-            candleStoreSize: this.candleStore.size(),
-            opportunitiesCached: this.cachedOpportunities !== null,
-            coalescerStats: this.coalescer.getStats(),
-            monitoringMetrics: {
-              lastMarketsFetchedAtMs: this.cachedMarkets?.timestamp ?? null,
-              lastTickersFetchedAtMs: this.cachedTickers?.timestamp ?? null,
-              marketsAgeMs: this.cachedMarkets ? nowMs - this.cachedMarkets.timestamp : null,
-              tickersAgeMs: this.cachedTickers ? nowMs - this.cachedTickers.timestamp : null,
-              marketsCount: this.cachedMarkets?.data?.length ?? 0,
-              tickersCount: this.cachedTickers?.data?.length ?? 0,
+          return await runWithTelemetryContext(
+            {
+              environment: this.environment,
             },
-          });
-        }
+            async () => {
+              switch (path) {
+                case '/markets': {
+                  const markets = await this.getMarkets();
+                  return Response.json(markets);
+                }
 
-        default:
-          return new Response('Not Found', { status: 404 });
+                case '/tickers': {
+                  const tickers = await this.getTickers();
+                  return Response.json(tickers);
+                }
+
+                case '/ticker': {
+                  const symbol = url.searchParams.get('symbol');
+                  if (!symbol) {
+                    return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
+                  }
+                  const ticker = await this.getSingleTicker(symbol);
+                  if (!ticker) {
+                    return Response.json({ error: `Ticker for ${symbol} not found` }, { status: 404 });
+                  }
+                  return Response.json(ticker);
+                }
+
+                case '/klines': {
+                  const symbol = url.searchParams.get('symbol');
+                  const interval = url.searchParams.get('interval') || url.searchParams.get('timeframe') || '5m';
+                  const limitStr = url.searchParams.get('limit') || '100';
+                  const limit = Math.min(parseInt(limitStr, 10) || 100, 205);
+
+                  if (!symbol) {
+                    return Response.json({ error: 'symbol query parameter required' }, { status: 400 });
+                  }
+                  const klines = await this.getKlines(symbol, interval, limit);
+                  return Response.json(klines);
+                }
+
+                case '/klines-batch': {
+                  if (request.method !== 'POST') {
+                    return Response.json({ error: 'POST method required for /klines-batch' }, { status: 405 });
+                  }
+                  const body = (await request.json().catch(() => null)) as {
+                    items?: Array<{ symbol?: string; interval?: string; limit?: number; minRequired?: number }>;
+                  } | null;
+                  if (!body || !Array.isArray(body.items)) {
+                    return Response.json({ error: 'items array required in request body' }, { status: 400 });
+                  }
+                  if (body.items.length > 32) {
+                    return Response.json({ error: 'Batch size exceeds maximum allowed items (32)' }, { status: 400 });
+                  }
+
+                  const ALLOWED_BATCH_INTERVALS = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '4h']);
+                  const results: Record<string, { ok: boolean; data?: any[]; error?: string }> = {};
+                  const dedupedItems = new Map<string, { sym: string; tf: string; lim: number; minReq: number }>();
+
+                  for (const rawItem of body.items) {
+                    const sym = typeof rawItem?.symbol === 'string' ? rawItem.symbol.trim() : '';
+                    const tf = typeof rawItem?.interval === 'string' && rawItem.interval.trim() ? rawItem.interval.trim() : '5m';
+                    const lim = Math.min(Math.max(Number(rawItem?.limit) || 100, 1), 205);
+                    const minReq = Math.max(Number(rawItem?.minRequired) || 1, 1);
+                    const itemKey = `${sym}:${tf}`;
+                    if (!sym) {
+                      results[itemKey] = { ok: false, error: 'Missing symbol' };
+                      continue;
+                    }
+                    if (!ALLOWED_BATCH_INTERVALS.has(tf)) {
+                      results[itemKey] = {
+                        ok: false,
+                        error: `Unsupported timeframe '${tf}'. Allowed: 1m, 3m, 5m, 15m, 30m, 1h, 4h.`,
+                      };
+                      continue;
+                    }
+                    const existing = dedupedItems.get(itemKey);
+                    if (existing) {
+                      existing.lim = Math.max(existing.lim, lim);
+                      existing.minReq = Math.max(existing.minReq, minReq);
+                    } else {
+                      dedupedItems.set(itemKey, { sym, tf, lim, minReq });
+                    }
+                  }
+
+                  await Promise.allSettled(
+                    Array.from(dedupedItems.entries()).map(async ([itemKey, { sym, tf, lim, minReq }]) => {
+                      try {
+                        const klines = await this.getKlines(sym, tf, lim, true);
+                        if (!Array.isArray(klines) || klines.length < minReq) {
+                          results[itemKey] = {
+                            ok: false,
+                            error: `Incomplete kline data for ${sym} (${tf}): received ${Array.isArray(klines) ? klines.length : 0} bars (minRequired=${minReq})`,
+                          };
+                          return;
+                        }
+                        results[itemKey] = { ok: true, data: klines };
+                      } catch (itemErr: any) {
+                        results[itemKey] = {
+                          ok: false,
+                          error: itemErr?.message || String(itemErr),
+                        };
+                      }
+                    })
+                  );
+
+                  return Response.json({ results });
+                }
+
+                case '/opportunities': {
+                  const opportunities = await this.getOpportunities();
+                  return Response.json(opportunities);
+                }
+
+                case '/stats': {
+                  const nowMs = Date.now();
+                  return Response.json({
+                    exchangeName: this.exchangeName,
+                    environment: this.environment,
+                    region: this.region,
+                    marketsCached: this.cachedMarkets !== null,
+                    tickersCached: this.cachedTickers !== null,
+                    klineCacheSize: this.klineCache.size(),
+                    candleStoreSize: this.candleStore.size(),
+                    opportunitiesCached: this.cachedOpportunities !== null,
+                    coalescerStats: this.coalescer.getStats(),
+                    pipelineEmitterStats: { ...this.doTelemetryStats },
+                    monitoringMetrics: {
+                      lastMarketsFetchedAtMs: this.cachedMarkets?.timestamp ?? null,
+                      lastTickersFetchedAtMs: this.cachedTickers?.timestamp ?? null,
+                      marketsAgeMs: this.cachedMarkets ? nowMs - this.cachedMarkets.timestamp : null,
+                      tickersAgeMs: this.cachedTickers ? nowMs - this.cachedTickers.timestamp : null,
+                      marketsCount: this.cachedMarkets?.data?.length ?? 0,
+                      tickersCount: this.cachedTickers?.data?.length ?? 0,
+                    },
+                  });
+                }
+
+                default:
+                  return new Response('Not Found', { status: 404 });
+              }
+            }
+          );
+        } catch (err: any) {
+          fatalFetchError = true;
+          this.logger.error(`[PublicMarketDataCoordinator] Error handling ${path}:`, err);
+          emitBackendErrorSpan(
+            err,
+            {
+              component: 'PublicMarketDataCoordinator',
+              sourceFile: 'backend/src/infrastructure/market-data/PublicMarketDataCoordinator.ts',
+              eventType: 'COORDINATOR_FETCH_ERROR',
+              stage: 1,
+              tier: 'TIER_1',
+              errorCategory: 'MARKET_DATA_COORDINATOR',
+              inputSummary: { path },
+            },
+            this.env
+          );
+          return Response.json({ error: err?.message || String(err) }, { status: 500 });
+        } finally {
+          if (fatalFetchError) {
+            await flushTelemetryBounded(1000, waitUntil, fetchEmitter);
+          } else {
+            flushTelemetry(waitUntil, fetchEmitter);
+          }
+        }
       }
-    } catch (err: any) {
-      this.logger.error(`[PublicMarketDataCoordinator] Error handling ${path}:`, err);
-      return Response.json({ error: err?.message || String(err) }, { status: 500 });
-    }
+    );
   }
 
   public async getMarkets(): Promise<any[]> {
@@ -304,7 +459,12 @@ export class PublicMarketDataCoordinator {
     return findTickerBySymbol(this.cachedTickers?.tickerMap, tickers, symbol);
   }
 
-  public async getKlines(symbol: string, timeframe: string, limit: number = 100): Promise<any[]> {
+  public async getKlines(
+    symbol: string,
+    timeframe: string,
+    limit: number = 100,
+    useBatchPacing: boolean = false
+  ): Promise<any[]> {
     const cacheKey = `${symbol}:${timeframe}`;
     const cachedSeries = this.klineCache.get(cacheKey);
 
@@ -318,7 +478,8 @@ export class PublicMarketDataCoordinator {
         return freshCheck.slice(-limit);
       }
 
-      const fullSeries = await this.scheduler.schedule(
+      const activeScheduler = useBatchPacing ? this.batchScheduler : this.scheduler;
+      const fullSeries = await activeScheduler.schedule(
         RequestPriority.P3_MARKET_DATA,
         () => this.fetchUpstreamKlines(symbol, timeframe, 205)
       );
@@ -355,9 +516,24 @@ export class PublicMarketDataCoordinator {
         return emptyResult;
       }
 
-      const adapter = await this.getAdapter();
-      const scanner = new MarketOpportunityScanner(adapter, DEFAULT_SCANNER_CONFIG, this.candleStore);
-      const result = await scanner.scan({ markets: boundedMarkets, tickers });
+      // Strict Budget-First Invariant: Coordinator public /opportunities has no user budget
+      // context, so it performs lightweight market/ticker discovery ONLY (0 historical candles).
+      const blockCandleFetch = () => {
+        throw new Error('Historical candle retrieval is forbidden in no-budget public overview mode.');
+      };
+      const lightweightProvider = {
+        fetchMarkets: () => Promise.resolve(boundedMarkets),
+        fetchTickers: () => Promise.resolve(tickers),
+        fetchCandles: blockCandleFetch,
+        fetchKlines: blockCandleFetch,
+        fetchKlinesBatch: blockCandleFetch,
+        getKlines: blockCandleFetch,
+        getKlinesBatch: blockCandleFetch,
+        getSnapshot: blockCandleFetch,
+        canBatch: () => false,
+      };
+      const scanner = new MarketOpportunityScanner(lightweightProvider as any, DEFAULT_SCANNER_CONFIG);
+      const result = await scanner.scan({ markets: boundedMarkets, tickers, lightweightOnly: true });
 
       if (
         result &&

@@ -1241,5 +1241,462 @@ describe("Normalized-Ticker Single-Active-or-Unresolved-Trade-Lifecycle Invarian
     // Concurrency invariant proven: exactly one order executed on exchange, zero duplicate exposure
     expect(mockAdapterInstance.createOrder).toHaveBeenCalledTimes(1);
   });
+
+  it("Test 13 (BUG-03 & BUG-06): Early coin-wide break propagates gate to remaining strategies so zero cards remain stuck in THRESHOLD_MET and marketRegime is attached", async () => {
+    const bot = new TradingBot(mockState, mockEnv);
+    const activeAlert = {
+      id: "alert-existing-river-001",
+      symbol: "BTC/USDT",
+      strategy: "Momentum_NEW",
+      side: "BUY",
+      status: "pending",
+      timeframe: "5m",
+      generation: 1,
+      approvalGeneration: 1,
+      entryPrice: 50000,
+      stopLoss: 48000,
+      takeProfit: 53000,
+      timestamp: new Date().toISOString(),
+    };
+
+    mockStorage.set("isActive", true);
+    mockStorage.set("userId", "user-dup-test");
+    mockStorage.set("strategy", "scalper-v2");
+    mockStorage.set("coinId", "BTC/USDT");
+    mockStorage.set("monitoredSymbols", ["BTC/USDT"]);
+    mockStorage.set("positionSize", 100);
+    mockStorage.set("lock:alarmGeneration", 1);
+    mockStorage.set("alerts", [activeAlert]);
+    mockStorage.set("activePositions", []);
+
+    // Both Momentum (priority 2) and Breakout (priority 3) emit valid signals on the same cycle
+    mockExecuteCycle.mockResolvedValue([
+      {
+        strategyId: "Momentum",
+        timestamp: Date.now(),
+        confidenceScore: 80,
+        hasSignal: true,
+        metadata: {
+          targetTimeframe: "5m",
+          strategyConfig: { signalRules: { minConfidenceScore: 70 } },
+          confidenceScore: { timeframes: { "5m": { score: 80, longScore: 80, shortScore: 20 } } },
+          signal: {
+            type: "BUY",
+            timeframe: "5m",
+            signalPrice: 50000,
+            stopLoss: 49000,
+            takeProfit: 52000,
+            riskAssessment: { riskClassification: "MEDIUM", stopLossDistance: 1000, takeProfitDistance: 2000 },
+          },
+        },
+      },
+      {
+        strategyId: "Breakout",
+        timestamp: Date.now(),
+        confidenceScore: 70,
+        hasSignal: true,
+        metadata: {
+          targetTimeframe: "5m",
+          strategyConfig: { signalRules: { minConfidenceScore: 70 } },
+          confidenceScore: { timeframes: { "5m": { score: 70, longScore: 70, shortScore: 25 } } },
+          signal: {
+            type: "BUY",
+            timeframe: "5m",
+            signalPrice: 50000,
+            stopLoss: 49000,
+            takeProfit: 52000,
+            riskAssessment: { riskClassification: "MEDIUM", stopLossDistance: 1000, takeProfitDistance: 2000 },
+          },
+        },
+      },
+    ]);
+
+    await bot.alarm();
+
+    const newAnalysis = mockStorage.get("newAnalysis") as any;
+    expect(newAnalysis).toBeDefined();
+    expect(newAnalysis.marketAnalysis?.marketRegime).toBeDefined();
+    expect(["TRENDING", "RANGING", "VOLATILE"]).toContain(newAnalysis.marketAnalysis.marketRegime.regime);
+
+    const strategies = newAnalysis.strategyAnalyses as any[];
+    expect(strategies.some((s) => s.qualificationStatus === "THRESHOLD_MET")).toBe(false);
+
+    const momentum = strategies.find((s) => s.strategyId === "Momentum");
+    const breakout = strategies.find((s) => s.strategyId === "Breakout");
+    expect(momentum.qualificationStatus).toBe("BLOCKED_BY_EXISTING_GATE");
+    expect(momentum.suppressionReason).toBe("SAME_TIMEFRAME_ACTIVE_ALERT");
+    expect(breakout.qualificationStatus).toBe("BLOCKED_BY_EXISTING_GATE");
+    expect(breakout.suppressionReason).toBe("SAME_TIMEFRAME_ACTIVE_ALERT");
+    expect(breakout.timeframe).toBe("5m");
+  });
+
+  it("Test 14 (BUG-01 E2E): Complete lifecycle pending -> acknowledged -> executed -> late ack ignored -> ACTIVE_POSITION blocks -> close -> ticker eligible again", async () => {
+    const bot = new TradingBot(mockState, mockEnv);
+
+    // Track D1 trade_positions & audit_log batch writes cleanly in local test store
+    const d1Positions = new Map<string, any>();
+    mockDb.batch = vi.fn().mockImplementation(async (stmts: any[]) =>
+      stmts.map(() => ({ success: true, meta: { changes: 1 } }))
+    );
+
+    mockStorage.set("isActive", true);
+    mockStorage.set("userId", "user-dup-test");
+    mockStorage.set("strategy", "scalper-v2");
+    mockStorage.set("coinId", "BTC/USDT");
+    mockStorage.set("monitoredSymbols", ["BTC/USDT"]);
+    mockStorage.set("positionSize", 100);
+    mockStorage.set("lock:alarmGeneration", 1);
+    mockStorage.set("alerts", []);
+    mockStorage.set("activePositions", []);
+
+    const makeSignalEval = (price = 50000, ts = Date.now()) => [
+      {
+        strategyId: "ScalperV2",
+        timestamp: ts,
+        confidenceScore: 86,
+        hasSignal: true,
+        metadata: {
+          targetTimeframe: "5m",
+          strategyConfig: { signalRules: { minConfidenceScore: 75 } },
+          confidenceScore: { timeframes: { "5m": { score: 86, longScore: 86, shortScore: 14 } } },
+          signal: {
+            type: "BUY",
+            signalPrice: price,
+            stopLoss: price - 500,
+            takeProfit: price + 1000,
+            timeframe: "5m",
+            riskAssessment: { riskClassification: "MEDIUM", stopLossDistance: 500, takeProfitDistance: 1000 },
+          },
+        },
+      },
+    ];
+
+    // Ensure created order & open exchange position carry verified SL/TP protection so reconciliation keeps it OPEN
+    mockAdapterInstance.createOrder = vi.fn().mockResolvedValue({
+      id: "ord-mock-123",
+      status: "closed",
+      filled: new BigNumber(0.002),
+      amount: new BigNumber(0.002),
+      average: new BigNumber(50000.0),
+      price: new BigNumber(50000.0),
+      stopLoss: 49500,
+      takeProfit: 51000,
+    });
+    mockAdapterInstance.fetchOrder = vi.fn().mockResolvedValue({
+      id: "ord-mock-123",
+      status: "closed",
+      filled: new BigNumber(0.002),
+      amount: new BigNumber(0.002),
+      average: new BigNumber(50000.0),
+      price: new BigNumber(50000.0),
+      stopLoss: 49500,
+      takeProfit: 51000,
+    });
+    mockAdapterInstance.fetchPositions = vi.fn().mockImplementation(async (_cat: any, sym: string, zero: any) =>
+      sym && zero
+        ? [{ symbol: sym, positionIdx: 0, size: new BigNumber(0), stopLoss: 0, takeProfit: 0 }]
+        : [{ symbol: "BTCUSDT", side: "Buy", size: new BigNumber(0.002), positionIdx: 0, stopLoss: 49500, takeProfit: 51000 }]
+    );
+
+    // Step 1: Initial alarm() emits a pending alert
+    mockExecuteCycle.mockResolvedValue(makeSignalEval(50000, Date.now()));
+    await (bot as any).ensureInitialized();
+    await bot.alarm();
+
+    const alertsAfterCycle1 = mockStorage.get("alerts") as any[];
+    expect(alertsAfterCycle1.length).toBe(1);
+    const alertId = alertsAfterCycle1[0].id;
+    expect(alertsAfterCycle1[0].status).toBe("pending");
+
+    // Step 2: Client acknowledges alert -> pending transitions cleanly to acknowledged
+    const ackRes1 = await bot.fetch(
+      new Request("http://bot/acknowledge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alertId }),
+      })
+    );
+    expect(ackRes1.status).toBe(200);
+    const ackBody1 = await ackRes1.json<any>();
+    expect(ackBody1.success).toBe(true);
+    expect(ackBody1.status).toBe("acknowledged");
+    expect((mockStorage.get("alerts") as any[])[0].status).toBe("acknowledged");
+
+    // Step 3: User executes trade -> Fence B (submitted) -> exchange fill -> executed + open position
+    const execRes = await bot.fetch(
+      new Request("http://bot/execute-trade", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alertId }),
+      })
+    );
+    expect(execRes.status).toBe(200);
+    expect(mockAdapterInstance.createOrder).toHaveBeenCalledTimes(1);
+
+    const postExecAlert = (mockStorage.get("alerts") as any[]).find((a) => a.id === alertId);
+    expect(postExecAlert.status).toBe("executed");
+    const openPositionsAfterExec = (mockStorage.get("activePositions") || []) as any[];
+    expect(openPositionsAfterExec.length).toBe(1);
+    const openPos = openPositionsAfterExec[0];
+    d1Positions.set(openPos.id, { ...openPos, user_id: "user-dup-test" });
+
+    // Step 4: Delayed /acknowledge call arrives AFTER execution -> MUST be ignored without regressing status
+    const lateAckRes = await bot.fetch(
+      new Request("http://bot/acknowledge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alertId }),
+      })
+    );
+    expect(lateAckRes.status).toBe(200);
+    const lateAckBody = await lateAckRes.json<any>();
+    expect(lateAckBody.ignored).toBe(true);
+    expect(lateAckBody.status).toBe("executed");
+    expect((mockStorage.get("alerts") as any[]).find((a) => a.id === alertId).status).toBe("executed");
+
+    // Step 5: Subsequent alarm while position is OPEN -> blocked by ACTIVE_POSITION (NOT SAME_TIMEFRAME_ACTIVE_ALERT)
+    mockAdapterInstance.fetchPositions = vi.fn().mockResolvedValue([
+      { symbol: "BTCUSDT", side: "Buy", size: new BigNumber(0.002), positionIdx: 0, stopLoss: 49500, takeProfit: 51000 },
+    ]);
+    mockExecuteCycle.mockResolvedValue(makeSignalEval(50010, Date.now()));
+    await bot.alarm();
+
+    expect((mockStorage.get("alerts") as any[]).length).toBe(1);
+    const analysisWhileOpen = mockStorage.get("newAnalysis") as any;
+    const scalperWhileOpen = analysisWhileOpen.strategyAnalyses.find((s: any) => s.strategyId === "ScalperV2");
+    expect(scalperWhileOpen.qualificationStatus).toBe("BLOCKED_BY_EXISTING_GATE");
+    expect(scalperWhileOpen.suppressionReason).toBe("ACTIVE_POSITION");
+
+    // Step 6: Exchange closes position -> reconcileAndFinalizePositionClosure closes position atomically
+    mockAdapterInstance.fetchPositions = vi.fn().mockResolvedValue([]);
+    mockAdapterInstance.fetchClosedPnl = vi.fn().mockResolvedValue([
+      {
+        orderId: "ord-mock-123",
+        symbol: "BTCUSDT",
+        closedSize: 0.002,
+        closedPnl: 1.5,
+        avgEntryPrice: 50000,
+        avgExitPrice: 50750,
+        updatedTime: Date.now() + 1000,
+      },
+    ]);
+    const closeOutcome = await (bot as any).reconcileAndFinalizePositionClosure(
+      mockAdapterInstance,
+      "user-dup-test",
+      d1Positions.get(openPos.id),
+      true
+    );
+    expect(closeOutcome.closed).toBe(true);
+    expect(mockDb.batch).toHaveBeenCalledTimes(1);
+    // Synchronize DO storage & runtime cache as monitorOpenPositions / close-handler does
+    mockStorage.set("activePositions", []);
+    (bot as any).runtimeState.activePositions = [];
+    // Clear per-candle gate rejection cache as next candle begins so ticker eligibility re-opens cleanly
+    mockStorage.delete("strategyGateRejections");
+    ((bot as any).runtimeState.strategyGateRejections as any) = undefined;
+
+    // Step 7: Next alarm() finds BTC/USDT eligible again and issues a brand-new pending alert
+    mockExecuteCycle.mockResolvedValue(makeSignalEval(50200, Date.now() + 310_000));
+    await bot.alarm();
+
+    const finalAlerts = mockStorage.get("alerts") as any[];
+    expect(finalAlerts.length).toBe(2);
+    expect(finalAlerts[1].id).not.toBe(alertId);
+    expect(finalAlerts[1].status).toBe("pending");
+    expect(finalAlerts[1].symbol).toBe("BTC/USDT");
+  });
+
+  it("Test 15 (BUG-02 & BUG-03 & BUG-04): Active alarm snapshots isolate MeanReversion score, classify strategy suppressions, and preserve REGIME_PROHIBITED across same-candle Cycle 2", async () => {
+    const bot = new TradingBot(mockState, mockEnv);
+
+    mockStorage.set("isActive", true);
+    mockStorage.set("userId", "user-dup-test");
+    mockStorage.set("strategy", "scalper-v2");
+    mockStorage.set("coinId", "BTC/USDT");
+    mockStorage.set("monitoredSymbols", ["BTC/USDT"]);
+    mockStorage.set("positionSize", 100);
+    mockStorage.set("lock:alarmGeneration", 1);
+    mockStorage.set("alerts", []);
+    mockStorage.set("activePositions", []);
+
+    // Representative 5-strategy evaluation where MeanReversion has hasSignal=false + leaked sub-score 90
+    mockExecuteCycle.mockResolvedValue([
+      {
+        strategyId: "ScalperV2",
+        timestamp: Date.now(),
+        confidenceScore: 60,
+        hasSignal: false,
+        metadata: {
+          targetTimeframe: "5m",
+          reasoning: ["EMA trend not aligned on 5m"],
+          signal: null,
+          strategyConfig: { signalRules: { minConfidenceScore: 75 } },
+          confidenceScore: { timeframes: { "5m": { score: 60, longScore: 60, shortScore: 20 } } },
+        },
+      },
+      {
+        strategyId: "Momentum",
+        timestamp: Date.now(),
+        confidenceScore: 80,
+        hasSignal: false,
+        metadata: {
+          targetTimeframe: "15m",
+          reasoning: ["[15M CONTINUATION] Trend continuation suppressed: 15m BUY trigger already active on previous bar."],
+          signal: null,
+          strategyConfig: { signalRules: { minConfidenceScore: 70 } },
+          confidenceScore: { timeframes: { "15m": { score: 80, longScore: 80, shortScore: 20 } } },
+        },
+      },
+      {
+        strategyId: "Breakout",
+        timestamp: Date.now(),
+        confidenceScore: 55,
+        hasSignal: false,
+        metadata: {
+          targetTimeframe: "5m",
+          reasoning: ["No qualified breakout level on 5m."],
+          signal: null,
+          strategyConfig: { signalRules: { minConfidenceScore: 70 } },
+          confidenceScore: { timeframes: { "5m": { score: 55, longScore: 55, shortScore: 20 } } },
+        },
+      },
+      {
+        strategyId: "MeanReversion",
+        timestamp: Date.now(),
+        confidenceScore: 0,
+        hasSignal: false,
+        metadata: {
+          targetTimeframe: "5m",
+          reasoning: ["[5M TRIGGER] No valid 5m RSI reversal curl (prev RSI: 51.0, curr RSI: 52.5)."],
+          signal: null,
+          strategyConfig: { signalRules: { minConfidenceScore: 75 } },
+          confidenceScore: { timeframes: { "5m": { score: 90, longScore: 90, shortScore: 40 } } },
+        },
+      },
+      {
+        strategyId: "VWAP",
+        timestamp: Date.now(),
+        confidenceScore: 76,
+        hasSignal: false,
+        metadata: {
+          targetTimeframe: "5m",
+          reasoning: ["No definitive VWAP crossover"],
+          signal: null,
+          strategyConfig: { signalRules: { minConfidenceScore: 70 } },
+          confidenceScore: { timeframes: { "5m": { score: 76, longScore: 76, shortScore: 20 } } },
+        },
+      },
+    ]);
+
+    await (bot as any).ensureInitialized();
+    await bot.alarm();
+
+    const snap1 = mockStorage.get("newAnalysis") as any;
+    expect(snap1).toBeDefined();
+    expect(snap1.marketAnalysis?.marketRegime).toBeDefined();
+    expect(snap1.strategyAnalyses.some((s: any) => s.qualificationStatus === "THRESHOLD_MET")).toBe(false);
+
+    const mr1 = snap1.strategyAnalyses.find((s: any) => s.strategyId === "MeanReversion");
+    expect(mr1.confidenceScore).toBe(0);
+    expect(mr1.requiredScore).toBe(75);
+    expect(mr1.qualificationStatus).toBe("NO_DIRECTIONAL_SIGNAL");
+    expect(mr1.suppressionReason).toBe("NO_REVERSAL_TRIGGER");
+
+    const mom1 = snap1.strategyAnalyses.find((s: any) => s.strategyId === "Momentum");
+    expect(mom1.suppressionReason).toBe("CONTINUATION_SUPPRESSED");
+    expect(mom1.timeframe).toBe("15m");
+
+    const vwap1 = snap1.strategyAnalyses.find((s: any) => s.strategyId === "VWAP");
+    expect(vwap1.suppressionReason).toBe("NO_VWAP_CROSSOVER");
+
+    // Cycle #1 vs Cycle #2 stability: strong trending klines put 1h regime into TRENDING,
+    // causing MeanReversion SELL (score 78) to record REGIME_PROHIBITED in Cycle #1
+    // and retain REGIME_PROHIBITED + score 78 + signalType SELL on same-candle Cycle #2 (even if skipped/cached).
+    const hourMs = 3600_000;
+    const fixed5mStep = 300_000;
+    const aligned5mEnd = Math.floor(Date.now() / fixed5mStep) * fixed5mStep;
+    const fixedLast5mOpen = aligned5mEnd - fixed5mStep;
+    mockAdapterInstance.fetchKlines = vi.fn().mockImplementation((sym: string, tf: string) => {
+      const len = 60;
+      const step = tf === "1h" ? hourMs : fixed5mStep;
+      const anchorEnd = tf === "1h" ? Math.floor(aligned5mEnd / hourMs) * hourMs : aligned5mEnd;
+      return Promise.resolve(
+        Array.from({ length: len }, (_, i) => {
+          const openTime = anchorEnd - (len - i) * step;
+          const p = 50000 + i * 250; // smooth strong uptrend -> high ADX => TRENDING
+          return {
+            openTime,
+            timestamp: openTime,
+            closeTime: openTime + step,
+            open: p - 20,
+            high: p + 40,
+            low: p - 30,
+            close: p,
+            volume: 800,
+          };
+        })
+      );
+    });
+
+    const mrSignalCycle = [
+      {
+        strategyId: "MeanReversion",
+        timestamp: aligned5mEnd,
+        confidenceScore: 78,
+        hasSignal: true,
+        metadata: {
+          targetTimeframe: "5m",
+          reasoning: ["Mean Reversion SELL signal"],
+          strategyConfig: { signalRules: { minConfidenceScore: 75 } },
+          confidenceScore: { timeframes: { "5m": { score: 78, longScore: 30, shortScore: 78 } } },
+          signal: {
+            type: "SELL",
+            timeframe: "5m",
+            signalPrice: 50000,
+            stopLoss: 50600,
+            takeProfit: 49000,
+            riskAssessment: { riskClassification: "MEDIUM", stopLossDistance: 600, takeProfitDistance: 1000 },
+          },
+        },
+      },
+    ];
+
+    // Cycle #1
+    mockExecuteCycle.mockResolvedValue(mrSignalCycle);
+    await bot.alarm();
+    const afterRegimeCycle1 = mockStorage.get("newAnalysis") as any;
+    const mrRegime1 = afterRegimeCycle1.strategyAnalyses.find((s: any) => s.strategyId === "MeanReversion");
+    expect(mrRegime1.qualificationStatus).toBe("BLOCKED_BY_EXISTING_GATE");
+    expect(mrRegime1.suppressionReason).toBe("REGIME_PROHIBITED");
+    expect(mrRegime1.confidenceScore).toBe(78);
+    expect(mrRegime1.signalType).toBe("SELL");
+
+    // Cycle #2 (same 5m candle timestamp): verify MeanReversion isCandidateSuppressed (on 5th param telemetryContext) returns true
+    let cycle2Suppressed: boolean | null = null;
+    mockExecuteCycle.mockImplementation(async (_sym: string, _strat: any, _cfg: any, _bal: any, telemetryCtx: any) => {
+      cycle2Suppressed = typeof telemetryCtx?.isCandidateSuppressed === "function"
+        ? telemetryCtx.isCandidateSuppressed("MeanReversion", "5m", {
+            candles: { "5m": [{ openTime: fixedLast5mOpen, timestamp: fixedLast5mOpen }] },
+          })
+        : false;
+      return [
+        {
+          strategyId: "MeanReversion",
+          timestamp: aligned5mEnd,
+          confidenceScore: 0,
+          hasSignal: false,
+          metadata: { targetTimeframe: "5m", suppressedByGate: true, reasoning: ["Cached gate suppression"] },
+        },
+      ];
+    });
+    await bot.alarm();
+    expect(cycle2Suppressed).toBe(true);
+    const afterRegimeCycle2 = mockStorage.get("newAnalysis") as any;
+    const mrRegime2 = afterRegimeCycle2.strategyAnalyses.find((s: any) => s.strategyId === "MeanReversion");
+    expect(mrRegime2.qualificationStatus).toBe("BLOCKED_BY_EXISTING_GATE");
+    expect(mrRegime2.suppressionReason).toBe("REGIME_PROHIBITED");
+    expect(mrRegime2.confidenceScore).toBe(78);
+    expect(mrRegime2.signalType).toBe("SELL");
+  });
 });
 

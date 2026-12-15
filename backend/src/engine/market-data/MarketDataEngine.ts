@@ -3,7 +3,7 @@ import { MarketSnapshot } from './MarketSnapshot';
 import { Timeframe } from './Timeframe';
 import { CandleValidator } from '../../infrastructure/exchange/CandleValidator';
 import { StructuredLogger } from '../../infrastructure/telemetry/Telemetry';
-import { emitStageSpan } from '../../infrastructure/monitoring/PipelineTelemetry';
+import { emitStageSpan, emitBackendErrorSpan } from '../../infrastructure/monitoring/PipelineTelemetry';
 
 export interface MarketDataEngineOptions {
   minCandlesRequired?: number;
@@ -112,11 +112,29 @@ export class MarketDataEngine {
     ]);
 
     if (!tickerResult) {
-      throw new Error(`Failed to fetch market ticker for symbol: ${symbol}`);
+      const tickerErr = new Error(`Failed to fetch market ticker for symbol: ${symbol}`);
+      emitBackendErrorSpan({
+        error: tickerErr,
+        eventType: 'MARKET_DATA_ENGINE_TICKER_FAILED',
+        stage: 3,
+        component: 'MarketDataEngine',
+        sourceFile: 'backend/src/engine/market-data/MarketDataEngine.ts',
+        symbol,
+        errorCode: 'TICKER_FETCH_FAILED',
+      });
+      throw tickerErr;
     }
 
     const ticker = tickerResult;
-    const toNum = (v: any) => (v && typeof v.toNumber === 'function' ? v.toNumber() : typeof v === 'number' ? v : 0);
+    const toNum = (v: any) => {
+      if (v && typeof v.toNumber === 'function') return v.toNumber();
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string' && v.trim() !== '') {
+        const parsed = Number(v);
+        return Number.isFinite(parsed) ? parsed : 0;
+      }
+      return 0;
+    };
 
     const snapshot: MarketSnapshot = {
       symbol: ticker.symbol,
@@ -155,9 +173,19 @@ export class MarketDataEngine {
     }
 
     if (successCount === 0) {
-      throw new Error(
+      const allTfErr = new Error(
         `All timeframes failed for ${symbol}: ${lastError instanceof Error ? lastError.message : String(lastError)}`
       );
+      emitBackendErrorSpan({
+        error: allTfErr,
+        eventType: 'MARKET_DATA_ENGINE_ALL_TIMEFRAMES_FAILED',
+        stage: 3,
+        component: 'MarketDataEngine',
+        sourceFile: 'backend/src/engine/market-data/MarketDataEngine.ts',
+        symbol,
+        errorCode: 'ALL_TIMEFRAMES_FAILED',
+      });
+      throw allTfErr;
     }
 
     if (successCount < timeframes.length) {

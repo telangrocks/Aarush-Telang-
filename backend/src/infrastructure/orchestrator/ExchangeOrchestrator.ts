@@ -8,6 +8,7 @@ import { ValidationPipeline } from '../safety/ValidationPipeline';
 import { ValidationContext } from '../safety/ValidationContext';
 import { SafetyTelemetry } from '../safety/SafetyTelemetry';
 import { ExchangeErrorClassifier } from '../../exchanges/ExchangeErrorClassifier';
+import { emitBackendErrorSpan } from '../monitoring/PipelineTelemetry';
 
 export class ExchangeOrchestrator {
   // Fix EC-H1: Per-exchange isolated circuit breakers and rate limiters
@@ -76,12 +77,34 @@ export class ExchangeOrchestrator {
 
     // 1. Circuit Breaker Check
     if (!circuitBreaker.canExecute()) {
-      return fail(createDomainError('CIRCUIT_OPEN', `Circuit breaker is OPEN for exchange ${exchangeId}. Request fast-rejected.`));
+      const cbErr = createDomainError('CIRCUIT_OPEN', `Circuit breaker is OPEN for exchange ${exchangeId}. Request fast-rejected.`);
+      emitBackendErrorSpan({
+        error: cbErr,
+        eventType: 'EXCHANGE_ORCHESTRATOR_CIRCUIT_OPEN',
+        stage: 8,
+        component: 'ExchangeOrchestrator',
+        sourceFile: 'backend/src/infrastructure/orchestrator/ExchangeOrchestrator.ts',
+        exchange: exchangeId,
+        errorCode: 'CIRCUIT_OPEN',
+        extraDetails: { operationName },
+      });
+      return fail(cbErr);
     }
 
     // 2. Rate Limiter Check
     if (!rateLimiter.tryConsume(1)) {
-      return fail(createDomainError('RATE_LIMIT_EXCEEDED', `Rate limit exceeded for exchange ${exchangeId}.`));
+      const rlErr = createDomainError('RATE_LIMIT_EXCEEDED', `Rate limit exceeded for exchange ${exchangeId}.`);
+      emitBackendErrorSpan({
+        error: rlErr,
+        eventType: 'EXCHANGE_ORCHESTRATOR_RATE_LIMIT',
+        stage: 8,
+        component: 'ExchangeOrchestrator',
+        sourceFile: 'backend/src/infrastructure/orchestrator/ExchangeOrchestrator.ts',
+        exchange: exchangeId,
+        errorCode: 'RATE_LIMIT_EXCEEDED',
+        extraDetails: { operationName },
+      });
+      return fail(rlErr);
     }
 
     try {
@@ -106,6 +129,16 @@ export class ExchangeOrchestrator {
       MetricsCollector.increment(`orchestrator_error_${exchangeId}`, 1);
 
       const classified = ExchangeErrorClassifier.getInstance().classifyException(err, exchangeId);
+      emitBackendErrorSpan({
+        error: err,
+        eventType: 'EXCHANGE_ORCHESTRATOR_EXECUTION_ERROR',
+        stage: 8,
+        component: 'ExchangeOrchestrator',
+        sourceFile: 'backend/src/infrastructure/orchestrator/ExchangeOrchestrator.ts',
+        exchange: exchangeId,
+        errorCode: classified.code,
+        extraDetails: { operationName },
+      });
       return fail(createDomainError(classified.code as any, classified.friendlyMessage, { technicalDetail: classified.technicalDetail }));
     }
   }

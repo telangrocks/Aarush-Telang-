@@ -31,7 +31,7 @@ export class AuditLogger {
   public async logSecurityEvent(
     securityAction: SecurityAuditEventType,
     userId: string,
-    environment: string = 'mainnet',
+    environment: string = 'realnet',
     exchangeId?: string,
     details?: Record<string, unknown>
   ): Promise<SecurityAuditEvent> {

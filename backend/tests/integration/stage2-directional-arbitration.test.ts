@@ -211,9 +211,9 @@ describe('Stage 2 Directional & Multi-Timeframe Arbitration Suite', () => {
         volume24h: 1000,
         quoteVolume24h: 50000000,
         candles: {
-          '5m': generateCandles(60, 'DOWN'),
-          '1h': generateCandles(60, 'DOWN'),
-          '4h': generateCandles(60, 'DOWN'),
+          '5m': generateCandles(60, 'DOWN', 500),
+          '1h': generateCandles(60, 'DOWN', 500),
+          '4h': generateCandles(60, 'DOWN', 500),
         } as any,
         timestamp: Date.now(),
       };
@@ -600,6 +600,7 @@ describe('Stage 2 Directional & Multi-Timeframe Arbitration Suite', () => {
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
               exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key: 'test_key',
               exchange_api_secret_iv: 'bW9ja19pdk1vY2tJdk1vY2s=',
@@ -630,11 +631,28 @@ describe('Stage 2 Directional & Multi-Timeframe Arbitration Suite', () => {
         approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'testnet',
-        accountFingerprint: 'bybit:testnet',
+        environment: 'demo',
+        accountFingerprint: 'bybit:demo',
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'usr-stage2',
+        budgetUsdt: 100,
+        approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+        monitoredSymbols: ['BTC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:demo',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
       mockStorage.set('strategyConfig', {
@@ -646,7 +664,7 @@ describe('Stage 2 Directional & Multi-Timeframe Arbitration Suite', () => {
         apiKey: 'encrypted_key',
         secretKey: 'encrypted_secret',
         exchange: 'bybit',
-        environment: 'testnet',
+        environment: 'realnet',
         password: 'pass',
         region: 'US',
       });
@@ -772,3 +790,4 @@ describe('Stage 2 Directional & Multi-Timeframe Arbitration Suite', () => {
     });
   });
 });
+

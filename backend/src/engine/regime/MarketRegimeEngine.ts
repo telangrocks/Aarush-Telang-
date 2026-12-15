@@ -78,13 +78,22 @@ export class MarketRegimeEngine {
     const adx = this.calculateAdx(highs, lows, closes, 14);
     const emaSlope = this.calculateEmaSlope(closes, 20);
 
-    // Calculate long-term average ATR (50 candles) for expansion ratio
-    const longTermAtr = calculateAtr(
-      highs.slice(-50),
-      lows.slice(-50),
-      closes.slice(-50),
-      14
-    ) || currentAtr || 1;
+    // Calculate long-term baseline ATR over the most recent 50 candles (tail of ascending series)
+    const baselineWindowStart = Math.max(1, highs.length - 50);
+    let baselineTrSum = 0;
+    let baselineTrCount = 0;
+    for (let i = baselineWindowStart; i < highs.length; i++) {
+      const tr = Math.max(
+        highs[i] - lows[i],
+        Math.abs(highs[i] - closes[i - 1]),
+        Math.abs(lows[i] - closes[i - 1])
+      );
+      if (Number.isFinite(tr) && tr >= 0) {
+        baselineTrSum += tr;
+        baselineTrCount++;
+      }
+    }
+    const longTermAtr = (baselineTrCount > 0 ? baselineTrSum / baselineTrCount : 0) || currentAtr || 1;
 
     const atrExpansionRatio = currentAtr > 0 ? currentAtr / longTermAtr : 1.0;
 

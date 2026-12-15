@@ -22,7 +22,8 @@ function createBullishCandles(
   const candles: NormalizedCandle[] = [];
   for (let i = 0; i < count; i++) {
     const openTime = endTimestamp - (count - i) * tfMs;
-    const p = basePrice + i * 1.5;
+    const accel = i >= count - 5 ? Math.pow(i - (count - 5) + 1, 2) * 0.12 : 0;
+    const p = basePrice + i * 1.5 + accel;
     // Volatility expansion on recent bars:
     const spread = 2 + (i >= count - 4 ? (i - (count - 4) + 1) * 0.5 : 0);
     // Volume breakout surge on final bars (> 20% surge) with increasing trend:
@@ -50,7 +51,8 @@ function createBearishCandles(
   const candles: NormalizedCandle[] = [];
   for (let i = 0; i < count; i++) {
     const openTime = endTimestamp - (count - i) * tfMs;
-    const p = basePrice - i * 1.5;
+    const accel = i >= count - 5 ? Math.pow(i - (count - 5) + 1, 2) * 0.12 : 0;
+    const p = basePrice - i * 1.5 - accel;
     const spread = 2 + (i >= count - 4 ? (i - (count - 4) + 1) * 0.5 : 0);
     const vol = 1000 + i * 20 + (i === count - 1 ? 1500 : i === count - 2 ? 800 : 0);
     candles.push({
@@ -883,10 +885,10 @@ describe('ScalperV2Strategy — Multi-Timeframe (5m + 15m + 1h + 4h) Test Suite'
     });
 
     it('2. Strong bearish market -> SELL allowed across ScalperV2, MarketRegimeEngine, and DirectionalMtfArbitrator', () => {
-      const c5m = createBearishCandles(60, 200, '5m');
-      const c15m = createBearishCandles(60, 200, '15m');
-      const c1h = createBearishCandles(60, 200, '1h');
-      const c4h = createBearishCandles(60, 200, '4h');
+      const c5m = createBearishCandles(60, 500, '5m');
+      const c15m = createBearishCandles(60, 500, '15m');
+      const c1h = createBearishCandles(60, 500, '1h');
+      const c4h = createBearishCandles(60, 500, '4h');
       const snapshot = buildMtfSnapshot({ '5m': c5m, '15m': c15m, '1h': c1h, '4h': c4h });
 
       const context = new StrategyContext(snapshot, 10000).freeze();

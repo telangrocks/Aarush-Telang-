@@ -13,32 +13,32 @@ describe('Milestone 6 — Phase 3 Comprehensive Security Validation Test Suite',
     const manager = new SecretManager();
     
     // Register
-    const regRes = manager.registerCredential('user_alpha', 'binance', 'key_111', 'sec_enc_1', 'iv_1', 'mainnet');
+    const regRes = manager.registerCredential('user_alpha', 'binance', 'key_111', 'sec_enc_1', 'iv_1', 'realnet');
     expect(regRes.isSuccess).toBe(true);
     if (regRes.isSuccess) {
       expect(regRes.value.version).toBe(1);
     }
 
     // Rotate
-    const rotRes = manager.rotateCredential('user_alpha', 'binance', 'key_222', 'sec_enc_2', 'iv_2', 'mainnet');
+    const rotRes = manager.rotateCredential('user_alpha', 'binance', 'key_222', 'sec_enc_2', 'iv_2', 'realnet');
     expect(rotRes.isSuccess).toBe(true);
     if (rotRes.isSuccess) {
       expect(rotRes.value.version).toBe(2);
     }
 
     // Revoke
-    manager.revokeCredential('user_alpha', 'binance', 'mainnet');
-    const activeRes = manager.getActiveCredential('user_alpha', 'binance', 'mainnet');
+    manager.revokeCredential('user_alpha', 'binance', 'realnet');
+    const activeRes = manager.getActiveCredential('user_alpha', 'binance', 'realnet');
     expect(activeRes.isFailure).toBe(true);
   });
 
   it('Security Test 2: Permission Escalation Prevention', () => {
     const readOnlySet: ExchangePermissionSet = {
-      environment: 'mainnet',
+      environment: 'realnet',
       capabilities: new Set(['CAN_READ', 'CAN_STREAM']),
     };
 
-    const tradeAttempt = PermissionValidator.validatePermission(readOnlySet, 'CAN_TRADE', 'mainnet');
+    const tradeAttempt = PermissionValidator.validatePermission(readOnlySet, 'CAN_TRADE', 'realnet');
     expect(tradeAttempt.isFailure).toBe(true);
     if (tradeAttempt.isFailure) {
       expect(tradeAttempt.error.message).toContain("Missing required capability 'CAN_TRADE'");
@@ -47,11 +47,11 @@ describe('Milestone 6 — Phase 3 Comprehensive Security Validation Test Suite',
 
   it('Security Test 3: Environment Isolation & Leakage Prevention', () => {
     const testnetSet: ExchangePermissionSet = {
-      environment: 'testnet',
+      environment: 'demo',
       capabilities: new Set(['CAN_READ', 'CAN_TRADE']),
     };
 
-    const mainnetAttempt = PermissionValidator.validatePermission(testnetSet, 'CAN_TRADE', 'mainnet');
+    const mainnetAttempt = PermissionValidator.validatePermission(testnetSet, 'CAN_TRADE', 'realnet');
     expect(mainnetAttempt.isFailure).toBe(true);
     if (mainnetAttempt.isFailure) {
       expect(mainnetAttempt.error.message).toContain('Environment mismatch');
@@ -60,16 +60,16 @@ describe('Milestone 6 — Phase 3 Comprehensive Security Validation Test Suite',
 
   it('Security Test 4: Tenant & Credential-Versioned Cache Key Isolation', async () => {
     const cache = new SecurityAwareCache<any>();
-    await cache.set('tenant_1', 'mainnet', 'kucoin', 1, '/api/v3/orders', { openOrders: 2 });
+    await cache.set('tenant_1', 'realnet', 'kucoin', 1, '/api/v3/orders', { openOrders: 2 });
 
     // Version 1 accessible
-    expect(await cache.get('tenant_1', 'mainnet', 'kucoin', 1, '/api/v3/orders')).toEqual({ openOrders: 2 });
+    expect(await cache.get('tenant_1', 'realnet', 'kucoin', 1, '/api/v3/orders')).toEqual({ openOrders: 2 });
 
     // Version 2 (post-rotation) returns null naturally
-    expect(await cache.get('tenant_1', 'mainnet', 'kucoin', 2, '/api/v3/orders')).toBeNull();
+    expect(await cache.get('tenant_1', 'realnet', 'kucoin', 2, '/api/v3/orders')).toBeNull();
 
     // Tenant 2 returns null (tenant isolation)
-    expect(await cache.get('tenant_2', 'mainnet', 'kucoin', 1, '/api/v3/orders')).toBeNull();
+    expect(await cache.get('tenant_2', 'realnet', 'kucoin', 1, '/api/v3/orders')).toBeNull();
   });
 
   it('Security Test 5: Constant-Time HMAC Signature Verification', () => {
@@ -82,8 +82,8 @@ describe('Milestone 6 — Phase 3 Comprehensive Security Validation Test Suite',
 
   it('Security Test 6: Immutable Append-Only Audit Logging Integrity', async () => {
     const logger = new AuditLogger();
-    await logger.logSecurityEvent('CREDENTIAL_REGISTERED', 'user_beta', 'mainnet', 'bybit');
-    await logger.logSecurityEvent('PERMISSION_DENIED', 'user_beta', 'mainnet', 'bybit', { reason: 'No trade permission' });
+    await logger.logSecurityEvent('CREDENTIAL_REGISTERED', 'user_beta', 'realnet', 'bybit');
+    await logger.logSecurityEvent('PERMISSION_DENIED', 'user_beta', 'realnet', 'bybit', { reason: 'No trade permission' });
 
     const logs = logger.getImmutableAuditLogs();
     expect(logs).toHaveLength(2);
@@ -105,36 +105,36 @@ describe('Milestone 6 — Phase 3 Comprehensive Security Validation Test Suite',
   describe('Consolidated Component Unit Invariants (SecretManager, SecureMemory, AuditLogger, SecurityAwareCache)', () => {
     it('SecretManager verifies ACTIVE state, apiKey retrieval, REVOKED reason, and expires credentials past TTL', async () => {
       const manager = new SecretManager();
-      const regRes = manager.registerCredential('usr_100', 'binance', 'key_v1', 'sec_enc_1', 'iv_1', 'mainnet');
+      const regRes = manager.registerCredential('usr_100', 'binance', 'key_v1', 'sec_enc_1', 'iv_1', 'realnet');
       expect(regRes.isSuccess).toBe(true);
       if (regRes.isSuccess) {
         expect(regRes.value.version).toBe(1);
         expect(regRes.value.state).toBe('ACTIVE');
       }
 
-      const activeRes = manager.getActiveCredential('usr_100', 'binance', 'mainnet');
+      const activeRes = manager.getActiveCredential('usr_100', 'binance', 'realnet');
       expect(activeRes.isSuccess).toBe(true);
       if (activeRes.isSuccess) {
         expect(activeRes.value.apiKey).toBe('key_v1');
       }
 
-      const rotRes = manager.rotateCredential('usr_100', 'binance', 'key_v2', 'sec_enc_2', 'iv_2', 'mainnet');
+      const rotRes = manager.rotateCredential('usr_100', 'binance', 'key_v2', 'sec_enc_2', 'iv_2', 'realnet');
       expect(rotRes.isSuccess).toBe(true);
       if (rotRes.isSuccess) {
         expect(rotRes.value.version).toBe(2);
         expect(rotRes.value.apiKey).toBe('key_v2');
       }
 
-      manager.revokeCredential('usr_100', 'binance', 'mainnet');
-      const revokedRes = manager.getActiveCredential('usr_100', 'binance', 'mainnet');
+      manager.revokeCredential('usr_100', 'binance', 'realnet');
+      const revokedRes = manager.getActiveCredential('usr_100', 'binance', 'realnet');
       expect(revokedRes.isFailure).toBe(true);
       if (revokedRes.isFailure) {
         expect(revokedRes.error.message).toContain('REVOKED');
       }
 
-      manager.registerCredential('usr_100', 'bybit', 'key_b1', 'sec_b1', 'iv_b1', 'mainnet', undefined, undefined, 20);
+      manager.registerCredential('usr_100', 'bybit', 'key_b1', 'sec_b1', 'iv_b1', 'realnet', undefined, undefined, 20);
       await new Promise((r) => setTimeout(r, 40));
-      const expiredRes = manager.getActiveCredential('usr_100', 'bybit', 'mainnet');
+      const expiredRes = manager.getActiveCredential('usr_100', 'bybit', 'realnet');
       expect(expiredRes.isFailure).toBe(true);
       if (expiredRes.isFailure) {
         expect(expiredRes.error.message).toContain('EXPIRED');
@@ -164,13 +164,13 @@ describe('Milestone 6 — Phase 3 Comprehensive Security Validation Test Suite',
         publishedEvents.push(evt);
       });
 
-      const evt = await auditLogger.logSecurityEvent('CREDENTIAL_ROTATED', 'usr_sec_10', 'mainnet', 'binance', {
+      const evt = await auditLogger.logSecurityEvent('CREDENTIAL_ROTATED', 'usr_sec_10', 'realnet', 'binance', {
         version: 2,
       });
       expect(evt.securityAction).toBe('CREDENTIAL_ROTATED');
       expect(evt.userId).toBe('usr_sec_10');
 
-      await auditLogger.logSecurityEvent('ENVIRONMENT_VIOLATION', 'usr_hacker', 'mainnet', 'kucoin', {
+      await auditLogger.logSecurityEvent('ENVIRONMENT_VIOLATION', 'usr_hacker', 'realnet', 'kucoin', {
         attemptedEnv: 'sandbox',
       });
 
@@ -185,10 +185,11 @@ describe('Milestone 6 — Phase 3 Comprehensive Security Validation Test Suite',
 
     it('SecurityAwareCache prevents cross-environment cache poisoning between mainnet and testnet', async () => {
       const cache = new SecurityAwareCache<any>();
-      await cache.set('usr_10', 'mainnet', 'binance', 1, '/api/v3/account', { balance: 5000 });
+      await cache.set('usr_10', 'realnet', 'binance', 1, '/api/v3/account', { balance: 5000 });
 
-      expect(await cache.get('usr_10', 'mainnet', 'binance', 1, '/api/v3/account')).toEqual({ balance: 5000 });
-      expect(await cache.get('usr_10', 'testnet', 'binance', 1, '/api/v3/account')).toBeNull();
+      expect(await cache.get('usr_10', 'realnet', 'binance', 1, '/api/v3/account')).toEqual({ balance: 5000 });
+      expect(await cache.get('usr_10', 'demo', 'binance', 1, '/api/v3/account')).toBeNull();
     });
   });
 });
+

@@ -132,7 +132,7 @@ export class WebSocketManager {
 // WebSocket Endpoint URL Resolver across Exchanges & Environments
   public getWebSocketUrl(
     exchange: ExchangeName,
-    environment: ExchangeEnvironment = "mainnet",
+    environment: ExchangeEnvironment = "realnet",
     _region: "global" | "india" = "global",
     listenKey?: string,
     bybitPurpose: BybitWsPurpose = "linear"

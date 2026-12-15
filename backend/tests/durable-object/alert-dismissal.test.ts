@@ -36,7 +36,7 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
       }),
       executeIdempotentOcoOrder: vi.fn(),
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -217,7 +217,8 @@ describe("TradeAlert Dismissal Synchronization & Duplicate Suppression Release",
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'testnet',
+              exchange_environment: 'realnet',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key_iv: 'iv',
               exchange_api_key_encrypted: 'enc',
@@ -520,11 +521,28 @@ describe("TradeAlert Dismissal Synchronization & Duplicate Suppression Release",
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'testnet',
+      environment: 'realnet',
       accountFingerprint: 'bybit:testnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 3600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId: 'user-lifecycle-test',
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'realnet',
+      accountFingerprint: 'bybit:testnet',
+      orderType: 'ALL',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -596,3 +614,4 @@ describe("TradeAlert Dismissal Synchronization & Duplicate Suppression Release",
     expect(newAlert?.strategy).toBe("momentum_NEW");
   });
 });
+

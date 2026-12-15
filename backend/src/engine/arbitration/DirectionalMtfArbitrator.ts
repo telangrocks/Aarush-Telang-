@@ -2,6 +2,7 @@ import { EvaluationResult } from '../dto/EvaluationResult';
 import { MarketSnapshot, NormalizedCandle } from '../market-data/MarketSnapshot';
 import { MarketRegime, MarketRegimeEngine } from '../regime/MarketRegimeEngine';
 import { calculateEMA } from '../indicator/indicators/EMA';
+import { calculateRSI } from '../indicator/indicators/RSI';
 import { StrategyRegistry } from '../strategies/StrategyRegistry';
 import { CandleValidator } from '../../infrastructure/exchange/CandleValidator';
 
@@ -468,6 +469,116 @@ export class DirectionalMtfArbitrator {
             passed: false,
             gate: 'REGIME_PROHIBITED',
             reasoning: `Momentum ${side} rejected on ${momentumEntryTf}: Insufficient entry trend strength (ADX=${momentumEntryAdx} < 20).`
+          };
+        }
+      }
+
+      // 1F. Breakout entry-timeframe trend-strength verification (gating parity with Momentum/ScalperV2)
+      if (strategyId === 'Breakout') {
+        const entryTf = (candidate?.metadata?.targetTimeframe || sig?.timeframe || '5m') as keyof MarketSnapshot['candles'];
+        const entryCandles = snapshot?.candles?.[entryTf];
+        if (Array.isArray(entryCandles) && entryCandles.length >= 35) {
+          const eHighs = entryCandles.map(c => (typeof c.high === 'number' && !isNaN(c.high) && c.high > 0) ? c.high : c.close);
+          const eLows = entryCandles.map(c => (typeof c.low === 'number' && !isNaN(c.low) && c.low > 0) ? c.low : c.close);
+          const eCloses = entryCandles.map(c => c.close);
+          const entryAdx = MarketRegimeEngine.calculateAdx(eHighs, eLows, eCloses, 14);
+          if (!Number.isFinite(entryAdx) || entryAdx < 20) {
+            return {
+              passed: false,
+              gate: 'REGIME_PROHIBITED',
+              reasoning: `Breakout ${side} rejected on ${String(entryTf)}: Insufficient entry trend strength (ADX=${entryAdx} < 20).`
+            };
+          }
+        }
+      }
+
+      // 1G. Intermediate 15m directional alignment for 5m trend entries when 15m candles are present
+      const resolvedEntryTf = String(candidate?.metadata?.targetTimeframe || sig?.timeframe || '');
+      if (resolvedEntryTf === '5m') {
+        const raw15m = snapshot?.candles?.['15m'];
+        const refTs = typeof snapshot?.timestamp === 'number' && Number.isFinite(snapshot.timestamp)
+          ? snapshot.timestamp
+          : Number.POSITIVE_INFINITY;
+        if (Array.isArray(raw15m) && raw15m.length >= 25) {
+          const closed15m = Number.isFinite(refTs)
+            ? raw15m.filter(c => {
+                const ct = this.getCandleCloseTime(c, '15m');
+                return Number.isFinite(ct) && ct <= refTs && this.isValidStrictOhlcCandle(c);
+              })
+            : raw15m.filter(c => this.isValidStrictOhlcCandle(c));
+
+          if (closed15m.length >= 25) {
+            const ema9_15m = calculateEMA(closed15m, 9);
+            const ema21_15m = calculateEMA(closed15m, 21);
+            const f9 = ema9_15m[ema9_15m.length - 1];
+            const s21 = ema21_15m[ema21_15m.length - 1];
+            const last15mClose = closed15m[closed15m.length - 1].close;
+            const htf15m = closed15m.length >= 50 ? this.resolveHtfDirection(closed15m) : 'NEUTRAL';
+
+            const is15mBearish =
+              htf15m === 'BEARISH' ||
+              (Number.isFinite(f9) && Number.isFinite(s21) && f9 < s21 && last15mClose < s21);
+            const is15mBullish =
+              htf15m === 'BULLISH' ||
+              (Number.isFinite(f9) && Number.isFinite(s21) && f9 > s21 && last15mClose > s21);
+
+            if (side === 'BUY' && is15mBearish) {
+              return {
+                passed: false,
+                gate: 'HTF_CONFLICT',
+                reasoning: `Trend BUY rejected for ${strategyId} on 5m: Opposing 15m bearish momentum (15m EMA9=${f9?.toFixed(4)} < EMA21=${s21?.toFixed(4)}).`
+              };
+            }
+            if (side === 'SELL' && is15mBullish) {
+              return {
+                passed: false,
+                gate: 'HTF_CONFLICT',
+                reasoning: `Trend SELL rejected for ${strategyId} on 5m: Opposing 15m bullish momentum (15m EMA9=${f9?.toFixed(4)} > EMA21=${s21?.toFixed(4)}).`
+              };
+            }
+          }
+        }
+      }
+
+      // 1H. Higher-timeframe parabolic exhaustion guard (1h & 4h):
+      // Reject chasing into extreme HTF RSI combined with wide EMA(20) extension (>= 10% on 1h, >= 12% on 4h).
+      const exhaustionTfs: Array<'1h' | '4h'> = ['1h', '4h'];
+      const refTsForExhaustion = typeof snapshot?.timestamp === 'number' && Number.isFinite(snapshot.timestamp)
+        ? snapshot.timestamp
+        : Number.POSITIVE_INFINITY;
+      for (const htf of exhaustionTfs) {
+        const rawHtf = snapshot?.candles?.[htf];
+        if (!Array.isArray(rawHtf) || rawHtf.length < 25) continue;
+        const closedHtf = Number.isFinite(refTsForExhaustion)
+          ? rawHtf.filter(c => {
+              const ct = this.getCandleCloseTime(c, htf);
+              return Number.isFinite(ct) && ct <= refTsForExhaustion && this.isValidStrictOhlcCandle(c);
+            })
+          : rawHtf.filter(c => this.isValidStrictOhlcCandle(c));
+        if (closedHtf.length < 25) continue;
+
+        const rsiArr = calculateRSI(closedHtf, 14);
+        const ema20Arr = calculateEMA(closedHtf, 20);
+        const htfRsi = rsiArr[rsiArr.length - 1];
+        const htfEma20 = ema20Arr[ema20Arr.length - 1];
+        const htfClose = closedHtf[closedHtf.length - 1].close;
+
+        if (!Number.isFinite(htfRsi) || !Number.isFinite(htfEma20) || htfEma20 <= 0) continue;
+
+        const extensionPct = ((htfClose - htfEma20) / htfEma20) * 100;
+        const maxExtensionPct = htf === '4h' ? 12.0 : 10.0;
+        if (side === 'BUY' && htfRsi >= 75 && extensionPct >= maxExtensionPct) {
+          return {
+            passed: false,
+            gate: 'HTF_CONFLICT',
+            reasoning: `Trend BUY rejected for ${strategyId}: ${htf} parabolic overbought exhaustion (RSI=${htfRsi.toFixed(1)}, +${extensionPct.toFixed(1)}% above EMA20).`
+          };
+        }
+        if (side === 'SELL' && htfRsi <= 25 && extensionPct <= -maxExtensionPct) {
+          return {
+            passed: false,
+            gate: 'HTF_CONFLICT',
+            reasoning: `Trend SELL rejected for ${strategyId}: ${htf} parabolic oversold exhaustion (RSI=${htfRsi.toFixed(1)}, ${extensionPct.toFixed(1)}% below EMA20).`
           };
         }
       }

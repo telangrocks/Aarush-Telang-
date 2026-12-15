@@ -144,6 +144,125 @@ export class MultiTimeframeCandleStore {
   }
 
   /**
+   * Batched pre-warming for eligible symbols and configured timeframes.
+   * When the underlying candle provider supports `fetchKlinesBatch` (e.g. via PublicMarketDataService ->
+   * PublicMarketDataCoordinator `POST /klines-batch`), fetches all missing (symbol, timeframe) series
+   * in a single Coordinator DO round trip while preserving symbol/timeframe isolation, candle sorting,
+   * gap/freshness checks, and explicit partial-failure degradation.
+   */
+  public async prefetchBatch(
+    symbols: ReadonlyArray<string>,
+    timeframes: ReadonlyArray<ScannerTimeframe>,
+    minRequiredBars: number = 20
+  ): Promise<void> {
+    const canBatch =
+      typeof (this.provider as any)?.canBatch === 'function'
+        ? Boolean((this.provider as any).canBatch())
+        : typeof (this.provider as any)?.fetchKlinesBatch === 'function';
+    const batchFn = (this.provider as any)?.fetchKlinesBatch;
+    if (!canBatch || typeof batchFn !== 'function' || !symbols.length || !timeframes.length) {
+      return;
+    }
+
+    if (this.cache.size > 200) {
+      this.purgeExpired();
+    }
+
+    const now = Date.now();
+    const limit = Math.max(1, this.maxCandlesPerTimeframe);
+    const minReq = Math.max(1, minRequiredBars);
+    const missing: Array<{ symbol: string; interval: ScannerTimeframe; limit: number; minRequired: number }> = [];
+
+    for (const rawSym of symbols) {
+      const symbol = String(rawSym || '').trim();
+      if (!symbol) continue;
+      for (const tf of timeframes) {
+        const key = this.getCacheKey(symbol, tf);
+        const cached = this.cache.get(key);
+        if (!cached || now >= cached.expiresAt) {
+          missing.push({ symbol, interval: tf, limit, minRequired: minReq });
+        }
+      }
+    }
+
+    if (missing.length === 0) {
+      return;
+    }
+
+    const MAX_CHUNK = 24;
+    for (let i = 0; i < missing.length; i += MAX_CHUNK) {
+      const chunk = missing.slice(i, i + MAX_CHUNK);
+      let batchResults: Record<string, { ok: boolean; data?: any[]; error?: string }> | undefined;
+      let chunkError: string | undefined;
+      try {
+        batchResults = (await batchFn.call(this.provider, chunk)) as
+          | Record<string, { ok: boolean; data?: any[]; error?: string }>
+          | undefined;
+      } catch (err: any) {
+        chunkError = err?.message || String(err);
+      }
+
+      for (const item of chunk) {
+        const key = this.getCacheKey(item.symbol, item.interval);
+        const entry = batchResults?.[key];
+        const fetchedAt = Date.now();
+
+        if (chunkError || !entry || !entry.ok || !Array.isArray(entry.data)) {
+          this.cache.set(key, {
+            symbol: item.symbol,
+            timeframe: item.interval,
+            candles: [],
+            fetchedAt,
+            expiresAt: fetchedAt + 10_000,
+            isFresh: false,
+            hasGaps: true,
+            isDegraded: true,
+            degradationReason:
+              chunkError || entry?.error || `Batch fetch failed for ${item.symbol} (${item.interval})`,
+          });
+          continue;
+        }
+
+        const clean = CandleValidator.sanitizeAndSortCandles(entry.data);
+        if (clean.length < item.minRequired) {
+          this.cache.set(key, {
+            symbol: item.symbol,
+            timeframe: item.interval,
+            candles: [],
+            fetchedAt,
+            expiresAt: fetchedAt + 10_000,
+            isFresh: false,
+            hasGaps: true,
+            isDegraded: true,
+            degradationReason: `Incomplete candle series for ${item.symbol} (${item.interval}): ${clean.length} < ${item.minRequired}`,
+          });
+          continue;
+        }
+
+        const gapResult = CandleValidator.detectMissingCandles(clean, item.interval);
+        const freshnessResult = CandleValidator.validateCandleFreshness(clean, item.interval);
+        const isDegraded = gapResult.missingIntervalsCount > 3 || !freshnessResult.isFresh;
+        const degradationReason = isDegraded
+          ? `Gaps: ${gapResult.missingIntervalsCount}, Age: ${freshnessResult.ageMs}ms`
+          : undefined;
+        const ttl = TIMEFRAME_TTL_MS[item.interval] ?? 60_000;
+
+        this.cache.set(key, {
+          symbol: item.symbol,
+          timeframe: item.interval,
+          candles: clean,
+          fetchedAt,
+          expiresAt: fetchedAt + ttl,
+          isFresh: freshnessResult.isFresh,
+          hasGaps: gapResult.hasGaps,
+          isDegraded,
+          degradationReason,
+        });
+      }
+    }
+  }
+
+  /**
    * Retrieves snapshots across specified hierarchical timeframes with bounded concurrency.
    */
   public async getMultiTimeframeSnapshot(

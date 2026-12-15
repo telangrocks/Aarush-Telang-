@@ -23,14 +23,40 @@ export class RiskEngine {
       explanation.push(`Target entry price: ${context.targetEntryPrice.toFixed(2)} (Slippage: ${slippagePercent.toFixed(2)}%).`);
     }
 
-    // Calculate Stop Loss
-    const stopLossDistance = StopLossCalculator.calculateDistance(context.currentAtr, this.config);
-    explanation.push(`Stop Loss distance calculated at ${stopLossDistance.toFixed(2)} (ATR multiplier: ${this.config.atrStopLossMultiplier}).`);
+    const isPercentageMode = this.config.riskMode === 'PERCENTAGE';
 
-    // Calculate Take Profit (Model A: Independent ATR distance)
-    const takeProfitDistance = TakeProfitCalculator.calculateDistance(context.currentAtr, this.config);
+    // Calculate Stop Loss
+    const stopLossDistance = StopLossCalculator.calculateDistance(
+      context.currentAtr,
+      this.config,
+      context.currentPrice
+    );
+    if (isPercentageMode) {
+      explanation.push(
+        `Stop Loss distance calculated at ${Number.isFinite(stopLossDistance) ? stopLossDistance.toFixed(4) : 'NaN'} (${this.config.stopLossPercent}% of entry price).`
+      );
+    } else {
+      explanation.push(
+        `Stop Loss distance calculated at ${stopLossDistance.toFixed(2)} (ATR multiplier: ${this.config.atrStopLossMultiplier}).`
+      );
+    }
+
+    // Calculate Take Profit (Model A: Independent percentage or ATR distance)
+    const takeProfitDistance = TakeProfitCalculator.calculateDistance(
+      context.currentAtr,
+      this.config,
+      context.currentPrice
+    );
     const tpMultiplier = this.config.atrTakeProfitMultiplier ?? this.config.riskRewardRatio ?? 2.0;
-    explanation.push(`Take Profit distance calculated at ${takeProfitDistance.toFixed(2)} (ATR multiplier: ${tpMultiplier}).`);
+    if (isPercentageMode) {
+      explanation.push(
+        `Take Profit distance calculated at ${Number.isFinite(takeProfitDistance) ? takeProfitDistance.toFixed(4) : 'NaN'} (${this.config.takeProfitPercent}% of entry price).`
+      );
+    } else {
+      explanation.push(
+        `Take Profit distance calculated at ${takeProfitDistance.toFixed(2)} (ATR multiplier: ${tpMultiplier}).`
+      );
+    }
 
     // Assess risk classification based on exposure limits
     const maxAllowedExposure = (Number.isFinite(context.accountBalance) && context.accountBalance > 0)
@@ -42,7 +68,8 @@ export class RiskEngine {
       !Number.isFinite(context.currentPrice) ||
       context.currentPrice <= 0 ||
       !Number.isFinite(stopLossDistance) ||
-      stopLossDistance <= 0
+      stopLossDistance <= 0 ||
+      (isPercentageMode && (!Number.isFinite(takeProfitDistance) || takeProfitDistance <= 0 || takeProfitDistance <= stopLossDistance))
     ) {
       const riskClassification: RiskClassification = 'EXTREME';
       explanation.push('Invalid or non-positive required inputs for risk calculation: fail closed to EXTREME with 0 position size.');
@@ -51,7 +78,7 @@ export class RiskEngine {
         timestamp: context.timestamp,
         stopLossDistance: Number.isFinite(stopLossDistance) ? stopLossDistance : 0,
         takeProfitDistance: Number.isFinite(takeProfitDistance) ? takeProfitDistance : 0,
-        riskRewardRatio: tpMultiplier,
+        riskRewardRatio: isPercentageMode ? 0 : tpMultiplier,
         positionSizeRecommendation: 0,
         maximumExposure: maxAllowedExposure,
         riskClassification,
@@ -84,11 +111,15 @@ export class RiskEngine {
       this.config
     );
 
+    const effectiveRiskRewardRatio = isPercentageMode
+      ? takeProfitDistance / stopLossDistance
+      : tpMultiplier; // Preserve legacy ATR telemetry semantics
+
     return {
       timestamp: context.timestamp,
       stopLossDistance,
       takeProfitDistance,
-      riskRewardRatio: tpMultiplier, // Legacy interface telemetry property
+      riskRewardRatio: effectiveRiskRewardRatio,
       positionSizeRecommendation,
       maximumExposure: maxAllowedExposure,
       riskClassification,

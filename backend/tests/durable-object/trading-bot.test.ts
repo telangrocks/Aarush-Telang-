@@ -291,8 +291,9 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
       const candles: any[] = [];
       for (let i = 0; i < count; i++) {
         const openTime = now - (count - i) * tfMs;
-        const p = basePrice + i * 35;
-        const spread = 15 + (i >= count - 4 ? (i - (count - 4) + 1) * 4 : 0);
+        const accel = i >= count - 5 ? (i - (count - 5) + 1) * 14 : 0;
+        const p = basePrice + i * 35 + accel;
+        const spread = 15;
         const vol = 1000 + i * 20 + (i === count - 1 ? 1500 : i === count - 2 ? 800 : 0);
         candles.push({
           timestamp: openTime,
@@ -421,11 +422,11 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
     expect(alert.stopLoss).toBeLessThan(alert.signalPrice);
     expect(alert.takeProfit).toBeGreaterThan(alert.signalPrice);
 
-    // 14. Assert realized SL/TP distances reflect 1.5x and 3.0x ATR
+    // 14. Assert realized SL/TP distances reflect 1.5x and 3.0x ATR (within one tickSize of conservative rounding)
     const actualSlDist = alert.signalPrice - alert.stopLoss;
     const actualTpDist = alert.takeProfit - alert.signalPrice;
-    expect(actualSlDist).toBeCloseTo(expectedSlDist, 1);
-    expect(actualTpDist).toBeCloseTo(expectedTpDist, 1);
+    expect(Math.abs(actualSlDist - expectedSlDist)).toBeLessThanOrEqual(tickSize);
+    expect(Math.abs(actualTpDist - expectedTpDist)).toBeLessThanOrEqual(tickSize);
 
     // 15. Assert realized risk/reward ratio is approximately 2.0 (3.0 / 1.5 = 2.0)
     const realizedRiskReward = actualTpDist / actualSlDist;

@@ -240,7 +240,8 @@ describe('Model C Long + Short Confidence Architecture', () => {
       } as ConditionResult);
 
       expect(result.overallLongScore).toBe(30); // 0 trend + 0 mom + 15 vol + 15 volume
-      expect(result.overallShortScore).toBe(100); // 40 trend + 30 mom + 15 vol + 15 volume
+      // 5m has OVERSOLD exhaustion penalty (shortMom=50 => 85); 15m has healthy NEUTRAL RSI (shortMom=100 => 100); avg = 93
+      expect(result.overallShortScore).toBe(93);
       expect(result.overallScore).toBe(result.overallLongScore); // Invariant backwards compatibility
     });
   });

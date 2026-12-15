@@ -10,16 +10,20 @@ import { CandleValidator } from '../exchange/CandleValidator';
 import { StructuredLogger } from '../telemetry/Telemetry';
 import { RetryPolicy } from '../orchestrator/RetryPolicy';
 import { buildTickerLookupMap, findTickerBySymbol } from './PublicMarketDataCoordinator';
-import { checkStagingExchangeEnvironment, emitStageSpan } from '../monitoring/PipelineTelemetry';
+import {
+  checkStagingExchangeEnvironment,
+  emitBackendErrorSpan,
+  emitStageSpan,
+  fetchWithTraceContext,
+} from '../monitoring/PipelineTelemetry';
 
 /**
  * PublicMarketDataService:
- * Unified 3-tier public market data service.
+ * Unified public market data service (0 Cache API subrequests).
  *
  * Tier 1: Local isolate memory cache (LruTtlCache) + SingleFlightCoalescer.
- * Tier 2: Cloudflare Workers Cache API (caches.default, cross-isolate regional cache in Frankfurt).
  * Tier 3: Environment-scoped PublicMarketDataCoordinator Durable Object (when env.PUBLIC_MARKET_COORDINATOR is bound).
- * Fallback: Anonymous direct provider with isolated MultiTimeframeCandleStore (unit test & local mode).
+ * Fallback: Anonymous direct provider with isolated MultiTimeframeCandleStore (only when PUBLIC_MARKET_COORDINATOR is unbound).
  */
 export class PublicMarketDataService {
   private static instance: PublicMarketDataService;
@@ -80,39 +84,6 @@ export class PublicMarketDataService {
     return url.toString();
   }
 
-  private getL2CacheKey(resource: string, exchange: string, env: string, region: string, extra?: string): string {
-    const extraPart = extra ? `/${encodeURIComponent(extra)}` : '';
-    return `https://public-market-cache.cryptopulse.internal/${exchange}/${env}/${region}/${resource}${extraPart}`;
-  }
-
-  private async readL2Cache<T>(url: string): Promise<T | null> {
-    try {
-      if (typeof caches !== 'undefined' && (caches as any).default) {
-        const cache = (caches as any).default;
-        const resp = await cache.match(new Request(url));
-        if (resp && resp.ok) {
-          return await resp.json() as T;
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  private async writeL2Cache(url: string, data: any, ttlSeconds: number): Promise<void> {
-    try {
-      if (typeof caches !== 'undefined' && (caches as any).default) {
-        const cache = (caches as any).default;
-        const resp = new Response(JSON.stringify(data), {
-          headers: {
-            'Content-Type': 'application/json',
-            'Cache-Control': `public, max-age=${ttlSeconds}`,
-          },
-        });
-        await cache.put(new Request(url), resp);
-      }
-    } catch (_) {}
-  }
-
   private assertStagingEnvironment(env: Env, environment: unknown): void {
     const check = checkStagingExchangeEnvironment(env, environment);
     if (!check.allowed) {
@@ -130,7 +101,8 @@ export class PublicMarketDataService {
     exchange: ExchangeName,
     environment: ExchangeEnvironment,
     region: ExchangeRegion,
-    query?: Record<string, string | number>
+    query?: Record<string, string | number>,
+    init?: RequestInit
   ): Promise<T> {
     const namespace = env.PUBLIC_MARKET_COORDINATOR;
     if (!namespace || typeof namespace.idFromName !== 'function' || typeof namespace.get !== 'function') {
@@ -140,11 +112,27 @@ export class PublicMarketDataService {
     const coordinator = namespace.get(doId);
     let resp: Response;
     try {
-      resp = await coordinator.fetch(new Request(this.buildCoordinatorUrl(path, environment, region, query)));
+      resp = await fetchWithTraceContext(
+        coordinator,
+        new Request(this.buildCoordinatorUrl(path, environment, region, query), init)
+      );
     } catch (err: any) {
       this.logger.warn(`[PublicMarketDataService] Coordinator ${path} RPC failed`, {
         error: err?.message || String(err),
       });
+      emitBackendErrorSpan(
+        err,
+        {
+          component: 'PublicMarketDataService',
+          sourceFile: 'backend/src/infrastructure/market-data/PublicMarketDataService.ts',
+          eventType: 'COORDINATOR_RPC_ERROR',
+          stage: 1,
+          tier: 'TIER_1',
+          errorCategory: 'MARKET_DATA_SERVICE',
+          inputSummary: { path, exchange, environment, region },
+        },
+        env
+      );
       throw err;
     }
     if (!resp.ok) {
@@ -159,7 +147,24 @@ export class PublicMarketDataService {
         status: resp.status,
         detail,
       });
-      throw new Error(detail);
+      const httpErr: any = new Error(detail);
+      httpErr.httpStatus = resp.status;
+      emitBackendErrorSpan(
+        httpErr,
+        {
+          component: 'PublicMarketDataService',
+          sourceFile: 'backend/src/infrastructure/market-data/PublicMarketDataService.ts',
+          eventType: 'COORDINATOR_HTTP_ERROR',
+          stage: 1,
+          tier: 'TIER_1',
+          errorCategory: 'MARKET_DATA_SERVICE',
+          errorCode: `COORDINATOR_HTTP_${resp.status}`,
+          inputSummary: { path, exchange, environment, region },
+          outputSummary: { httpStatus: resp.status },
+        },
+        env
+      );
+      throw httpErr;
     }
     return await resp.json() as T;
   }
@@ -167,7 +172,7 @@ export class PublicMarketDataService {
   public async getMarkets(
     env: Env,
     exchange: ExchangeName = 'bybit',
-    environment: ExchangeEnvironment = 'mainnet',
+    environment: ExchangeEnvironment = 'realnet',
     region: ExchangeRegion = 'india'
   ): Promise<any[]> {
     this.assertStagingEnvironment(env, environment);
@@ -181,27 +186,17 @@ export class PublicMarketDataService {
       const freshL1 = this.marketsCache.get(l1Key);
       if (freshL1) return freshL1;
 
-      // Tier 2: L2 Edge Cache
-      const l2Url = this.getL2CacheKey('markets', exchange, environment, region);
-      const l2Cached = await this.readL2Cache<any[]>(l2Url);
-      if (l2Cached && Array.isArray(l2Cached) && l2Cached.length > 0) {
-        this.marketsCache.set(l1Key, l2Cached);
-        return l2Cached;
-      }
-
-      // Tier 3: L3 Coordinator DO (exclusive upstream owner when configured)
+      // Tier 3: L3 Coordinator DO (exclusive upstream owner when configured; 0 Cache API subrequests)
       if (this.isCoordinatorConfigured(env)) {
         const data = await this.fetchFromCoordinator<any[]>(env, '/markets', exchange, environment, region);
         this.marketsCache.set(l1Key, data);
-        await this.writeL2Cache(l2Url, data, 300); // 5m L2 TTL
         return data;
       }
 
-      // Fallback: Direct anonymous CCXT adapter ONLY when PUBLIC_MARKET_COORDINATOR is absent
+      // Fallback: Direct anonymous adapter ONLY when PUBLIC_MARKET_COORDINATOR is absent
       const adapter = await ExchangeManager.getProvider(exchange, { environment, region });
       const markets = await adapter.fetchMarkets();
       this.marketsCache.set(l1Key, markets);
-      await this.writeL2Cache(l2Url, markets, 300);
       return markets;
     });
   }
@@ -209,7 +204,7 @@ export class PublicMarketDataService {
   public async getTickers(
     env: Env,
     exchange: ExchangeName = 'bybit',
-    environment: ExchangeEnvironment = 'mainnet',
+    environment: ExchangeEnvironment = 'realnet',
     region: ExchangeRegion = 'india'
   ): Promise<any[]> {
     this.assertStagingEnvironment(env, environment);
@@ -238,31 +233,10 @@ export class PublicMarketDataService {
       const freshL1 = this.tickersCache.get(l1Key);
       if (freshL1) return freshL1;
 
-      // Tier 2: L2 Edge Cache
-      const l2Url = this.getL2CacheKey('tickers', exchange, environment, region);
-      const l2Cached = await this.readL2Cache<any[]>(l2Url);
-      if (l2Cached && Array.isArray(l2Cached) && l2Cached.length > 0) {
-        this.cacheTickersInL1(l1Key, l2Cached);
-        emitStageSpan({
-          stage: 1,
-          tier: 'TIER_3',
-          environment,
-          eventType: 'PUBLIC_MARKET_DATA_CACHE',
-          status: 'PASS',
-          component: 'PublicMarketDataService',
-          sourceFile: 'backend/src/infrastructure/market-data/PublicMarketDataService.ts',
-          durationMs: Date.now() - t0,
-          message: `Tickers L2 cache hit (${l2Cached.length})`,
-          outputSummary: { channel: 'PUBLIC_MARKET_DATA', cacheTier: 'L2_EDGE', instrumentsReceived: l2Cached.length },
-        }, env);
-        return l2Cached;
-      }
-
-      // Tier 3: L3 Coordinator DO (exclusive upstream-fetch & retry owner when configured)
+      // Tier 3: L3 Coordinator DO (exclusive upstream-fetch & retry owner when configured; 0 Cache API subrequests)
       if (this.isCoordinatorConfigured(env)) {
         const data = await this.fetchFromCoordinator<any[]>(env, '/tickers', exchange, environment, region);
         this.cacheTickersInL1(l1Key, data);
-        await this.writeL2Cache(l2Url, data, 3); // 3s L2 TTL
         emitStageSpan({
           stage: 1,
           tier: 'TIER_2',
@@ -282,7 +256,6 @@ export class PublicMarketDataService {
       const adapter = await ExchangeManager.getProvider(exchange, { environment, region });
       const tickers = await this.retryPolicy.execute(() => adapter.fetchTickers());
       this.cacheTickersInL1(l1Key, tickers);
-      await this.writeL2Cache(l2Url, tickers, 3);
       emitStageSpan({
         stage: 1,
         tier: 'TIER_2',
@@ -308,7 +281,7 @@ export class PublicMarketDataService {
     env: Env,
     symbol: string,
     exchange: ExchangeName = 'bybit',
-    environment: ExchangeEnvironment = 'mainnet',
+    environment: ExchangeEnvironment = 'realnet',
     region: ExchangeRegion = 'india'
   ): Promise<any | null> {
     this.assertStagingEnvironment(env, environment);
@@ -320,7 +293,7 @@ export class PublicMarketDataService {
       if (match) return match;
     }
 
-    // Tier 1 / Tier 2 / Tier 3 Coalesced Ticker Fetch
+    // Tier 1 / Tier 3 Coalesced Ticker Fetch
     const tickers = await this.getTickers(env, exchange, environment, region);
     const freshMap = this.tickerMapCache.get(l1Key);
     return findTickerBySymbol(freshMap ?? undefined, tickers, symbol);
@@ -332,7 +305,7 @@ export class PublicMarketDataService {
     interval: string = '5m',
     limit: number = 100,
     exchange: ExchangeName = 'bybit',
-    environment: ExchangeEnvironment = 'mainnet',
+    environment: ExchangeEnvironment = 'realnet',
     region: ExchangeRegion = 'india'
   ): Promise<any[]> {
     this.assertStagingEnvironment(env, environment);
@@ -350,15 +323,7 @@ export class PublicMarketDataService {
         return freshL1.slice(-limit);
       }
 
-      // Tier 2: L2 Edge Cache
-      const l2Url = this.getL2CacheKey(`klines/${encodeURIComponent(symbol)}/${interval}`, exchange, environment, region);
-      const l2Cached = await this.readL2Cache<any[]>(l2Url);
-      if (l2Cached && Array.isArray(l2Cached) && l2Cached.length >= limit) {
-        this.klinesCache.set(l1Key, l2Cached);
-        return l2Cached.slice(-limit);
-      }
-
-      // Tier 3: L3 Coordinator DO (exclusive upstream owner when configured)
+      // Tier 3: L3 Coordinator DO (exclusive upstream owner when configured; 0 Cache API subrequests)
       if (this.isCoordinatorConfigured(env)) {
         const data = await this.fetchFromCoordinator<any[]>(
           env,
@@ -368,26 +333,148 @@ export class PublicMarketDataService {
           region,
           { symbol, interval, limit: 205 }
         );
-        this.klinesCache.set(l1Key, data);
-        await this.writeL2Cache(l2Url, data, 15); // 15s L2 TTL
-        return data.slice(-limit);
+        if (Array.isArray(data) && data.length > 0) {
+          this.klinesCache.set(l1Key, data);
+          return data.slice(-limit);
+        }
+        return Array.isArray(data) ? data : [];
       }
 
-      // Fallback: Direct anonymous CCXT adapter ONLY when PUBLIC_MARKET_COORDINATOR is absent
+      // Fallback: Direct anonymous adapter ONLY when PUBLIC_MARKET_COORDINATOR is absent
       const adapter = await ExchangeManager.getProvider(exchange, { environment, region });
       const fetchLimit = Math.max(limit, 205);
       const rawKlines = await adapter.fetchKlines(symbol, interval, fetchLimit);
       const clean = CandleValidator.sanitizeAndSortCandles(rawKlines);
-      this.klinesCache.set(l1Key, clean);
-      await this.writeL2Cache(l2Url, clean, 15);
+      if (clean.length > 0) {
+        this.klinesCache.set(l1Key, clean);
+      }
       return clean.slice(-limit);
     });
+  }
+
+  /**
+   * Batched Kline retrieval through PublicMarketDataCoordinator (`POST /klines-batch`).
+   * Consolidates up to 24 (8 symbols * 3 timeframes) Worker-to-DO round trips into a single
+   * Coordinator DO invocation while preserving L1 cache reuse, symbol/timeframe isolation,
+   * and explicit partial-failure handling.
+   */
+  public async getKlinesBatch(
+    env: Env,
+    items: ReadonlyArray<{ symbol: string; interval: string; limit?: number; minRequired?: number }>,
+    exchange: ExchangeName = 'bybit',
+    environment: ExchangeEnvironment = 'realnet',
+    region: ExchangeRegion = 'india'
+  ): Promise<Record<string, { ok: boolean; data?: any[]; error?: string }>> {
+    this.assertStagingEnvironment(env, environment);
+    const results: Record<string, { ok: boolean; data?: any[]; error?: string }> = {};
+    if (!items || items.length === 0) {
+      return results;
+    }
+
+    const missingByKey = new Map<string, { symbol: string; interval: string; limit: number; minRequired: number }>();
+    for (const item of items) {
+      const symbol = String(item.symbol || '').trim();
+      const interval = String(item.interval || '5m').trim();
+      const limit = Math.max(Number(item.limit) || 70, 1);
+      const minRequired = Math.max(Number(item.minRequired) || 1, 1);
+      if (!symbol) continue;
+      const itemKey = `${symbol}:${interval}`;
+      const l1Key = `${exchange}:${environment}:${region}:klines:${symbol}:${interval}`;
+      const l1Cached = this.klinesCache.get(l1Key);
+      if (l1Cached && l1Cached.length >= Math.max(limit, minRequired)) {
+        results[itemKey] = { ok: true, data: l1Cached.slice(-limit) };
+      } else {
+        const prev = missingByKey.get(itemKey);
+        if (prev) {
+          prev.limit = Math.max(prev.limit, limit);
+          prev.minRequired = Math.max(prev.minRequired, minRequired);
+        } else {
+          missingByKey.set(itemKey, { symbol, interval, limit, minRequired });
+        }
+      }
+    }
+    const missingItems = Array.from(missingByKey.values());
+
+    if (missingItems.length === 0) {
+      return results;
+    }
+
+    if (this.isCoordinatorConfigured(env)) {
+      const batchResp = await this.fetchFromCoordinator<{
+        results?: Record<string, { ok: boolean; data?: any[]; error?: string }>;
+      }>(
+        env,
+        '/klines-batch',
+        exchange,
+        environment,
+        region,
+        undefined,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: missingItems.map((m) => ({
+              symbol: m.symbol,
+              interval: m.interval,
+              limit: 205,
+              minRequired: m.minRequired,
+            })),
+          }),
+        }
+      );
+
+      const batchResults = batchResp?.results || {};
+      for (const reqItem of missingItems) {
+        const itemKey = `${reqItem.symbol}:${reqItem.interval}`;
+        const l1Key = `${exchange}:${environment}:${region}:klines:${reqItem.symbol}:${reqItem.interval}`;
+        const entry = batchResults[itemKey];
+        if (entry?.ok && Array.isArray(entry.data) && entry.data.length >= reqItem.minRequired) {
+          this.klinesCache.set(l1Key, entry.data);
+          results[itemKey] = { ok: true, data: entry.data.slice(-reqItem.limit) };
+        } else {
+          results[itemKey] = {
+            ok: false,
+            error: entry?.error || `Incomplete or missing kline data for ${itemKey}`,
+          };
+        }
+      }
+      return results;
+    }
+
+    // Fallback when PUBLIC_MARKET_COORDINATOR is absent: resolve via getKlines with Promise.allSettled
+    await Promise.allSettled(
+      missingItems.map(async (reqItem) => {
+        const itemKey = `${reqItem.symbol}:${reqItem.interval}`;
+        try {
+          const data = await this.getKlines(
+            env,
+            reqItem.symbol,
+            reqItem.interval,
+            reqItem.limit,
+            exchange,
+            environment,
+            region
+          );
+          if (!Array.isArray(data) || data.length < reqItem.minRequired) {
+            results[itemKey] = {
+              ok: false,
+              error: `Incomplete kline data for ${itemKey}: ${Array.isArray(data) ? data.length : 0} bars`,
+            };
+          } else {
+            results[itemKey] = { ok: true, data };
+          }
+        } catch (err: any) {
+          results[itemKey] = { ok: false, error: err?.message || String(err) };
+        }
+      })
+    );
+    return results;
   }
 
   public async getOpportunities(
     env: Env,
     exchange: ExchangeName = 'bybit',
-    environment: ExchangeEnvironment = 'mainnet',
+    environment: ExchangeEnvironment = 'realnet',
     region: ExchangeRegion = 'india'
   ): Promise<ScannerScanResult> {
     this.assertStagingEnvironment(env, environment);
@@ -401,15 +488,7 @@ export class PublicMarketDataService {
       const freshL1 = this.opportunitiesCache.get(l1Key);
       if (freshL1) return freshL1;
 
-      // Tier 2: L2 Edge Cache
-      const l2Url = this.getL2CacheKey('opportunities', exchange, environment, region);
-      const l2Cached = await this.readL2Cache<ScannerScanResult>(l2Url);
-      if (l2Cached && l2Cached.allQualifiedOpportunities) {
-        this.opportunitiesCache.set(l1Key, l2Cached);
-        return l2Cached;
-      }
-
-      // Tier 3: L3 Coordinator DO (exclusive upstream owner when configured)
+      // Tier 3: L3 Coordinator DO (exclusive upstream owner when configured; 0 Cache API subrequests)
       if (this.isCoordinatorConfigured(env)) {
         const data = await this.fetchFromCoordinator<ScannerScanResult>(
           env,
@@ -420,13 +499,11 @@ export class PublicMarketDataService {
         );
         if (data && data.screenedCount > 0) {
           this.opportunitiesCache.set(l1Key, data);
-          await this.writeL2Cache(l2Url, data, 30); // 30s L2 TTL
         }
         return data;
       }
 
-      // Fallback: Direct anonymous scan ONLY when PUBLIC_MARKET_COORDINATOR is absent
-      const adapter = await ExchangeManager.getProvider(exchange, { environment, region });
+      // Fallback: Direct anonymous lightweight discovery ONLY when PUBLIC_MARKET_COORDINATOR is absent
       const [markets, tickers] = await Promise.all([
         this.getMarkets(env, exchange, environment, region),
         this.getTickers(env, exchange, environment, region),
@@ -448,10 +525,24 @@ export class PublicMarketDataService {
         return emptyResult;
       }
 
-      const candleStoreKey = `${exchange}:${environment}:${region}:cd70`;
-      const candleStore = this.getOrCreateCandleStore(candleStoreKey, adapter, 70);
-      const scanner = new MarketOpportunityScanner(adapter as any, DEFAULT_SCANNER_CONFIG, candleStore);
-      const result = await scanner.scan({ markets: boundedMarkets, tickers });
+      // Strict Budget-First Invariant: Public getOpportunities() has no user budget context,
+      // so it performs lightweight market/ticker discovery ONLY (0 historical candles).
+      const blockCandleFetch = () => {
+        throw new Error('Historical candle retrieval is forbidden in no-budget public overview mode.');
+      };
+      const lightweightProvider = {
+        fetchMarkets: () => Promise.resolve(boundedMarkets),
+        fetchTickers: () => Promise.resolve(tickers),
+        fetchCandles: blockCandleFetch,
+        fetchKlines: blockCandleFetch,
+        fetchKlinesBatch: blockCandleFetch,
+        getKlines: blockCandleFetch,
+        getKlinesBatch: blockCandleFetch,
+        getSnapshot: blockCandleFetch,
+        canBatch: () => false,
+      };
+      const scanner = new MarketOpportunityScanner(lightweightProvider as any, DEFAULT_SCANNER_CONFIG);
+      const result = await scanner.scan({ markets: boundedMarkets, tickers, lightweightOnly: true });
 
       if (
         result &&
@@ -459,7 +550,6 @@ export class PublicMarketDataService {
         (!result.allQualifiedOpportunities || !result.allQualifiedOpportunities.every((o: any) => o.state === 'DATA_DEGRADED'))
       ) {
         this.opportunitiesCache.set(l1Key, result);
-        await this.writeL2Cache(l2Url, result, 30);
       }
 
       return result;

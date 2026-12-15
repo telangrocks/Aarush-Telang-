@@ -3,7 +3,7 @@ export interface ProviderConfig {
   secret?: string;
   password?: string;
   passphrase?: string;
-  environment: 'Production' | 'Testing' | 'mainnet' | 'testnet' | 'sandbox' | 'demo';
+  environment: 'Production' | 'Testing' | 'realnet' | 'demo';
   region?: string;
   product?: 'spot' | 'linear' | 'inverse' | 'option' | 'futures';
 }

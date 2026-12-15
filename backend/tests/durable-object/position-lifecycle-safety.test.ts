@@ -189,6 +189,7 @@ describe("Position-Lifecycle Safety Suite - Invariants & Recovery", () => {
               return {
                 exchange_name: 'bybit',
                 exchange_environment: 'demo',
+                exchange_connection_status: 'CONNECTED',
                 exchange_region: 'global',
                 exchange_api_key: 'mock_key',
                 exchange_api_secret_encrypted: 'mock_sec',

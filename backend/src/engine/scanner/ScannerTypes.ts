@@ -114,6 +114,7 @@ export interface TimeframeAnalysisSnapshot {
 export interface MarketOpportunity {
   readonly opportunityId: string;
   readonly symbol: string;
+  readonly lastPrice?: number;
   readonly timestamp: number;
   readonly state: OpportunityState;
   readonly dominantDirection: 'LONG' | 'SHORT' | 'NEUTRAL';

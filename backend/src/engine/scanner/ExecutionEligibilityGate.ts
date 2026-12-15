@@ -37,6 +37,8 @@ export interface ExecutionEligibilityResult {
  *   AND quantizedQty >= minOrderQty
  *   AND postRoundingNotional >= minNotional
  */
+const verifiedEligibilityProofs = new WeakMap<ExecutionEligibilityResult, ExecutionEligibilityParams>();
+
 export class ExecutionEligibilityGate {
   public static evaluate(params: ExecutionEligibilityParams): ExecutionEligibilityResult {
     const tradeAmount = params.tradeAmountUsdt;
@@ -183,7 +185,7 @@ export class ExecutionEligibilityGate {
       };
     }
 
-    return {
+    const result: ExecutionEligibilityResult = {
       isExecutable: true,
       rawQty,
       quantizedQty,
@@ -194,5 +196,51 @@ export class ExecutionEligibilityGate {
       maxOrderQty,
       wasClampedToMax,
     };
+    verifiedEligibilityProofs.set(result, {
+      tradeAmountUsdt: params.tradeAmountUsdt,
+      currentPrice: params.currentPrice,
+      qtyStep: params.qtyStep,
+      minOrderQty: params.minOrderQty,
+      minNotional: params.minNotional,
+      maxOrderQty: params.maxOrderQty,
+    });
+    return result;
+  }
+
+  /**
+   * Verifies that an eligibility result object was authentically minted by
+   * `ExecutionEligibilityGate.evaluate()` and never forged by an untrusted caller.
+   */
+  public static isTrustedEligibilityProof(candidate: unknown): candidate is ExecutionEligibilityResult {
+    if (!candidate || typeof candidate !== 'object') return false;
+    const res = candidate as ExecutionEligibilityResult;
+    return res.isExecutable === true && verifiedEligibilityProofs.has(res);
+  }
+
+  /**
+   * Validates a previously minted eligibility proof against current live price and
+   * instrument constraints. If the proof is untrusted/forged or any constraint/price/budget
+   * changed, re-evaluates through `ExecutionEligibilityGate.evaluate()`.
+   */
+  public static verifyOrRevalidate(
+    candidateProof: unknown,
+    currentParams: ExecutionEligibilityParams
+  ): ExecutionEligibilityResult {
+    if (!ExecutionEligibilityGate.isTrustedEligibilityProof(candidateProof)) {
+      return ExecutionEligibilityGate.evaluate(currentParams);
+    }
+    const recorded = verifiedEligibilityProofs.get(candidateProof)!;
+    const isUnchanged =
+      recorded.tradeAmountUsdt === currentParams.tradeAmountUsdt &&
+      recorded.currentPrice === currentParams.currentPrice &&
+      recorded.qtyStep === currentParams.qtyStep &&
+      recorded.minOrderQty === currentParams.minOrderQty &&
+      recorded.minNotional === currentParams.minNotional &&
+      recorded.maxOrderQty === currentParams.maxOrderQty;
+
+    if (isUnchanged) {
+      return candidateProof;
+    }
+    return ExecutionEligibilityGate.evaluate(currentParams);
   }
 }

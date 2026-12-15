@@ -15,14 +15,6 @@ export function CapabilityValidator(context: ValidationContext): SingleValidatio
       };
     }
 
-    if (context.intent.environment === 'sandbox' && !caps.supportsSandbox) {
-      return {
-        validatorName,
-        isValid: false,
-        errorCode: 'UNSUPPORTED_SANDBOX',
-        errorMessage: `Exchange '${context.intent.exchangeId}' does not support sandbox environment testing.`,
-      };
-    }
   }
 
   return { validatorName, isValid: true };

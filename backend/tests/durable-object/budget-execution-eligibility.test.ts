@@ -65,7 +65,7 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
       }),
       executeIdempotentOrder: vi.fn(),
     },
-    normalizeEnvironment: vi.fn().mockReturnValue('testnet'),
+    normalizeEnvironment: vi.fn().mockReturnValue('realnet'),
     normalizeRegion: vi.fn().mockReturnValue('global'),
   };
 });
@@ -384,7 +384,8 @@ describe("P0: Budget-Aware Execution Eligibility & Multi-Ticker Continuation Acc
             run: vi.fn().mockResolvedValue({ success: true }),
             first: vi.fn().mockResolvedValue({
               exchange_name: 'bybit',
-              exchange_environment: 'testnet',
+              exchange_environment: 'demo',
+              exchange_connection_status: 'CONNECTED',
               exchange_region: 'global',
               exchange_api_key_iv: 'iv',
               exchange_api_key_encrypted: 'enc',
@@ -403,7 +404,7 @@ describe("P0: Budget-Aware Execution Eligibility & Multi-Ticker Continuation Acc
         DB: mockDb,
         ENCRYPTION_KEY: "mock_key_0123456789012345678901",
         FCM_SERVER_KEY: "mock_fcm_key",
-        ENVIRONMENT: "test",
+        ENVIRONMENT: "demo",
         GLOBAL_TRADING_HALT: "false"
       };
 
@@ -465,11 +466,28 @@ describe("P0: Budget-Aware Execution Eligibility & Multi-Ticker Continuation Acc
         approvedSymbols: ['GRAM/USDT', 'BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'testnet',
+        environment: 'demo',
         accountFingerprint: 'bybit:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'user-multi-ticker-test',
+        budgetUsdt: 5.0,
+        approvedSymbols: ['GRAM/USDT', 'BTC/USDT'],
+        monitoredSymbols: ['GRAM/USDT', 'BTC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:testnet',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -631,7 +649,8 @@ describe("P0: Budget-Aware Execution Eligibility & Multi-Ticker Continuation Acc
               run: vi.fn().mockResolvedValue({ success: true }),
               first: vi.fn().mockResolvedValue({
                 exchange_name: 'bybit',
-                exchange_environment: 'testnet',
+                exchange_environment: 'demo',
+                exchange_connection_status: 'CONNECTED',
                 exchange_region: 'global',
                 exchange_api_key_iv: 'iv',
                 exchange_api_key_encrypted: 'enc',
@@ -647,7 +666,7 @@ describe("P0: Budget-Aware Execution Eligibility & Multi-Ticker Continuation Acc
         },
         ENCRYPTION_KEY: "mock_key_0123456789012345678901",
         FCM_SERVER_KEY: "mock_fcm_key",
-        ENVIRONMENT: "test",
+        ENVIRONMENT: "demo",
         GLOBAL_TRADING_HALT: "false"
       };
 
@@ -664,11 +683,28 @@ describe("P0: Budget-Aware Execution Eligibility & Multi-Ticker Continuation Acc
         approvedSymbols: ['BTC/USDT'],
         approvalState: 'FINAL_APPROVED',
         exchangeName: 'bybit',
-        environment: 'testnet',
+        environment: 'demo',
         accountFingerprint: 'bybit:testnet',
         orderType: 'ALL',
         approvedAt: Date.now(),
         expiresAt: Date.now() + 3600_000,
+        symbolMetadataSnapshot: {}
+      });
+      mockStorage.set('activeSessionAuthorization', {
+        state: 'ACTIVE_SESSION_AUTHORIZED',
+        approvalGeneration: 1,
+        alarmGeneration: 1,
+        userId: 'user-risk-test',
+        budgetUsdt: 10.0,
+        approvedSymbols: ['BTC/USDT'],
+        monitoredSymbols: ['BTC/USDT'],
+        exchangeName: 'bybit',
+        environment: 'demo',
+        accountFingerprint: 'bybit:testnet',
+        orderType: 'ALL',
+        approvedAt: Date.now(),
+        activatedAt: Date.now(),
+        authorizedAt: Date.now(),
         symbolMetadataSnapshot: {}
       });
 
@@ -1174,3 +1210,4 @@ describe("P0: Budget-Aware Execution Eligibility & Multi-Ticker Continuation Acc
   });
 
 });
+

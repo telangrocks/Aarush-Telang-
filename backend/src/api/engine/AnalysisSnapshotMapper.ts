@@ -1,5 +1,5 @@
 import { EngineStatusDTO } from './EngineStatusDTO';
-import { MarketAnalysisDTO, IndicatorSummary, ConditionSummary, StrategyMetadataDTO, StrategyParameterDTO, FactorContributionDTO } from './MarketAnalysisDTO';
+import { MarketAnalysisDTO, MarketRegimeDTO, IndicatorSummary, ConditionSummary, StrategyMetadataDTO, StrategyParameterDTO, FactorContributionDTO } from './MarketAnalysisDTO';
 import { SignalDTO } from './SignalDTO';
 import { EvaluationResult } from '../../engine/dto/EvaluationResult';
 import { StrategyManifest } from '../../engine/strategies/StrategyManifest';
@@ -20,6 +20,9 @@ export interface StrategyEvaluationDTO {
   requiredScore: number | null;
   hasSignal: boolean;
   signalType: string | null;
+  timeframe?: string | null;
+  isExecutable?: boolean;
+  gateDetail?: string;
   qualificationStatus:
     | 'QUALIFIED'
     | 'NOT_MET'
@@ -53,6 +56,7 @@ export interface AnalysisSnapshotDto {
   diagnostics: AnalysisDiagnosticsDTO;
   strategyMetadata?: StrategyMetadataDTO;
   requiredScore?: number;
+  marketRegime?: MarketRegimeDTO | null;
   strategyAnalyses?: StrategyEvaluationDTO[];
   // Legacy root fields for backward compatibility
   indicators: Record<string, any>;
@@ -81,7 +85,8 @@ export class AnalysisSnapshotMapper {
     manifest: StrategyManifest,
     snapshot: MarketSnapshot,
     engineState: string = 'ACTIVE',
-    isLive: boolean = false
+    isLive: boolean = false,
+    marketRegime: MarketRegimeDTO | null = null
   ): AnalysisSnapshotDto {
     const indicators = this.mapIndicators(result, manifest);
     const checkpoints = this.mapCheckpoints(result, manifest);
@@ -113,6 +118,7 @@ export class AnalysisSnapshotMapper {
       confidenceScore: result.confidenceScore || result.metadata?.confidenceScore?.overallScore || 0,
       confidenceExplanation: result.metadata?.reasoning || [],
       requiredScore: minConfidenceScore,
+      marketRegime: marketRegime ?? null,
     };
 
     const legacyIndicators: Record<string, any> = {
@@ -181,6 +187,7 @@ export class AnalysisSnapshotMapper {
       },
       strategyMetadata,
       requiredScore: minConfidenceScore,
+      marketRegime: marketRegime ?? null,
       indicators: legacyIndicators,
       signals: legacySignals,
       checkpoints: legacyCheckpoints,
@@ -198,8 +205,36 @@ export class AnalysisSnapshotMapper {
   ): StrategyEvaluationDTO[] {
     const canonicalIds = ['ScalperV2', 'Momentum', 'Breakout', 'MeanReversion', 'VWAP'];
     return canonicalIds.map(strategyId => {
-      const result = results.find(r => r.strategyId.toLowerCase() === strategyId.toLowerCase());
-      const manifest = registry.getManifest(strategyId);
+      const isMeanReversion = strategyId.toLowerCase() === 'meanreversion';
+      // BUG-04 Fix: Select the best matching timeframe evaluation across all evaluated timeframes
+      // (matching TradingBot's highest-confidence actionable selection) rather than blindly taking results.find()[0].
+      const matchingResults = results.filter(
+        r => r && registry.normalizeStrategyId(r.strategyId).toLowerCase() === strategyId.toLowerCase()
+      );
+      let result: EvaluationResult | undefined = undefined;
+      if (matchingResults.length > 0) {
+        const actionable = matchingResults.filter(r => r.hasSignal && r.metadata?.signal);
+        if (actionable.length > 0) {
+          result = actionable.reduce((best, cur) =>
+            (cur.confidenceScore || 0) > (best.confidenceScore || 0) ? cur : best
+          );
+        } else {
+          const resolveRankScore = (r: EvaluationResult): number => {
+            if (isMeanReversion) {
+              return typeof r.confidenceScore === 'number' && Number.isFinite(r.confidenceScore) ? r.confidenceScore : 0;
+            }
+            const tf = r.metadata?.targetTimeframe;
+            const tfConf = typeof tf === 'string' ? r.metadata?.confidenceScore?.timeframes?.[tf] : undefined;
+            const l = typeof tfConf?.longScore === 'number' && Number.isFinite(tfConf.longScore) ? tfConf.longScore : -1;
+            const s = typeof tfConf?.shortScore === 'number' && Number.isFinite(tfConf.shortScore) ? tfConf.shortScore : -1;
+            const base = typeof r.confidenceScore === 'number' && Number.isFinite(r.confidenceScore) ? r.confidenceScore : 0;
+            return Math.max(l, s, base);
+          };
+          result = matchingResults.reduce((best, cur) =>
+            resolveRankScore(cur) > resolveRankScore(best) ? cur : best
+          );
+        }
+      }
 
       if (!result) {
         return {
@@ -208,6 +243,7 @@ export class AnalysisSnapshotMapper {
           requiredScore: null,
           hasSignal: false,
           signalType: null,
+          timeframe: null,
           qualificationStatus: 'PENDING',
           timestamp,
         };
@@ -225,6 +261,7 @@ export class AnalysisSnapshotMapper {
           requiredScore: null,
           hasSignal: false,
           signalType: null,
+          timeframe: typeof result.metadata?.targetTimeframe === 'string' ? result.metadata.targetTimeframe : null,
           qualificationStatus: 'CONFIGURATION_MISSING',
           timestamp: result.timestamp || timestamp,
           reasoning: ['Authoritative runtime threshold missing or unconfigured'],
@@ -244,6 +281,7 @@ export class AnalysisSnapshotMapper {
           requiredScore,
           hasSignal: false,
           signalType: null,
+          timeframe: null,
           qualificationStatus: 'CONFIGURATION_MISSING',
           timestamp: result.timestamp || timestamp,
           reasoning: ['Authoritative target timeframe missing or unconfigured'],
@@ -274,12 +312,44 @@ export class AnalysisSnapshotMapper {
       let suppressionReason: string | undefined = undefined;
 
       if (hasSignal && signalType) {
-        // Authoritative Directional Score evaluated by SignalEngine for active signal
-        confidenceScore = signalType === 'BUY' ? (longScore ?? result.confidenceScore) : (shortScore ?? result.confidenceScore);
+        // Authoritative Directional Score evaluated by SignalEngine (or MeanReversion custom reversal scorer) for active signal
+        confidenceScore = isMeanReversion
+          ? (typeof result.confidenceScore === 'number' && Number.isFinite(result.confidenceScore) ? result.confidenceScore : null)
+          : (signalType === 'BUY' ? (longScore ?? result.confidenceScore) : (shortScore ?? result.confidenceScore));
         qualificationStatus = 'THRESHOLD_MET';
+      } else if (isMeanReversion) {
+        // BUG-02 Fix: MeanReversion uses its own RSI reversal trigger and calculateReversalConfidence(),
+        // NOT the trend-following ConfidenceEngine. When no reversal signal exists, report MeanReversion's
+        // actual confidenceScore (0) rather than leaking the unused trend ConfidenceEngine longScore/shortScore.
+        confidenceScore = typeof result.confidenceScore === 'number' && Number.isFinite(result.confidenceScore)
+          ? result.confidenceScore
+          : 0;
+        const mrReasoning = Array.isArray(result.metadata?.reasoning) ? result.metadata.reasoning : [];
+        const hasContinuationSuppression = mrReasoning.some((r: string) => r.includes('CONTINUATION'));
+        const hasRiskRejection = mrReasoning.some((r: string) => r.includes('Risk classification'));
+        const hasBelowThreshold = mrReasoning.some((r: string) => r.includes('below required minimum'));
+        if (hasBelowThreshold) {
+          qualificationStatus = 'THRESHOLD_NOT_MET';
+          suppressionReason = 'DIRECTIONAL_THRESHOLD_UNMET';
+        } else if (hasRiskRejection) {
+          qualificationStatus = 'BLOCKED_BY_EXISTING_GATE';
+          suppressionReason = 'RISK_GATE_REJECTED';
+        } else if (hasContinuationSuppression) {
+          qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
+          suppressionReason = 'CONTINUATION_SUPPRESSED';
+        } else {
+          qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
+          suppressionReason = 'NO_REVERSAL_TRIGGER';
+        }
       } else if (longScore !== null && shortScore !== null) {
         // Diagnostic score when no directional signal exists
         confidenceScore = Math.max(longScore, shortScore);
+
+        const stratReasoning = Array.isArray(result.metadata?.reasoning) ? result.metadata.reasoning : [];
+        const hasContinuationSuppression = stratReasoning.some((r: string) => r.includes('CONTINUATION'));
+        const hasNoVwapCross = stratReasoning.some((r: string) => r.includes('No definitive VWAP crossover'));
+        const hasMtfConflict = stratReasoning.some((r: string) => r.includes('[MTF CONFIRMATION]') && r.includes('rejected'));
+        const hasTrendValidationRejected = stratReasoning.some((r: string) => r.includes('[TREND VALIDATION]') && r.includes('rejected'));
 
         if (isNeutralMarket) {
           qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
@@ -290,6 +360,18 @@ export class AnalysisSnapshotMapper {
         } else if (longScore < requiredScore && shortScore < requiredScore) {
           qualificationStatus = 'THRESHOLD_NOT_MET';
           suppressionReason = 'DIRECTIONAL_THRESHOLD_UNMET';
+        } else if (hasContinuationSuppression) {
+          qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
+          suppressionReason = 'CONTINUATION_SUPPRESSED';
+        } else if (hasNoVwapCross) {
+          qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
+          suppressionReason = 'NO_VWAP_CROSSOVER';
+        } else if (hasMtfConflict) {
+          qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
+          suppressionReason = 'MTF_CONFIRMATION_REJECTED';
+        } else if (hasTrendValidationRejected) {
+          qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
+          suppressionReason = 'TREND_STRENGTH_REJECTED';
         } else {
           qualificationStatus = 'NO_DIRECTIONAL_SIGNAL';
           suppressionReason = 'SIGNAL_RULES_REJECTED';
@@ -309,6 +391,7 @@ export class AnalysisSnapshotMapper {
         requiredScore,
         hasSignal,
         signalType,
+        timeframe: targetTf,
         qualificationStatus,
         timestamp: result.timestamp || timestamp,
         reasoning: result.metadata?.reasoning,

@@ -29,7 +29,7 @@ describe('Exchange Adapters & Dynamic Self-Registration Registry Unit Tests', ()
     const config: any = {
       apiKey: 'test-key',
       secret: 'test-secret',
-      environment: 'testnet'
+      environment: 'realnet'
     };
     const adapter = new BybitAdapter();
     await adapter.connect(config);
@@ -46,3 +46,4 @@ describe('Exchange Adapters & Dynamic Self-Registration Registry Unit Tests', ()
     })).rejects.toThrow(/exceeds 36 characters/);
   });
 });
+

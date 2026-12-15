@@ -43,6 +43,21 @@ describe('Canonical AssetClassification', () => {
       expect(isExcludedAsset('COIN/USDT')).toBe(true);
       expect(isExcludedAsset('MSTRUSDT')).toBe(true);
       expect(isExcludedAsset('MSTR/USDT')).toBe(true);
+      expect(isExcludedAsset('MUUSDT')).toBe(true);
+      expect(isExcludedAsset('MU/USDT')).toBe(true);
+      expect(isExcludedAsset('AMDSTOCKUSDT')).toBe(true);
+      expect(isExcludedAsset('ARTYSTOCKUSDT')).toBe(true);
+    });
+
+    it('dynamically excludes any exchange instrument tagged as stock, ETF, commodity, forex, or with marketRegion/underlyingTicker', () => {
+      // Brand-new stock perp not in any static list
+      expect(isExcludedAsset('NEWCORP/USDT', { symbolType: 'stock', marketRegion: 'US', underlyingTicker: 'NEWCORP' })).toBe(true);
+      expect(isExcludedAsset('NEWETF/USDT', { info: { symbolType: 'ETF' } })).toBe(true);
+      expect(isExcludedAsset('NEWCOMM/USDT', { symbolType: 'commodity' })).toBe(true);
+      expect(isExcludedAsset('NEWFX/USDT', { symbolType: 'forex' })).toBe(true);
+      // Native crypto & innovation zone contracts stay eligible
+      expect(isExcludedAsset('SOL/USDT', { symbolType: '', marketRegion: '', underlyingTicker: '' })).toBe(false);
+      expect(isExcludedAsset('NEWCRYPTO/USDT', { symbolType: 'innovation', marketRegion: '', underlyingTicker: '' })).toBe(false);
     });
 
     it('excludes traditional ETFs and leveraged index funds (both concatenated and slash-formatted)', () => {

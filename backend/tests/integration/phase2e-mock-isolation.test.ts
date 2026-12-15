@@ -77,6 +77,7 @@ describe("Phase 2E — Mock-Only Monitoring Isolation Adversarial Tests", () => 
                 return {
                   exchange_name: 'bybit',
                   exchange_environment: 'demo',
+                  exchange_connection_status: 'CONNECTED',
                   exchange_region: 'global',
                   exchange_api_key: 'key_123',
                   exchange_api_secret_encrypted: 'sec_enc',

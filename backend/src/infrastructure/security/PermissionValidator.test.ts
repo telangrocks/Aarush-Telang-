@@ -5,37 +5,37 @@ import { ExchangePermissionSet } from './SecurityPolicy';
 describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', () => {
   it('PermissionValidator allows authorized trading capability on matching environment', () => {
     const permissions: ExchangePermissionSet = {
-      environment: 'mainnet',
+      environment: 'realnet',
       capabilities: new Set(['CAN_READ', 'CAN_TRADE', 'CAN_STREAM']),
     };
 
-    const readRes = PermissionValidator.validatePermission(permissions, 'CAN_READ', 'mainnet');
+    const readRes = PermissionValidator.validatePermission(permissions, 'CAN_READ', 'realnet');
     expect(readRes.isSuccess).toBe(true);
 
-    const tradeRes = PermissionValidator.validatePermission(permissions, 'CAN_TRADE', 'mainnet');
+    const tradeRes = PermissionValidator.validatePermission(permissions, 'CAN_TRADE', 'realnet');
     expect(tradeRes.isSuccess).toBe(true);
   });
 
   it('PermissionValidator rejects read-only credentials attempting CAN_TRADE capability', () => {
     const readOnlyPermissions: ExchangePermissionSet = {
-      environment: 'mainnet',
+      environment: 'realnet',
       capabilities: new Set(['CAN_READ', 'CAN_STREAM']),
     };
 
-    const tradeRes = PermissionValidator.validatePermission(readOnlyPermissions, 'CAN_TRADE', 'mainnet');
+    const tradeRes = PermissionValidator.validatePermission(readOnlyPermissions, 'CAN_TRADE', 'realnet');
     expect(tradeRes.isFailure).toBe(true);
     if (tradeRes.isFailure) {
       expect(tradeRes.error.message).toContain("Missing required capability 'CAN_TRADE'");
     }
   });
 
-  it('PermissionValidator enforces strict environment isolation (testnet vs mainnet)', () => {
+  it('PermissionValidator enforces strict environment isolation (demo vs realnet)', () => {
     const testnetPermissions: ExchangePermissionSet = {
-      environment: 'testnet',
+      environment: 'demo',
       capabilities: new Set(['CAN_READ', 'CAN_TRADE']),
     };
 
-    const mainnetAttempt = PermissionValidator.validatePermission(testnetPermissions, 'CAN_TRADE', 'mainnet');
+    const mainnetAttempt = PermissionValidator.validatePermission(testnetPermissions, 'CAN_TRADE', 'realnet');
     expect(mainnetAttempt.isFailure).toBe(true);
     if (mainnetAttempt.isFailure) {
       expect(mainnetAttempt.error.message).toContain('Environment mismatch');
@@ -101,7 +101,7 @@ describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', (
             Exchange: ['ExchangeHistory'],
           },
         },
-        'mainnet'
+        'realnet'
       );
       expect(subMemberListRes.isValid).toBe(true);
       expect(subMemberListRes.hasTradingPermission).toBe(true);
@@ -119,7 +119,7 @@ describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', (
             Wallet: [],
           },
         },
-        'mainnet'
+        'realnet'
       );
 
       expect(res.isValid).toBe(true);
@@ -141,7 +141,7 @@ describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', (
             Exchange: ['ExchangeHistory'],
           },
         },
-        'mainnet'
+        'realnet'
       );
 
       expect(res.isValid).toBe(true);
@@ -163,7 +163,7 @@ describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', (
             Exchange: ['ExchangeHistory'],
           },
         },
-        'mainnet'
+        'realnet'
       );
 
       expect(onlyWithdrawRes.isValid).toBe(false);
@@ -210,7 +210,7 @@ describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', (
       // Missing Wallet array
       const noWalletRes = PermissionValidator.inspectBybitPermissions(
         { readOnly: 0, permissions: { ContractTrade: ['Order'] } },
-        'mainnet'
+        'realnet'
       );
       expect(noWalletRes.isValid).toBe(false);
       expect(noWalletRes.withdrawalVerificationStatus).toBe('UNRECOGNIZED');
@@ -219,7 +219,7 @@ describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', (
       // Unrecognized category or Wallet token
       const unknownTokenRes = PermissionValidator.inspectBybitPermissions(
         { readOnly: 0, permissions: { ContractTrade: ['Order'], Wallet: ['MysteryTransferMode'] } },
-        'mainnet'
+        'realnet'
       );
       expect(unknownTokenRes.isValid).toBe(false);
       expect(unknownTokenRes.withdrawalVerificationStatus).toBe('UNRECOGNIZED');
@@ -227,3 +227,4 @@ describe('Milestone 3 — PermissionValidator & Capability Policy Unit Tests', (
     });
   });
 });
+

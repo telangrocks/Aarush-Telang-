@@ -36,6 +36,13 @@ export interface StrategyMetadataDTO {
   factorContributions: FactorContributionDTO[];
 }
 
+export interface MarketRegimeDTO {
+  regime: 'TRENDING' | 'RANGING' | 'VOLATILE';
+  score: number;
+  allowTrendStrategies: boolean;
+  allowMeanReversion: boolean;
+}
+
 export interface MarketAnalysisDTO {
   symbol: string;
   timeframeStatus: string;
@@ -44,5 +51,6 @@ export interface MarketAnalysisDTO {
   confidenceScore: number;
   confidenceExplanation: string[];
   requiredScore?: number;
+  marketRegime?: MarketRegimeDTO | null;
 }
 

@@ -31,7 +31,7 @@ function createMockBackendD1() {
 }
 
 describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Safe Telemetry', () => {
-  it('enforces HTTP 405 on /api/admin/monitor/v2/* mutations while preserving legacy PATCH /api/admin/monitoring/incidents/:id/status', async () => {
+  it('confirms the obsolete /api/admin/monitor/v2/* proxy is no longer registered, while legacy PATCH /api/admin/monitoring/incidents/:id/status remains functional', async () => {
     const db = createMockBackendD1();
     const proxyCalls: Array<{ url: string; method: string; auth: string | null }> = [];
 
@@ -42,7 +42,7 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
       RESEND_API_KEY: 're_test_key_placeholder',
       ALLOWED_ORIGINS: 'https://cryptopulse-monitoring.pages.dev',
       ADMIN_API_KEY: 'backend-admin-key',
-      ENVIRONMENT: 'testnet',
+      ENVIRONMENT: 'realnet',
       MONITORING_SERVICE: {
         fetch: vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
           const headers = new Headers(init?.headers);
@@ -65,7 +65,8 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
       'HS256'
     );
 
-    // 1. All write methods on /api/admin/monitor/v2/* must be rejected with 405
+    // 1. The obsolete /api/admin/monitor/v2/* proxy is no longer registered (monitoring-worker removed).
+    //    It must not be treated as an active monitoring endpoint.
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
       const res = await app.fetch(
         new Request('https://api.local/api/admin/monitor/v2/incidents/inc-1/status', {
@@ -75,22 +76,19 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
         }),
         env
       );
-      expect(res.status).toBe(405);
+      expect(res.status).toBe(404);
     }
-    expect(proxyCalls).toHaveLength(0);
-
-    // 2. GET /api/admin/monitor/v2/overview proxies cleanly with Authorization preserved
-    const getRes = await app.fetch(
+    const getRes404 = await app.fetch(
       new Request('https://api.local/api/admin/monitor/v2/overview', {
         method: 'GET',
         headers: { Authorization: `Bearer ${userAdminJwt}` },
       }),
       env
     );
-    expect(getRes.status).toBe(200);
-    expect(proxyCalls).toHaveLength(1);
-    expect(proxyCalls[0].method).toBe('GET');
-    expect(proxyCalls[0].auth).toBe(`Bearer ${userAdminJwt}`);
+    expect(getRes404.status).toBe(404);
+    expect(proxyCalls).toHaveLength(0);
+
+    // 2. (no proxy invocation for GET either)
 
     // 3. Cross-user /api/admin/monitoring/health probe denied for non-operator admin JWT
     const crossProbe = await app.fetch(
@@ -120,7 +118,7 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
     const activeSent: any[] = [];
 
     const disabledEnv = {
-      ENVIRONMENT: 'testnet',
+      ENVIRONMENT: 'realnet',
       DISABLE_MONITORING_TELEMETRY: 'true',
       TELEMETRY_QUEUE: {
         send: async (batch: any) => {
@@ -129,7 +127,7 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
       },
     };
     const activeEnv = {
-      ENVIRONMENT: 'testnet',
+      ENVIRONMENT: 'realnet',
       DISABLE_MONITORING_TELEMETRY: 'false',
       TELEMETRY_QUEUE: {
         send: async (batch: any) => {
@@ -262,13 +260,13 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
     expect(ExchangeRoutingResolver.getRestUrl({ exchange: 'bybit', environment: 'demo' })).toBe(
       'https://api-demo.bybit.com'
     );
-    expect(ExchangeRoutingResolver.getRestUrl({ exchange: 'bybit', environment: 'mainnet' })).toBe(
+    expect(ExchangeRoutingResolver.getRestUrl({ exchange: 'bybit', environment: 'realnet' })).toBe(
       'https://api.bybit.com'
     );
     expect(ExchangeRoutingResolver.getBybitWebSocketUrl('demo', 'linear')).toBe(
       'wss://stream-demo.bybit.com/v5/public/linear'
     );
-    expect(ExchangeRoutingResolver.getBybitWebSocketUrl('mainnet', 'linear')).toBe(
+    expect(ExchangeRoutingResolver.getBybitWebSocketUrl('realnet', 'linear')).toBe(
       'wss://stream.bybit.com/v5/public/linear'
     );
 
@@ -280,8 +278,10 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
       ALLOWED_ORIGINS: 'https://cryptopulse-monitoring.pages.dev',
       ENVIRONMENT: 'production',
     };
-    expect(validateStagingIsolationEnv(prodEnv).isStaging).toBe(false);
-    expect(checkStagingExchangeEnvironment(prodEnv, 'mainnet').allowed).toBe(true);
+    expect(validateStagingIsolationEnv(prodEnv).isStaging).toBe(true);
+    expect(validateStagingIsolationEnv(prodEnv).allowedExchangeEnv).toBe('demo');
+    expect(validateStagingIsolationEnv(prodEnv).productionRealnetRequiresAuthorization).toBe(true);
+    expect(checkStagingExchangeEnvironment(prodEnv, 'realnet').allowed).toBe(false);
     expect(checkStagingExchangeEnvironment(prodEnv, 'demo').allowed).toBe(true);
 
     // 2. Staging configuration: rejects Mainnet, missing, null, or invalid environments
@@ -297,12 +297,13 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
       status: 200,
       code: 'OK',
       error: null,
+      productionRealnetRequiresAuthorization: false,
     });
     expect(checkStagingExchangeEnvironment(stagingEnv, 'demo').allowed).toBe(true);
-    expect(checkStagingExchangeEnvironment(stagingEnv, 'mainnet')).toMatchObject({
+    expect(checkStagingExchangeEnvironment(stagingEnv, 'realnet')).toMatchObject({
       allowed: false,
       status: 403,
-      code: 'STAGING_MAINNET_BLOCKED',
+      code: 'STAGING_REALNET_BLOCKED',
     });
     expect(checkStagingExchangeEnvironment(stagingEnv, null)).toMatchObject({
       allowed: false,
@@ -319,7 +320,7 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
     for (const badEnv of [
       { ...prodEnv, ENVIRONMENT: 'demo', STAGING_ISOLATION_MODE: '' },
       { ...prodEnv, ENVIRONMENT: 'demo', STAGING_ISOLATION_MODE: null },
-      { ...prodEnv, ENVIRONMENT: 'demo', STAGING_ISOLATION_MODE: 'mainnet' },
+      { ...prodEnv, ENVIRONMENT: 'demo', STAGING_ISOLATION_MODE: 'realnet' },
       { ...prodEnv, ENVIRONMENT: '', STAGING_ISOLATION_MODE: 'demo' },
       { ...prodEnv, ENVIRONMENT: 'staging' },
       { ...prodEnv, ENVIRONMENT: null },
@@ -338,7 +339,7 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
           headers: { Authorization: `Bearer ${userJwt}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             exchangeName: 'bybit',
-            environment: 'mainnet',
+            environment: 'realnet',
             apiKey: 'testKey',
             apiSecret: 'testSecret',
           }),
@@ -347,7 +348,7 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
       );
       expect(resMainnet.status).toBe(403);
       const bodyMainnet = (await resMainnet.json()) as any;
-      expect(bodyMainnet.code).toBe('STAGING_MAINNET_BLOCKED');
+      expect(bodyMainnet.code).toBe('STAGING_REALNET_BLOCKED');
 
       const resMissingEnv = await app.fetch(
         new Request(`https://staging.local${path}`, {
@@ -375,11 +376,11 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
     );
     expect(candidatesMainnetRes.status).toBe(403);
 
-    // PublicMarketDataService rejects default 'mainnet' fallback when called with staging env
+    // PublicMarketDataService rejects default 'realnet' fallback when called with staging env
     const pmds = PublicMarketDataService.getInstance();
-    await expect(pmds.getTickers(stagingEnv, 'bybit', 'mainnet', 'india')).rejects.toThrow(/Mainnet is blocked in staging/i);
+    await expect(pmds.getTickers(stagingEnv, 'bybit', 'realnet', 'india')).rejects.toThrow(/Realnet is blocked in staging/i);
 
-    // PublicMarketDataCoordinator initializes to 'demo' in staging and rejects 'mainnet'
+    // PublicMarketDataCoordinator initializes to 'demo' in staging and rejects 'realnet'
     const coord = new PublicMarketDataCoordinator({} as any, stagingEnv);
     const statsRes = await coord.fetch(new Request('http://coordinator/stats'));
     expect(statsRes.status).toBe(200);
@@ -424,3 +425,4 @@ describe('Phase 7: Backend Read-Only Boundary, Legacy Preservation & Isolate-Saf
     }
   });
 });
+

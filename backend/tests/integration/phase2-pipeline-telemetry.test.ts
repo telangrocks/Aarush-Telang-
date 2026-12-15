@@ -809,8 +809,8 @@ describe('Phase 2 Pipeline Telemetry Integration (Stages 1-9)', () => {
     const fcmAlertSpan = allEvents.find((e) => e.stage === 8 && e.eventType === 'FCM_ALERT_DISPATCHED');
     const fcmFillSpan = allEvents.find((e) => e.stage === 8 && e.eventType === 'FCM_FILL_DISPATCHED');
     expect(fcmAlertSpan?.fcmMessageId).toBe('projects/cryptopulse-test/messages/msg_stage8_001');
-    expect(fcmFillSpan?.outputSummary?.hasPlaceholderPnl3).toBe(true);
-    expect(fcmFillSpan?.outputSummary?.hasTimeframe).toBe(false);
+    expect(fcmFillSpan?.outputSummary?.hasPlaceholderPnl3).toBe(false);
+    expect(fcmFillSpan?.outputSummary?.hasTimeframe).toBe(fcmFillSpan?.alertId === 'alert_exec_1');
 
     const stage9Event = allEvents.find((e) => e.stage === 9 && e.spanId === 'spn_android_1');
     expect(stage9Event?.userId).toBe('verified_jwt_user_9');

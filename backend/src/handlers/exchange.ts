@@ -25,7 +25,10 @@ import { LruTtlCache } from "../infrastructure/cache/LruTtlCache";
 import { PublicMarketDataService } from "../infrastructure/market-data/PublicMarketDataService";
 import { isExcludedAsset } from "../domain/trading/AssetClassification";
 import { extractUsdtBalance } from "../utils/balance";
-import { ApprovedCandidateRecord, normalizeCanonicalSymbol } from "../trading-bot";
+import { ApprovedCandidateRecord, normalizeCanonicalSymbol, calculateAtr } from "../trading-bot";
+import { validateRiskParametersOverride } from "../engine/risk/RiskConfigValidator";
+import { MarketRegimeEngine, MarketRegime } from "../engine/regime/MarketRegimeEngine";
+import { DirectionalMtfArbitrator } from "../engine/arbitration/DirectionalMtfArbitrator";
 import {
   emitStageSpan,
   emitBackendErrorSpan,
@@ -339,7 +342,7 @@ export function selectBoundedDiscoveryMarkets(
     if (quote !== 'USDT') continue;
 
     const sym = String(m.symbol || m.id || '').toUpperCase();
-    if (!sym || seenSymbols.has(sym) || isExcludedAsset(sym)) continue;
+    if (!sym || seenSymbols.has(sym) || isExcludedAsset(sym, m)) continue;
     seenSymbols.add(sym);
 
     const t = tickerMap.get(sym) || tickerMap.get(sym.replace('/', ''));
@@ -1340,6 +1343,12 @@ export async function handleGetExchangeBalances(
       });
     }
 
+    const balTelemetryCtx = getTelemetryContext();
+    if (balTelemetryCtx) {
+      balTelemetryCtx.environment = environment;
+      if (!balTelemetryCtx.userId) balTelemetryCtx.userId = userId;
+    }
+
     try {
       decryptedKey = await decrypt(
         { iv: user.exchange_api_key_iv, encrypted: user.exchange_api_key_encrypted, salt: user.exchange_api_key_salt },
@@ -2310,6 +2319,12 @@ export async function handleGetMarketOpportunities(
     }
     const region = resolveCanonicalRoutingRegion(user?.exchange_region);
 
+    const oppTelemetryCtx = getTelemetryContext();
+    if (oppTelemetryCtx) {
+      oppTelemetryCtx.environment = environment;
+      if (!oppTelemetryCtx.userId) oppTelemetryCtx.userId = userId;
+    }
+
     const explicitLightweightMode =
       String(c.req?.query?.("mode") || "").trim().toLowerCase() === "lightweight";
     const rawBudget = c.req?.query?.("budget") ?? c.req?.query?.("tradeAmount");
@@ -2383,6 +2398,7 @@ export async function handleGetMarketOpportunities(
       emitStageSpan({
         journey: "JOURNEY_A_DISCOVERY",
         discoveryCycleId: activeCtx.discoveryCycleId || discoveryCycleId,
+        environment,
         stage: 1,
         tier: "TIER_2",
         eventType: "LIGHTWEIGHT_OVERVIEW_SERVED",
@@ -2600,7 +2616,7 @@ export async function handleGetMarketOpportunities(
 
 import { StrategyRegistry } from "../engine/strategies/StrategyRegistry";
 import { StrategyOrchestrator } from "../engine/orchestrator/StrategyOrchestrator";
-import { MarketDataEngine, AdapterCandleProvider } from "../engine/market-data";
+import { MarketDataEngine, AdapterCandleProvider, CoordinatorCandleProvider } from "../engine/market-data";
 import { AnalysisSnapshotMapper } from "../api/engine/AnalysisSnapshotMapper";
 
 export async function handleGetStrategies(
@@ -3249,6 +3265,12 @@ export async function handleGetTechnicalAnalysis(
       });
     }
 
+    const taTelemetryCtx = getTelemetryContext();
+    if (taTelemetryCtx) {
+      taTelemetryCtx.environment = normEnv;
+      if (!taTelemetryCtx.userId) taTelemetryCtx.userId = userId;
+    }
+
     let apiKey: string | undefined = undefined;
     if (c.env.ENCRYPTION_KEY && user.exchange_api_key_iv && user.exchange_api_key_encrypted) {
       try {
@@ -3291,17 +3313,39 @@ export async function handleGetTechnicalAnalysis(
       }
     }
 
+    const normTaRegion = resolveCanonicalRoutingRegion(user.exchange_region);
     const adapter = await ExchangeManager.getProvider(user.exchange_name as ExchangeName, {
       environment: normEnv,
       apiKey,
       secret,
       password,
-      region: resolveCanonicalRoutingRegion(user.exchange_region),
+      region: normTaRegion,
     });
 
-    // Instantiate AdapterCandleProvider before fetching ticker so that MarketDataEngine.getSnapshot()
-    // inside orchestrator.executeCycle() reuses the cached ticker with 0 duplicate ticker requests.
-    const candleProvider = new AdapterCandleProvider(adapter);
+    // Route public market data (tickers + klines) through region-pinned PublicMarketDataCoordinator
+    // whenever configured so Worker isolates never hit WAF-blocked edge POPs on /v5/market/tickers.
+    const candleProvider = c.env?.PUBLIC_MARKET_COORDINATOR
+      ? new CoordinatorCandleProvider({
+          getSingleTicker: (sym) =>
+            PublicMarketDataService.getInstance().getSingleTicker(
+              c.env,
+              sym,
+              user.exchange_name as ExchangeName,
+              normEnv,
+              normTaRegion
+            ),
+          getKlines: (sym, tf, limit) =>
+            PublicMarketDataService.getInstance().getKlines(
+              c.env,
+              sym,
+              tf,
+              limit,
+              user.exchange_name as ExchangeName,
+              normEnv,
+              normTaRegion
+            ),
+        })
+      : new AdapterCandleProvider(adapter);
     const ticker = await candleProvider.fetchTicker(symbol);
 
     if (!ticker) {
@@ -3477,27 +3521,71 @@ export async function handleGetTechnicalAnalysis(
     }
 
     let accountBalance = 0;
-    try {
-      const balanceResult = await adapter.fetchBalance();
-      accountBalance = extractUsdtBalance(balanceResult, 0);
-    } catch (balErr: unknown) {
-      new StructuredLogger().warn(`[TechnicalAnalysis] Balance fetch non-fatal fallback on ${user.exchange_name}`, { error: String(balErr) });
+    let balanceFetchedViaDo = false;
+    if (c.env?.TRADING_BOTS) {
+      try {
+        const botId = c.env.TRADING_BOTS.idFromName(userId);
+        const bot = c.env.TRADING_BOTS.get(botId);
+        const balResp = await fetchWithTraceContext(
+          bot,
+          new Request(`http://bot/wallet-balance?userId=${encodeURIComponent(userId)}`)
+        );
+        if (balResp.ok) {
+          const balData = await balResp.json<{ success?: boolean; usdtBalance?: number }>();
+          if (typeof balData?.usdtBalance === "number" && Number.isFinite(balData.usdtBalance) && balData.usdtBalance >= 0) {
+            accountBalance = balData.usdtBalance;
+            balanceFetchedViaDo = true;
+          }
+        }
+      } catch (doBalErr: unknown) {
+        new StructuredLogger().warn(`[TechnicalAnalysis] DO wallet-balance proxy non-fatal fallback`, { error: String(doBalErr) });
+      }
+    }
+    if (!balanceFetchedViaDo) {
+      try {
+        const balanceResult = await adapter.fetchBalance();
+        accountBalance = extractUsdtBalance(balanceResult, 0);
+      } catch (balErr: unknown) {
+        new StructuredLogger().warn(`[TechnicalAnalysis] Balance fetch non-fatal fallback on ${user.exchange_name}`, { error: String(balErr) });
+      }
+    }
+
+    if (config?.riskParameters !== undefined) {
+      const riskValidation = validateRiskParametersOverride(config.riskParameters);
+      if (!riskValidation.valid) {
+        c.status(400);
+        return c.json({
+          error: "Invalid risk configuration",
+          code: riskValidation.code,
+          message: riskValidation.error,
+        });
+      }
+      config.riskParameters = {
+        ...config.riskParameters,
+        ...riskValidation.value,
+      };
     }
 
     let results: any[] = [];
     try {
-      results = await orchestrator.executeCycle(symbol, normalizedId, config, accountBalance);
+      // Evaluate all registered strategies on the shared cached candle snapshot so Technical Analysis preview
+      // populates live scores across all five strategy cards (ScalperV2, Momentum, Breakout, MeanReversion, VWAP)
+      // with zero extra exchange calls, while anchoring the primary view to the requested strategy manifest.
+      results = await orchestrator.executeCycle(symbol, undefined, config, accountBalance);
     } catch (cycleErr: unknown) {
       new StructuredLogger().warn(`[TechnicalAnalysis] executeCycle non-fatal fallback for ${symbol}/${normalizedId}`, { error: String(cycleErr) });
     }
 
-    const evalResult = (results && results[0]) || {
-      strategyId: manifest.id,
-      timestamp: Date.now(),
-      confidenceScore: 50,
-      hasSignal: false,
-      metadata: { reasoning: ['Evaluation pending initial cycle'] }
-    };
+    const evalResult =
+      (Array.isArray(results)
+        ? results.find((r: any) => String(r?.strategyId || '').toLowerCase() === manifest.id.toLowerCase()) || results[0]
+        : null) || {
+        strategyId: manifest.id,
+        timestamp: Date.now(),
+        confidenceScore: 0,
+        hasSignal: false,
+        metadata: { reasoning: ['Evaluation pending initial cycle'] }
+      };
 
     let snapshot: any = orchestrator.getLastSnapshot();
     if (!snapshot || snapshot.symbol !== symbol) {
@@ -3517,12 +3605,47 @@ export async function handleGetTechnicalAnalysis(
       }
     }
 
-    const snapshotDto = AnalysisSnapshotMapper.map(evalResult, manifest, snapshot, 'PREVIEW', false);
+    // BUG-06 & BUG-12 Fix: Compute authoritative 1h MarketRegime in Preview Mode (0 extra exchange calls)
+    // and run read-only arbitration on signaling preview strategies for Preview-vs-Live parity.
+    const preview1h = snapshot?.candles?.['1h'];
+    let previewMarketRegime: MarketRegime | null = null;
+    if (Array.isArray(preview1h) && preview1h.length >= 20) {
+      const highs = preview1h.map((k: any) => k.high?.toNumber ? k.high.toNumber() : Number(k.high));
+      const lows = preview1h.map((k: any) => k.low?.toNumber ? k.low.toNumber() : Number(k.low));
+      const closes = preview1h.map((k: any) => k.close?.toNumber ? k.close.toNumber() : Number(k.close));
+      const currentAtr = calculateAtr(highs, lows, closes, 14);
+      previewMarketRegime = MarketRegimeEngine.evaluate(highs, lows, closes, currentAtr);
+    }
+
+    const snapshotDto = AnalysisSnapshotMapper.map(evalResult, manifest, snapshot, 'PREVIEW', false, previewMarketRegime);
+    const evaluatedList = results && results.length > 0 ? results : [evalResult];
     snapshotDto.strategyAnalyses = AnalysisSnapshotMapper.mapStrategyEvaluations(
-      results && results.length > 0 ? results : [evalResult],
+      evaluatedList,
       registry,
       Date.now()
     );
+
+    if (previewMarketRegime && Array.isArray(snapshotDto.strategyAnalyses)) {
+      for (const entry of snapshotDto.strategyAnalyses) {
+        if (!entry.hasSignal || entry.qualificationStatus !== 'THRESHOLD_MET') continue;
+        const normStrat = registry.normalizeStrategyId(entry.strategyId).toLowerCase();
+        const matchingSignals = evaluatedList.filter(
+          (r: any) => r?.hasSignal && r.metadata?.signal && registry.normalizeStrategyId(r.strategyId).toLowerCase() === normStrat
+        );
+        const bestMatch = matchingSignals.length > 0
+          ? matchingSignals.reduce((best: any, cur: any) => (cur.confidenceScore || 0) > (best.confidenceScore || 0) ? cur : best)
+          : null;
+        if (bestMatch) {
+          const arb = DirectionalMtfArbitrator.evaluateCandidate(bestMatch, snapshot, previewMarketRegime);
+          if (!arb.passed) {
+            entry.qualificationStatus = 'BLOCKED_BY_EXISTING_GATE';
+            entry.suppressionReason = arb.gate;
+            entry.gateDetail = arb.reasoning;
+          }
+        }
+      }
+    }
+
     return c.json(snapshotDto);
   } catch (e: unknown) {
     const error = e as Error;

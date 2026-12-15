@@ -31,7 +31,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   it('Scenario 1: Reject malformed order intent (limit order missing price)', () => {
     const pipeline = new ValidationPipeline(true);
     const ctx = new ValidationContext({
-      intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 0 },
+      intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 0 },
     });
 
     const res = pipeline.execute(ctx);
@@ -44,7 +44,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   it('Scenario 2: Reject tick size and step size precision violations', () => {
     const pipeline = new ValidationPipeline(true);
     const ctx = new ValidationContext({
-      intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000.555, quantity: 0.001 },
+      intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000.555, quantity: 0.001 },
       marketRules: { symbol: 'BTC/USDT', tickSize: 0.01, stepSize: 0.001 },
     });
 
@@ -58,7 +58,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   it('Scenario 3: Reject order below minimum notional requirement', () => {
     const pipeline = new ValidationPipeline(true);
     const ctx = new ValidationContext({
-      intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.0001 }, // $5
+      intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.0001 }, // $5
       marketRules: { symbol: 'BTC/USDT', tickSize: 0.1, stepSize: 0.0001, minNotional: 10 },
     });
 
@@ -72,7 +72,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   it('Scenario 4: Reject order exceeding account USDT balance', () => {
     const pipeline = new ValidationPipeline(true);
     const ctx = new ValidationContext({
-      intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 60000, quantity: 1 },
+      intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 60000, quantity: 1 },
       marketRules: { symbol: 'BTC/USDT', tickSize: 0.1, stepSize: 0.001, minNotional: 10 },
       accountBalanceUsdt: 500, // Insufficient for $60,000 order
     });
@@ -97,7 +97,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
     };
 
     const ctx = new ValidationContext({
-      intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.1, clientOrderId: 'ord_dup_attempt' },
+      intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.1, clientOrderId: 'ord_dup_attempt' },
       marketRules: { symbol: 'BTC/USDT', tickSize: 0.1, stepSize: 0.001, minNotional: 10 },
       accountBalanceUsdt: 10000,
       journalCheckpoints: [activeRecord],
@@ -113,7 +113,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   it('Scenario 6: Reject all order placements when emergency kill switch is active', () => {
     const pipeline = new ValidationPipeline(true);
     const ctx = new ValidationContext({
-      intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.1 },
+      intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.1 },
       marketRules: { symbol: 'BTC/USDT', tickSize: 0.1, stepSize: 0.001, minNotional: 10 },
       accountBalanceUsdt: 10000,
       riskLimits: { isKillSwitchActive: true },
@@ -129,7 +129,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   it('Scenario 7: Full-scan mode collects all validation errors without aborting early', () => {
     const pipeline = new ValidationPipeline(false); // Fail fast disabled
     const ctx = new ValidationContext({
-      intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 0, quantity: 0.00001 },
+      intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 0, quantity: 0.00001 },
       marketRules: { symbol: 'BTC/USDT', tickSize: 0.1, stepSize: 0.001, minNotional: 10 },
       accountBalanceUsdt: 100,
     });
@@ -149,7 +149,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
         intent: {
           userId: 'u1',
           exchangeId: 'binance',
-          environment: 'mainnet',
+          environment: 'realnet',
           symbol: 'BTC/USDT',
           side: 'buy',
           type: 'limit',
@@ -183,7 +183,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
         intent: {
           userId: 'usr_1',
           exchangeId: 'binance',
-          environment: 'mainnet',
+          environment: 'realnet',
           symbol: 'BTC/USDT',
           side: 'buy',
           type: 'limit',
@@ -216,7 +216,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
         intent: {
           userId: 'usr_1',
           exchangeId: 'binance',
-          environment: 'mainnet',
+          environment: 'realnet',
           symbol: 'BTC/USDT',
           side: 'buy',
           type: 'limit',
@@ -234,7 +234,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   describe('TradingPolicyEngine Business & Risk Policy Validators', () => {
     it('KillSwitchValidator returns KILL_SWITCH_ACTIVE when kill switch is active', () => {
       const ctx = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
         riskLimits: { isKillSwitchActive: true },
       });
 
@@ -245,7 +245,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
     it('DailyLossLimitValidator blocks orders when daily loss limit reached', () => {
       const ctx = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
         riskLimits: { maxDailyLossUsdt: 500, currentDailyLossUsdt: 550 },
       });
 
@@ -256,7 +256,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
     it('CooldownValidator blocks order within cooldown window', () => {
       const ctx = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
         riskLimits: { lastTradeTimestamp: Date.now() - 100, cooldownMs: 1000 },
       });
 
@@ -267,7 +267,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
     it('MaxOrderNotionalLimitValidator blocks orders exceeding max notional', () => {
       const ctx = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 1 },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 1 },
         riskLimits: { maxOrderNotionalUsdt: 10000 },
       });
 
@@ -280,7 +280,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
   describe('CapabilityValidationAdapter & SafetyTelemetry', () => {
     it('CapabilityValidator rejects unsupported futures leverage', () => {
       const ctx = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', leverage: 10 },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', leverage: 10 },
         capabilities: {
           ...DEFAULT_CAPABILITIES,
           supportsFutures: false,
@@ -311,7 +311,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
         intent: {
           userId: 'usr_1',
           exchangeId: 'binance',
-          environment: 'mainnet',
+          environment: 'realnet',
           symbol: 'BTC/USDT',
           side: 'buy',
           type: 'limit',
@@ -325,7 +325,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
     it('OrderIntentValidator rejects limit order missing price with MISSING_LIMIT_PRICE and POST_ONLY on market orders with INVALID_POST_ONLY', () => {
       const missingPrice = OrderIntentValidator(
         new ValidationContext({
-          intent: { userId: 'usr_1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 0 },
+          intent: { userId: 'usr_1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 0 },
         })
       );
       expect(missingPrice.isValid).toBe(false);
@@ -333,7 +333,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
       const postOnlyMarket = OrderIntentValidator(
         new ValidationContext({
-          intent: { userId: 'usr_1', exchangeId: 'binance', environment: 'mainnet', symbol: 'ETH/USDT', side: 'buy', type: 'market', postOnly: true },
+          intent: { userId: 'usr_1', exchangeId: 'binance', environment: 'realnet', symbol: 'ETH/USDT', side: 'buy', type: 'market', postOnly: true },
         })
       );
       expect(postOnlyMarket.isValid).toBe(false);
@@ -342,21 +342,21 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
     it('SymbolValidator fails when market rules are missing', () => {
       const ctx = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit' },
       });
       expect(SymbolValidator(ctx).isValid).toBe(false);
     });
 
     it('TickSizeValidator and StepSizeValidator validate modulo precision on valid and invalid values', () => {
       const ctxValid = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000.5, quantity: 0.002 },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000.5, quantity: 0.002 },
         marketRules: { symbol: 'BTC/USDT', tickSize: 0.1, stepSize: 0.001 },
       });
       expect(TickSizeValidator(ctxValid).isValid).toBe(true);
       expect(StepSizeValidator(ctxValid).isValid).toBe(true);
 
       const ctxInvalid = new ValidationContext({
-        intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000.55, quantity: 0.0025 },
+        intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000.55, quantity: 0.0025 },
         marketRules: { symbol: 'BTC/USDT', tickSize: 0.1, stepSize: 0.001 },
       });
       expect(TickSizeValidator(ctxInvalid).isValid).toBe(false);
@@ -366,7 +366,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
     it('NotionalValidator and MinMaxQuantityValidator enforce minNotional and minQty error codes', () => {
       const lowNotional = NotionalValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.0001 },
+          intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 50000, quantity: 0.0001 },
           marketRules: { symbol: 'BTC/USDT', minNotional: 10 },
         })
       );
@@ -375,7 +375,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
       const lowQty = MinMaxQuantityValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 0.00001 },
+          intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 0.00001 },
           marketRules: { symbol: 'BTC/USDT', minQty: 0.001 },
         })
       );
@@ -386,7 +386,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
     it('BalanceValidator, LeverageValidator, and PositionValidator enforce account and position limits', () => {
       const lowBal = BalanceValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 60000, quantity: 1 },
+          intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', price: 60000, quantity: 1 },
           accountBalanceUsdt: 500,
         })
       );
@@ -395,7 +395,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
       const highLev = LeverageValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'bybit', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', leverage: 50 },
+          intent: { userId: 'u1', exchangeId: 'bybit', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', leverage: 50 },
           riskLimits: { maxLeverage: 20 },
         })
       );
@@ -404,7 +404,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
       const reduceOnlyNoPos = PositionValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'ETH/USDT', side: 'sell', type: 'market', reduceOnly: true },
+          intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'ETH/USDT', side: 'sell', type: 'market', reduceOnly: true },
           openPositions: [],
         })
       );
@@ -415,7 +415,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
     it('DuplicateOrderValidator passes unique orders and rejects duplicate clientOrderId and intentHash', () => {
       const uniqueRes = DuplicateOrderValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', clientOrderId: 'ord_new_123', intentHash: 'hash_new_123' },
+          intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', clientOrderId: 'ord_new_123', intentHash: 'hash_new_123' },
           journalCheckpoints: [],
         })
       );
@@ -423,7 +423,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
       const dupClientRes = DuplicateOrderValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', clientOrderId: 'ord_dup_999' },
+          intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', clientOrderId: 'ord_dup_999' },
           journalCheckpoints: [
             { clientOrderId: 'ord_dup_999', workflowId: 'wf_1', intentHash: 'hash_original', state: 'SUBMITTING', payload: {}, createdAt: Date.now(), updatedAt: Date.now() },
           ],
@@ -434,7 +434,7 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
 
       const dupHashRes = DuplicateOrderValidator(
         new ValidationContext({
-          intent: { userId: 'u1', exchangeId: 'binance', environment: 'mainnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', intentHash: 'hash_dup_555' },
+          intent: { userId: 'u1', exchangeId: 'binance', environment: 'realnet', symbol: 'BTC/USDT', side: 'buy', type: 'limit', intentHash: 'hash_dup_555' },
           journalCheckpoints: [
             { clientOrderId: 'ord_other', workflowId: 'wf_1', intentHash: 'hash_dup_555', state: 'COMMITTED', payload: {}, createdAt: Date.now(), updatedAt: Date.now() },
           ],
@@ -445,3 +445,4 @@ describe('Milestone 9 — Comprehensive Trading Safety & Validation Engine Test 
     });
   });
 });
+

@@ -17,8 +17,18 @@ export function evaluateVolume(indicators: TimeframeIndicators, _config: Conditi
       volumeTrend = 'DECREASING';
     }
 
-    // A simple confirmation rule: If volume increased by more than a threshold, e.g., 20%
-    if (currentVol.volumeChangePercent > 20) {
+    // Volume confirmation requires current candle volume >= 1.2x trailing averageVolume (+20% above average).
+    // Falls back to volumeChangePercent > 20 only when synthetic test snapshots omit currentVolume.
+    if (
+      typeof currentVol.currentVolume === 'number' &&
+      Number.isFinite(currentVol.currentVolume) &&
+      Number.isFinite(currentVol.averageVolume) &&
+      currentVol.averageVolume > 0
+    ) {
+      if (currentVol.currentVolume >= currentVol.averageVolume * 1.2) {
+        volumeConfirmation = true;
+      }
+    } else if (currentVol.volumeChangePercent > 20) {
       volumeConfirmation = true;
     }
   }

@@ -20,6 +20,7 @@ import {
   MAX_ACTIVE_REFRESH_TOKENS,
 } from "./auth";
 import { sendEmail, buildVerificationEmail } from "../services/email";
+import { fetchWithTraceContext } from "../infrastructure/monitoring/PipelineTelemetry";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/;
@@ -926,7 +927,7 @@ export async function handleDeleteAccount(
       try {
         const botId = c.env.TRADING_BOTS.idFromName(payload.sub);
         const bot = c.env.TRADING_BOTS.get(botId);
-        await bot.fetch("http://bot/deactivate");
+        await fetchWithTraceContext(bot, "http://bot/deactivate");
       } catch (botErr) {
         console.warn("Failed to deactivate bot on account deletion:", botErr);
       }

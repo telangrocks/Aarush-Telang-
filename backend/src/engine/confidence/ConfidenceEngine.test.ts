@@ -16,8 +16,8 @@ describe('ConfidenceEngine', () => {
             trendDirection: 'UP'
           },
           momentum: {
-            rsiState: 'OVERBOUGHT', // 50
-            macdDirection: 'BULLISH' // 50
+            rsiState: 'NEUTRAL', // Healthy non-overbought momentum
+            macdDirection: 'BULLISH'
           },
           volatility: {
             atrState: 'EXPANDING' // 100

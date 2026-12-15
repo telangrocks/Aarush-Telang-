@@ -14,7 +14,7 @@ describe('Milestone 10 — ExchangeOrchestrator Pipeline Integration Unit Tests'
       intent: {
         userId: 'usr_1',
         exchangeId: 'binance',
-        environment: 'mainnet',
+        environment: 'realnet',
         symbol: 'BTC/USDT',
         side: 'buy',
         type: 'limit',
@@ -53,7 +53,7 @@ describe('Milestone 10 — ExchangeOrchestrator Pipeline Integration Unit Tests'
       intent: {
         userId: 'usr_1',
         exchangeId: 'binance',
-        environment: 'mainnet',
+        environment: 'realnet',
         symbol: 'BTC/USDT',
         side: 'buy',
         type: 'limit',
@@ -77,3 +77,4 @@ describe('Milestone 10 — ExchangeOrchestrator Pipeline Integration Unit Tests'
     expect(exchangeCalled).toBe(false); // Exchange adapter NEVER invoked!
   });
 });
+

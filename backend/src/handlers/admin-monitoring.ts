@@ -18,7 +18,14 @@ import {
   IncidentStatus,
   validateMonitoringEvent
 } from '../infrastructure/monitoring/MonitoringEvent';
-import { createScopedTelemetryEmitter, validateStagingIsolationEnv } from '../infrastructure/monitoring/PipelineTelemetry';
+import {
+  createScopedTelemetryEmitter,
+  fetchWithTraceContext,
+  getTelemetryContext,
+  resolveRequestTraceId,
+  sanitizeTraceId,
+  validateStagingIsolationEnv,
+} from '../infrastructure/monitoring/PipelineTelemetry';
 import { PipelineTelemetryEvent, normalizeEnvironmentMode } from '../../../shared/monitoring';
 
 /**
@@ -43,9 +50,9 @@ export async function handleGetFleetOverview(c: Context<{ Bindings: Env }>) {
         totalUsers = uTotal?.c ?? 0;
 
         const uActive = await c.env.DB.prepare(
-          'SELECT COUNT(DISTINCT user_id) as c FROM audit_log WHERE timestamp >= ?'
+          'SELECT COUNT(DISTINCT user_id) as c FROM audit_log WHERE created_at >= ?'
         )
-          .bind(dayAgoSec * 1000)
+          .bind(new Date(dayAgoSec * 1000).toISOString())
           .first<{ c: number }>();
         activeUsers24h = uActive?.c ?? 0;
 
@@ -400,14 +407,14 @@ export async function handleGetComponentHealth(c: Context<{ Bindings: Env }>) {
     if (c.env.PUBLIC_MARKET_COORDINATOR) {
       try {
         const stagingCfg = validateStagingIsolationEnv(c.env);
-        const coordEnv = stagingCfg.isStaging ? (stagingCfg.allowedExchangeEnv || 'demo') : 'mainnet';
+        const coordEnv = stagingCfg.isStaging ? (stagingCfg.allowedExchangeEnv || 'demo') : 'realnet';
         const coordRegion = stagingCfg.isStaging ? 'india' : 'aws-eu-central-1';
         const coordId = c.env.PUBLIC_MARKET_COORDINATOR.idFromName(`bybit:${coordEnv}:${coordRegion}`);
         const coordStub = c.env.PUBLIC_MARKET_COORDINATOR.get(coordId);
         const statsUrl = stagingCfg.isStaging
           ? `http://coordinator/stats?environment=${coordEnv}&region=${coordRegion}`
           : 'http://coordinator/stats';
-        const res = await coordStub.fetch(statsUrl);
+        const res = await fetchWithTraceContext(coordStub, statsUrl);
         if (res.ok) {
           coordinatorStats = await res.json();
         }
@@ -427,7 +434,7 @@ export async function handleGetComponentHealth(c: Context<{ Bindings: Env }>) {
       try {
         const botId = c.env.TRADING_BOTS.idFromName(probeUserId);
         const botStub = c.env.TRADING_BOTS.get(botId);
-        const res = await botStub.fetch('http://do/internal/monitor-state', { method: 'GET' });
+        const res = await fetchWithTraceContext(botStub, 'http://do/internal/monitor-state', { method: 'GET' });
         if (res.ok) {
           tradingBotState = await res.json();
         }
@@ -513,7 +520,7 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
     // 1. Strict payload size limit (max 4KB legacy incident, 32KB bounded Stage 9 batch)
     const rawString = JSON.stringify(rawBody);
     const maxBytes = isStage9Batch ? STAGE9_MAX_BODY_BYTES : 4096;
-    if (rawString.length > maxBytes) {
+    if (new TextEncoder().encode(rawString).length > maxBytes) {
       return c.json(
         {
           error: 'Payload Too Large',
@@ -603,6 +610,7 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
         isClientReport ? 'android-app' : 'crypto-pulse-backend',
         c.env
       );
+      const requestTraceId = getTelemetryContext()?.traceId ?? resolveRequestTraceId(c.req.raw.headers);
       const acceptedIds: string[] = [];
 
       for (const rawItem of items) {
@@ -660,8 +668,26 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
           outputSummaryObj.errorMessage = item.errorMessage.slice(0, 300);
         }
 
+        const incomingTraceId =
+          typeof item.traceId === 'string' ? sanitizeTraceId(item.traceId.slice(0, 80)) : null;
+        const eventTraceId = incomingTraceId ?? requestTraceId;
+
         const emitted = emitter.emit({
+          eventId:
+            typeof item.eventId === 'string' && item.eventId.trim()
+              ? item.eventId.trim().slice(0, 100)
+              : typeof item.spanId === 'string' && item.spanId.trim()
+                ? `legacy:${item.spanId.trim().slice(0, 80)}`
+                : undefined,
           spanId: typeof item.spanId === 'string' && item.spanId.trim() ? item.spanId.trim().slice(0, 80) : undefined,
+          otelSpanId:
+            typeof item.otelSpanId === 'string' && item.otelSpanId.trim()
+              ? item.otelSpanId.trim().slice(0, 80)
+              : undefined,
+          parentSpanId:
+            typeof item.parentSpanId === 'string' && item.parentSpanId.trim()
+              ? item.parentSpanId.trim().slice(0, 80)
+              : undefined,
           contractVersion:
             typeof item.contractVersion === 'number' && Number.isFinite(item.contractVersion)
               ? Math.trunc(item.contractVersion)
@@ -669,12 +695,13 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
           journey,
           stage,
           tier: stage === 7 || stage >= 8 ? 'TIER_1' : 'TIER_2',
+          // Never fall back to infrastructure c.env.ENVIRONMENT; missing/invalid becomes 'unknown'.
           environment: normalizeEnvironmentMode(
-            (typeof item.environment === 'string' ? item.environment : undefined) ?? c.env.ENVIRONMENT
+            typeof item.environment === 'string' ? item.environment : undefined
           ),
           userId: verifiedUserId,
           botId: derivedBotId,
-          traceId: typeof item.traceId === 'string' ? item.traceId.slice(0, 80) : undefined,
+          traceId: eventTraceId,
           cycleId: typeof item.cycleId === 'string' ? item.cycleId.slice(0, 80) : undefined,
           alertId: typeof item.alertId === 'string' ? item.alertId.slice(0, 100) : undefined,
           orderId: typeof item.orderId === 'string' ? item.orderId.slice(0, 100) : undefined,
@@ -718,28 +745,69 @@ export async function handleReportClientIncident(c: Context<{ Bindings: Env }>) 
       }
 
       let deliveryMilestone: string = 'EVENT_CREATED';
+      let deliveryStatus: string = 'ACCEPTED_NO_SINK';
+      let deliveryTarget: string = 'none';
+      let delivered = false;
+      let storedInFallback = false;
+      let deliveredCount = 0;
+      let storedCount = 0;
+      let failedCount = 0;
+      let deliveryProtocol: string | undefined;
+      let deliveryError: string | null = null;
+      let success = true;
+
       const safeWaitUntil = getSafeWaitUntil(c);
       try {
-        const flushRes = await emitter.flush();
-        const stats = emitter.getHealthStats();
-        deliveryMilestone =
-          stats.queueAccepted > 0 || stats.httpFallbackSucceeded > 0 || flushRes.sentEvents > 0
-            ? 'QUEUE_ACCEPTED'
-            : stats.queueSendAttempted > 0
-              ? 'QUEUE_SEND_ATTEMPTED'
-              : 'EVENT_CREATED';
+        const flushRes = await emitter.flushWithDetails();
+        deliveryMilestone = flushRes.deliveryMilestone;
+        deliveryStatus = flushRes.deliveryStatus;
+        deliveryTarget = flushRes.deliveryTarget;
+        deliveredCount = flushRes.deliveredEvents;
+        storedCount = flushRes.storedEvents;
+        failedCount = flushRes.failedEvents;
+        deliveryProtocol = flushRes.deliveryProtocol;
+        deliveryError = flushRes.lastError;
+        delivered = flushRes.deliveryStatus === 'DELIVERED';
+        storedInFallback = flushRes.deliveryStatus === 'STORED_FOR_FORWARDING';
+        success = delivered || storedInFallback;
       } catch {
         emitter.scheduleFlush(safeWaitUntil);
+        deliveryStatus = 'ACCEPTED_ASYNC';
+        deliveryTarget = 'async_background';
+        deliveryMilestone = 'EVENT_CREATED';
+        delivered = false;
+        storedInFallback = false;
+        deliveryError = 'synchronous_flush_failed_scheduled_async';
+        success = false;
       }
+
+      // Existing Android APKs treat every HTTP 2xx response as Sent and immediately delete
+      // the persisted batch from disk. Only synchronously confirmed DELIVERED or durably
+      // confirmed STORED_FOR_FORWARDING may return HTTP 202. ACCEPTED_ASYNC (unconfirmed
+      // waitUntil), ACCEPTED_NO_SINK, DELIVERY_FAILED, and PARTIAL_FAILURE return HTTP 503
+      // so existing APKs retain and retry their telemetry.
+      const httpStatus =
+        deliveryStatus === 'DELIVERED' || deliveryStatus === 'STORED_FOR_FORWARDING'
+          ? 202
+          : 503;
 
       return c.json(
         {
-          success: true,
+          success,
           accepted: acceptedIds.length,
           ids: acceptedIds,
-          deliveryMilestone
+          delivered,
+          storedInFallback,
+          deliveryStatus,
+          deliveryMilestone,
+          deliveryTarget,
+          deliveredCount,
+          storedCount,
+          failedCount,
+          ...(deliveryProtocol ? { deliveryProtocol } : {}),
+          ...(deliveryError ? { error: deliveryError } : {})
         },
-        202
+        httpStatus
       );
     }
 

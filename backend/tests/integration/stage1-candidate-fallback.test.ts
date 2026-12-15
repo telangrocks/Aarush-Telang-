@@ -2051,7 +2051,8 @@ describe('Stage 1 Integration Test Suite: Strategy Evaluation & Safe Fallback', 
         Array.from({ length: 60 }, (_, i) => {
           const openTime = endTime - (60 - i) * stepMs;
           const close = Number((100 + i * 0.2).toFixed(4));
-          const wick = volatileLowScore && i <= 10 ? 0.76 : 0.5;
+          // Recent volatility expansion on the latest 14 candles (tail of ascending series)
+          const wick = volatileLowScore && i >= 46 ? 1.20 : 0.5;
           return {
             timestamp: openTime,
             openTime,

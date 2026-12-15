@@ -7,6 +7,7 @@ export interface MACDResult {
 export interface VolumeResult {
   averageVolume: number;
   volumeChangePercent: number;
+  currentVolume?: number;
 }
 
 export interface TimeframeIndicators {

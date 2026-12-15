@@ -10,7 +10,7 @@ export async function computeAccountFingerprint(params: {
   const enc = new TextEncoder();
   const secret = params.serverSecret || "cryptopulse_account_binding_server_secret_default";
   const canonicalExchange = (params.exchangeName || "").toLowerCase().trim();
-  const canonicalEnv = (params.environment || "mainnet").toLowerCase().trim();
+  const canonicalEnv = (params.environment || "realnet").toLowerCase().trim();
   const rawId = (params.accountIdentifier || "").trim();
 
   // Hash raw account credential identifier with SHA-256 so raw keys are never in plaintext HMAC input

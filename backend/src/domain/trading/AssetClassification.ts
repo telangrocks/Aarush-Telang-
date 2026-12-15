@@ -32,21 +32,87 @@ export const COMMODITY_BASE_ASSETS: ReadonlySet<string> = new Set([
   'XPD',   // Palladium
   'USOIL', // WTI Crude Oil
   'BRENT', // Brent Crude Oil
+  'BZ',    // Brent Crude Oil (Bybit linear ticker)
+  'CL',    // WTI Crude Oil (Bybit linear ticker)
 ]);
 
 /**
+ * Exchange-reported non-crypto instrument types (e.g. Bybit V5 /v5/market/instruments-info
+ * `symbolType` values: "stock", "ETF", "commodity", "forex").
+ */
+export const NON_CRYPTO_SYMBOL_TYPES: ReadonlySet<string> = new Set([
+  'stock',
+  'equity',
+  'etf',
+  'commodity',
+  'forex',
+  'fx',
+  'index',
+  'tradfi',
+]);
+
+/**
+ * Suffixes explicitly used by exchanges for tokenized stock / TradFi contracts
+ * (e.g. AMDSTOCKUSDT, ARTYSTOCKUSDT).
+ */
+const TRADFI_SYMBOL_SUFFIX_REGEX = /(STOCK|ETF)(USDT|USDC|USD)?$/i;
+
+/**
  * TradFi equity and ETF base assets explicitly excluded from Linear Perpetual universe.
- * Bybit V5 Linear instruments classify tokenized equities and ETFs under category="linear"
- * and contractType="LinearPerpetual" alongside crypto. Therefore, equity & ETF exclusion
- * is enforced by base asset identification.
+ * Serves as a defense-in-depth fallback when raw exchange instrument metadata (`symbolType`,
+ * `marketRegion`, `underlyingTicker`) is not available to the caller.
  */
 export const TRADFI_EQUITY_AND_ETF_BASE_ASSETS: ReadonlySet<string> = new Set([
   // High-cap & volatile tokenized equities
   'NVDA', 'TSLA', 'AAPL', 'MSFT', 'AMZN', 'GOOGL', 'GOOG', 'META',
   'COIN', 'MSTR', 'AMD', 'NFLX', 'PLTR', 'INTC', 'BABA', 'DIS',
+  'MU', 'AVGO', 'ORCL', 'ARM', 'TSM', 'SMCI', 'SNDK', 'SKHYNIX',
+  'HOOD', 'CRCL', 'UBER', 'SPOT', 'ABNB', 'CRWD', 'PANW', 'SHOP',
+  'PYPL', 'JPM', 'GS', 'LLY', 'XOM', 'BA', 'WMT', 'COST', 'AMC', 'GME',
+  'AAL', 'AMAT', 'QCOM', 'TXN', 'ASML', 'MRVL', 'ADBE', 'CRM', 'NOW',
   // Leveraged & traditional ETFs / Index perpetuals
   'SOXL', 'SOXS', 'QQQ', 'SPY', 'IWM', 'TQQQ', 'SQQQ', 'ARKK',
+  'BITO', 'CONL', 'GLD', 'SLV', 'AMDL', 'DRAM', 'EWJ', 'EIDO',
+  // Forex linear contracts
+  'EURUSD', 'GBPUSD', 'USDJPY', 'USDBRL',
 ]);
+
+export interface AssetInstrumentMetadata {
+  symbolType?: string | null;
+  marketRegion?: string | null;
+  underlyingTicker?: string | null;
+  info?: {
+    symbolType?: string | null;
+    marketRegion?: string | null;
+    underlyingTicker?: string | null;
+  } | null;
+}
+
+/**
+ * Inspects exchange instrument metadata (e.g. Bybit V5 /v5/market/instruments-info)
+ * to deterministically identify non-crypto TradFi contracts (stocks, ETFs, commodities, forex)
+ * even for newly listed tickers not yet present in static fallback sets.
+ */
+export function isNonCryptoInstrumentMetadata(meta?: AssetInstrumentMetadata | null): boolean {
+  if (!meta || typeof meta !== 'object') return false;
+
+  const rawSymbolType = String(meta.symbolType ?? meta.info?.symbolType ?? '').trim().toLowerCase();
+  if (rawSymbolType && NON_CRYPTO_SYMBOL_TYPES.has(rawSymbolType)) {
+    return true;
+  }
+
+  const rawMarketRegion = String(meta.marketRegion ?? meta.info?.marketRegion ?? '').trim();
+  if (rawMarketRegion.length > 0) {
+    return true;
+  }
+
+  const rawUnderlyingTicker = String(meta.underlyingTicker ?? meta.info?.underlyingTicker ?? '').trim();
+  if (rawUnderlyingTicker.length > 0) {
+    return true;
+  }
+
+  return false;
+}
 
 const KNOWN_QUOTES = ['USDT', 'USDC', 'BUSD', 'USD', 'BTC', 'ETH', 'EUR', 'INR'] as const;
 
@@ -78,8 +144,14 @@ export function extractBaseAsset(symbol: string): string {
  * Canonical exclusion predicate.
  * Returns true if an asset must be excluded from scanning, candidate pools, and execution.
  */
-export function isExcludedAsset(symbolStr: string): boolean {
+export function isExcludedAsset(symbolStr: string, instrumentMeta?: AssetInstrumentMetadata | null): boolean {
   if (!symbolStr) return true;
+
+  // 0. Authoritative exchange instrument metadata (catches all 330+ Bybit stock/ETF/commodity/forex perps dynamically)
+  if (isNonCryptoInstrumentMetadata(instrumentMeta)) {
+    return true;
+  }
+
   const clean = String(symbolStr).trim().toUpperCase();
   const base = extractBaseAsset(clean);
 
@@ -93,8 +165,13 @@ export function isExcludedAsset(symbolStr: string): boolean {
     return true;
   }
 
-  // 3. TradFi Equities & ETFs (Tokenized stocks, leveraged & traditional ETFs)
-  if (TRADFI_EQUITY_AND_ETF_BASE_ASSETS.has(base) || TRADFI_EQUITY_AND_ETF_BASE_ASSETS.has(clean)) {
+  // 3. TradFi Equities, ETFs & Forex (Tokenized stocks, leveraged & traditional ETFs)
+  if (
+    TRADFI_EQUITY_AND_ETF_BASE_ASSETS.has(base) ||
+    TRADFI_EQUITY_AND_ETF_BASE_ASSETS.has(clean) ||
+    TRADFI_SYMBOL_SUFFIX_REGEX.test(clean) ||
+    TRADFI_SYMBOL_SUFFIX_REGEX.test(base)
+  ) {
     return true;
   }
 

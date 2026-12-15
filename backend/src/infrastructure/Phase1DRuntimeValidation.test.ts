@@ -62,9 +62,9 @@ describe('Phase 1D – Production Stabilization & Runtime Validation Suite', () 
 
   it('3. ProviderPool Leak-Free Verification: SHA-256 keys, LRU eviction, and TTL expiration', async () => {
     const pool = new ProviderPool(2, 50); // Capacity 2, 50ms TTL
-    const key1 = await pool.generateCacheKey('bybit', 'mainnet', 'keyA', 'secA');
-    const key2 = await pool.generateCacheKey('bybit', 'mainnet', 'keyB', 'secB');
-    const key3 = await pool.generateCacheKey('bybit', 'mainnet', 'keyC', 'secC');
+    const key1 = await pool.generateCacheKey('bybit', 'realnet', 'keyA', 'secA');
+    const key2 = await pool.generateCacheKey('bybit', 'realnet', 'keyB', 'secB');
+    const key3 = await pool.generateCacheKey('bybit', 'realnet', 'keyC', 'secC');
 
     const p1 = ExchangeRegistry.create('bybit');
     const p2 = ExchangeRegistry.create('bybit');
@@ -259,7 +259,7 @@ describe('Phase 1D – Production Stabilization & Runtime Validation Suite', () 
     const creds: UserExchangeCredentials = {
       userId: 'usr_1',
       exchangeName: 'binance',
-      environment: 'mainnet',
+      environment: 'realnet',
       apiKey: 'k123',
       encryptedSecret: 'sec_enc',
       secretIv: 'iv_123',
@@ -269,3 +269,4 @@ describe('Phase 1D – Production Stabilization & Runtime Validation Suite', () 
     expect(queryRun).toBe(true);
   });
 });
+

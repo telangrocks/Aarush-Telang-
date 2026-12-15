@@ -76,8 +76,16 @@ export class MarketOpportunityScanner {
 
   /**
    * Executes a complete discovery cycle across the entire eligible market universe.
+   * When `lightweightOnly: true` is passed, stops strictly after Stage 2 market/ticker
+   * quality screening and NEVER triggers any historical candle/kline retrieval.
    */
-  public async scan(options?: { markets?: any[]; tickers?: any[]; tradeAmountUsdt?: number; orderType?: string }): Promise<ScannerScanResult> {
+  public async scan(options?: {
+    markets?: any[];
+    tickers?: any[];
+    tradeAmountUsdt?: number;
+    orderType?: string;
+    lightweightOnly?: boolean;
+  }): Promise<ScannerScanResult> {
     const startTime = performance.now();
     const cycleTimestamp = Date.now();
     const cycleId = crypto.randomUUID();
@@ -98,7 +106,13 @@ export class MarketOpportunityScanner {
     cycleTimestamp: number,
     cycleId: string,
     discoveryCycleId: string,
-    options?: { markets?: any[]; tickers?: any[]; tradeAmountUsdt?: number; orderType?: string }
+    options?: {
+      markets?: any[];
+      tickers?: any[];
+      tradeAmountUsdt?: number;
+      orderType?: string;
+      lightweightOnly?: boolean;
+    }
   ): Promise<ScannerScanResult> {
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -136,7 +150,7 @@ export class MarketOpportunityScanner {
       const quote = String(m.quote || '').toUpperCase();
       if (quote !== 'USDT') continue;
       const sym = m.symbol || m.id || '';
-      if (isExcludedAsset(sym)) continue;
+      if (isExcludedAsset(sym, m)) continue;
 
       // Ensure distinct instruments so duplicate inputs cannot consume MTF candle slots
       const canonicalSymbol = m.symbol || m.id;
@@ -316,6 +330,148 @@ export class MarketOpportunityScanner {
     const qualityCount = qualityCandidates.length;
 
     // ─────────────────────────────────────────────────────────────────────────
+    // LIGHTWEIGHT OVERVIEW SHORT-CIRCUIT (NO-BUDGET MODE)
+    // Strict Budget-First Invariant: Never fetch historical candles/klines
+    // when no authoritative budget & exchange eligibility validation is active.
+    // ─────────────────────────────────────────────────────────────────────────
+    if (options?.lightweightOnly === true) {
+      qualityCandidates.sort((a, b) => b.quality.turnover24hUsdt - a.quality.turnover24hUsdt);
+      const roundTripFeePercent = Number((this.config.takerFeePercent * 2).toFixed(4));
+      const lightweightOpportunities: MarketOpportunity[] = qualityCandidates.map(({ market, ticker, quality }, idx) => {
+        const rawLast = typeof ticker?.last?.toNumber === 'function'
+          ? ticker.last.toNumber()
+          : Number(ticker?.last ?? ticker?.price ?? 0);
+        const lastPrice = Number.isFinite(rawLast) && rawLast > 0 ? rawLast : undefined;
+        const pctChange = quality.priceChangePercent24h ?? 0;
+        const dominantDirection: 'LONG' | 'SHORT' | 'NEUTRAL' =
+          pctChange > 0 ? 'LONG' : pctChange < 0 ? 'SHORT' : 'NEUTRAL';
+        const liquidityScore = Math.min(100, Math.max(0, quality.orderBookDepthScore));
+        const spreadScore = Math.max(
+          0,
+          Math.min(100, Math.round((1 - quality.bidAskSpreadPercent / Math.max(this.config.maxSpreadPercent, 0.01)) * 100))
+        );
+        const opportunityScore = Number(
+          Math.max(1, Math.min(100, liquidityScore * 0.6 + spreadScore * 0.4)).toFixed(2)
+        );
+        const totalFrictionPercent = Number((quality.bidAskSpreadPercent + roundTripFeePercent).toFixed(4));
+        const lightweightNote =
+          'Lightweight market/ticker overview only; provide a positive budget for multi-timeframe candle analysis.';
+
+        return {
+          opportunityId: `lw-${market.symbol}-${cycleTimestamp}`,
+          symbol: market.symbol,
+          ...(lastPrice !== undefined ? { lastPrice } : {}),
+          timestamp: cycleTimestamp,
+          state: 'DISCOVERED',
+          dominantDirection,
+          marketQuality: quality,
+          marketRegime: {
+            regime: 'RANGING',
+            score: 0,
+            allowTrendStrategies: false,
+            allowMeanReversion: false,
+            adx14: 0,
+            emaSlope20Percent: 0,
+            atrExpansionRatio: 0,
+          },
+          mtfState: 'TRANSITIONAL',
+          timeframes: {},
+          longEvaluation: {
+            direction: 'LONG',
+            rawScore: dominantDirection === 'LONG' ? opportunityScore : 0,
+            mtfAlignmentScore: 0,
+            momentumScore: 0,
+            volumeScore: liquidityScore,
+            netEdgeRatio: 0,
+            isViable: false,
+            reasons: [lightweightNote],
+            warnings: ['NO_HISTORICAL_CANDLES_WITHOUT_BUDGET'],
+          },
+          shortEvaluation: {
+            direction: 'SHORT',
+            rawScore: dominantDirection === 'SHORT' ? opportunityScore : 0,
+            mtfAlignmentScore: 0,
+            momentumScore: 0,
+            volumeScore: liquidityScore,
+            netEdgeRatio: 0,
+            isViable: false,
+            reasons: [lightweightNote],
+            warnings: ['NO_HISTORICAL_CANDLES_WITHOUT_BUDGET'],
+          },
+          strategyCompatibility: [],
+          rawFactors: {
+            mtfAlignmentScore: 0,
+            regimeScore: 0,
+            momentumScore: 0,
+            volumeRatio: 0,
+            spreadPercent: quality.bidAskSpreadPercent,
+            estimatedSlippagePercent: 0,
+            roundTripFeePercent,
+            totalFrictionPercent,
+            netEdgeRatio: 0,
+            adx14: 0,
+            emaSlope20: 0,
+            atrExpansionRatio: 0,
+          },
+          opportunityScore,
+          reasons: [lightweightNote],
+          warnings: ['NO_HISTORICAL_CANDLES_WITHOUT_BUDGET'],
+          currentRank: idx + 1,
+          previousRank: null,
+          lastStateTransitionAt: cycleTimestamp,
+        };
+      });
+
+      const executionDurationMs = Math.max(0, Math.round(performance.now() - startTime));
+      const telemetry: ScannerTelemetryRecord = {
+        cycleId,
+        timestamp: cycleTimestamp,
+        executionDurationMs,
+        universeSize,
+        eligibleCount,
+        qualityCount,
+        screenedCount: lightweightOpportunities.length,
+        deepScanCount: 0,
+        qualifiedOpportunityCount: lightweightOpportunities.length,
+        opportunities: lightweightOpportunities.map((opp) => ({
+          symbol: opp.symbol,
+          rank: opp.currentRank,
+          dominantDirection: opp.dominantDirection,
+          state: opp.state,
+          opportunityScore: opp.opportunityScore,
+          factorScores: {
+            mtfScore: 0,
+            regimeScore: 0,
+            momentumScore: 0,
+            feasibilityScore: opp.opportunityScore,
+          },
+          rawMetrics: {
+            adx14: 0,
+            emaSlope20: 0,
+            atrExpansionRatio: 0,
+            spreadPercent: opp.rawFactors.spreadPercent,
+            netEdgeRatio: 0,
+            totalFrictionPercent: opp.rawFactors.totalFrictionPercent,
+          },
+          compatibleStrategies: [],
+          hasActiveStrategySignal: false,
+        })),
+      };
+
+      return {
+        timestamp: cycleTimestamp,
+        executionDurationMs,
+        universeSize,
+        eligibleCount,
+        qualityCount,
+        screenedCount: lightweightOpportunities.length,
+        allQualifiedOpportunities: lightweightOpportunities,
+        topOpportunities: lightweightOpportunities.slice(0, this.config.displayLimit),
+        telemetry,
+      };
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // STAGE 3 & 4: Staged Multi-Timeframe Retrieval & Technical Analysis
     // ─────────────────────────────────────────────────────────────────────────
     // ─────────────────────────────────────────────────────────────────────────
@@ -406,6 +562,14 @@ export class MarketOpportunityScanner {
     // ─────────────────────────────────────────────────────────────────────────
     affordableCandidates.sort((a, b) => b.quality.turnover24hUsdt - a.quality.turnover24hUsdt);
     const deepCandidates = affordableCandidates.slice(0, 25);
+
+    if (deepCandidates.length > 0 && typeof (this.candleStore as any)?.prefetchBatch === 'function') {
+      await (this.candleStore as any).prefetchBatch(
+        deepCandidates.map((c) => c.market.symbol),
+        ['1h', '15m', '5m'],
+        20
+      );
+    }
 
     const BATCH_SIZE = 1;
     const evaluatedOpportunities: MarketOpportunity[] = [];

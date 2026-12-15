@@ -35,7 +35,7 @@ describe('Exchange Connectivity Module Fixes Unit Tests', () => {
     }
 
     ExchangeRegistry.register({ exchangeId: 'failing', factory: () => new FailingAdapter() });
-    const config = { environment: 'mainnet' as const, apiKey: 'k', secret: 's' };
+    const config = { environment: 'realnet' as const, apiKey: 'k', secret: 's' };
 
     await expect(ExchangeManager.getProvider('failing', config)).rejects.toThrow('The exchange API is currently not reachable.');
   });
@@ -112,7 +112,7 @@ describe('Exchange Connectivity Module Fixes Unit Tests', () => {
 
   it('EC-H5: disconnect() clears credentials and disconnectProvider clears state', async () => {
     const adapter = new BybitAdapter();
-    await adapter.connect({ environment: 'mainnet', apiKey: 'testKey', secret: 'testSec' });
+    await adapter.connect({ environment: 'realnet', apiKey: 'testKey', secret: 'testSec' });
     await adapter.disconnect();
     expect(() => (adapter as any).getConfig()).toThrow('Adapter not connected. Call connect() first.');
   });
@@ -133,3 +133,4 @@ describe('Exchange Connectivity Module Fixes Unit Tests', () => {
     }
   });
 });
+

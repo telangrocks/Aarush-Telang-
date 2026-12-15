@@ -9,7 +9,7 @@ import { CandleValidator } from '../CandleValidator';
 import { PermissionValidator, WithdrawalVerificationStatus } from '../../security/PermissionValidator';
 import { FRIENDLY_MESSAGES } from '../../../exchanges/errors';
 import BigNumber from 'bignumber.js';
-import { emitStageSpan } from '../../monitoring/PipelineTelemetry';
+import { emitBackendErrorSpan, emitStageSpan, markErrorAsReported } from '../../monitoring/PipelineTelemetry';
 
 export class BybitAdapter extends BaseExchangeAdapter {
   readonly exchangeId = 'bybit';
@@ -304,6 +304,7 @@ export class BybitAdapter extends BaseExchangeAdapter {
           emitStageSpan({
             stage: 1,
             tier: 'TIER_2',
+            environment: (this.config as any)?.environment,
             eventType: 'BYBIT_TIMESTAMP_RETRY',
             status: 'WARN',
             severity: 'WARNING',
@@ -323,9 +324,45 @@ export class BybitAdapter extends BaseExchangeAdapter {
         }
 
         const classified = ExchangeErrorClassifier.getInstance().classifyResponse('bybit', status, res.headers, errText);
+
+        // Single bounded retry for transient CloudFront WAF 403 or 5xx gateway errors strictly on idempotent GET requests.
+        // Never retries POST / order mutations or permanent credential/permission errors.
+        const isTransientRetryableGet =
+          !isRetry &&
+          method === 'GET' &&
+          !isOrderMutation &&
+          ((status === 403 && classified.code === 'WAF_BLOCKED') ||
+            status === 502 ||
+            status === 503 ||
+            status === 504);
+
+        if (isTransientRetryableGet) {
+          emitStageSpan({
+            stage: 1,
+            tier: 'TIER_2',
+            environment: (this.config as any)?.environment,
+            eventType: 'BYBIT_TRANSIENT_RETRY',
+            status: 'WARN',
+            severity: 'WARNING',
+            component: 'BybitAdapter',
+            sourceFile: 'backend/src/infrastructure/exchange/adapters/BybitAdapter.ts',
+            durationMs: latencyMs,
+            symbol: params.symbol,
+            timeframe: params.interval,
+            errorCode: classified.code || `HTTP_${status}`,
+            attemptNumber: 1,
+            message: `Retrying idempotent GET ${path} after transient HTTP ${status} (${classified.code || 'TRANSIENT'})`,
+            inputSummary: { endpoint: path, channel: healthChannel },
+            outputSummary: { httpStatus: status, retCode, latencyMs, retryCount: 1 },
+          });
+          await new Promise(resolve => setTimeout(resolve, 350));
+          return this.makeRequest(method, path, params, isPrivate, true);
+        }
+
         emitStageSpan({
           stage: 1,
           tier: 'TIER_1',
+          environment: (this.config as any)?.environment,
           eventType: 'BYBIT_HTTP_ERROR',
           status: 'FAIL',
           severity: status === 429 ? 'CRITICAL' : 'ERROR',
@@ -356,6 +393,7 @@ export class BybitAdapter extends BaseExchangeAdapter {
         (err as any).rawHeaders = headerObj;
         (err as any).actualHost = host;
         (err as any).actualEndpoint = path;
+        markErrorAsReported(err);
         throw err;
       }
 
@@ -379,6 +417,21 @@ export class BybitAdapter extends BaseExchangeAdapter {
         (err as any).rawHeaders = headerObj;
         (err as any).actualHost = host;
         (err as any).actualEndpoint = path;
+        emitBackendErrorSpan(err, {
+          component: 'BybitAdapter',
+          sourceFile: 'backend/src/infrastructure/exchange/adapters/BybitAdapter.ts',
+          eventType: 'BYBIT_PARSE_ERROR',
+          environment: (this.config as any)?.environment,
+          stage: 1,
+          tier: 'TIER_1',
+          errorCategory: 'EXCHANGE_ADAPTER',
+          errorCode: classified.code || 'INVALID_JSON_RESPONSE',
+          symbol: params.symbol,
+          timeframe: params.interval,
+          durationMs: latencyMs,
+          inputSummary: { endpoint: path, channel: healthChannel },
+          outputSummary: { httpStatus: status, latencyMs },
+        });
         throw err;
       }
 
@@ -400,6 +453,7 @@ export class BybitAdapter extends BaseExchangeAdapter {
           emitStageSpan({
             stage: 1,
             tier: 'TIER_2',
+            environment: (this.config as any)?.environment,
             eventType: 'BYBIT_TIMESTAMP_RETRY',
             status: 'WARN',
             severity: 'WARNING',
@@ -422,6 +476,7 @@ export class BybitAdapter extends BaseExchangeAdapter {
         emitStageSpan({
           stage: 1,
           tier: 'TIER_1',
+          environment: (this.config as any)?.environment,
           eventType: 'BYBIT_API_ERROR',
           status: 'FAIL',
           severity: 'ERROR',
@@ -448,16 +503,21 @@ export class BybitAdapter extends BaseExchangeAdapter {
         (err as any).rawResponseBody = errText;
         (err as any).rawStatus = status;
         (err as any).rawCode = codeVal;
+        if (typeof codeVal === 'number' && Number.isFinite(codeVal)) {
+          (err as any).retCode = codeVal;
+        }
         (err as any).rawMessage = msgVal;
         (err as any).rawHeaders = headerObj;
         (err as any).actualHost = host;
         (err as any).actualEndpoint = path;
+        markErrorAsReported(err);
         throw err;
       }
 
       emitStageSpan({
         stage: 1,
         tier: 'TIER_2',
+        environment: (this.config as any)?.environment,
         eventType: 'BYBIT_HTTP_OK',
         status: 'PASS',
         severity: 'INFO',
@@ -486,15 +546,29 @@ export class BybitAdapter extends BaseExchangeAdapter {
     } catch (err: any) {
       if (!(err instanceof UnifiedError)) {
         const safeLogUrl = `${host}${path}${queryString ? '?params=[REDACTED]' : ''}`;
+        const elapsedMs = Date.now() - startTime;
         this.logger.logExchangeRequest({
           exchange: this.exchangeId,
           endpoint: path,
           requestUrl: safeLogUrl,
           symbol: params.symbol,
           timeframe: params.interval,
-          latencyMs: Date.now() - startTime,
+          latencyMs: elapsedMs,
           status: status || 500,
           failures: 1,
+        });
+        emitBackendErrorSpan(err, {
+          component: 'BybitAdapter',
+          sourceFile: 'backend/src/infrastructure/exchange/adapters/BybitAdapter.ts',
+          eventType: 'BYBIT_NETWORK_ERROR',
+          stage: 1,
+          tier: 'TIER_1',
+          errorCategory: 'EXCHANGE_ADAPTER',
+          errorCode: err?.code || 'EXCHANGE_NETWORK_ERROR',
+          symbol: params.symbol,
+          timeframe: params.interval,
+          durationMs: elapsedMs,
+          inputSummary: { endpoint: path, method, isPrivate },
         });
       }
       throw err;
@@ -855,6 +929,10 @@ export class BybitAdapter extends BaseExchangeAdapter {
       base: item.baseCoin,
       quote: item.quoteCoin,
       category: item._category || category,
+      contractType: item.contractType,
+      symbolType: item.symbolType,
+      marketRegion: item.marketRegion,
+      underlyingTicker: item.underlyingTicker,
       active: item.status === 'Trading',
       precision: { price: priceStep, amount: amountStep },
       limits,
@@ -1379,5 +1457,34 @@ export class BybitAdapter extends BaseExchangeAdapter {
       createdTime: parseInt(item.createdTime, 10),
       updatedTime: parseInt(item.updatedTime, 10),
     }));
+  }
+
+  /**
+   * Fetches account-specific maker/taker fee rates for a symbol from Bybit /v5/account/fee-rate.
+   * Returns null on empty/malformed responses so callers can fall back conservatively.
+   */
+  public async fetchFeeRate(
+    symbol: string,
+    category?: string
+  ): Promise<{ symbol: string; takerFeeRate: number; makerFeeRate: number } | null> {
+    const { canonicalSymbol } = this.normalizeSymbol(symbol);
+    const rawSymbol = canonicalSymbol.replace('/', '').toUpperCase();
+    const reqCategory = category || this.getDefaultCategory();
+    const result = await this.makeRequest(
+      'GET',
+      '/v5/account/fee-rate',
+      { category: reqCategory, symbol: rawSymbol },
+      true
+    );
+    const item = result?.list?.[0];
+    if (!item) return null;
+    const takerFeeRate = Number(item.takerFeeRate);
+    const makerFeeRate = Number(item.makerFeeRate);
+    if (!Number.isFinite(takerFeeRate) || takerFeeRate < 0) return null;
+    return {
+      symbol: canonicalSymbol,
+      takerFeeRate,
+      makerFeeRate: Number.isFinite(makerFeeRate) && makerFeeRate >= 0 ? makerFeeRate : takerFeeRate,
+    };
   }
 }

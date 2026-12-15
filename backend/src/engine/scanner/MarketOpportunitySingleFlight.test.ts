@@ -91,7 +91,7 @@ function createMockContext(options: {
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
             exchange_name: options.exchangeName ?? 'bybit',
-            exchange_environment: options.environment ?? 'mainnet',
+            exchange_environment: options.environment ?? 'realnet',
             exchange_region: options.region ?? 'india',
           }),
         }),
@@ -193,18 +193,18 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
     });
 
     const contexts = Array.from({ length: 20 }, (_, idx) => {
-      // Mix caller-specific query filters across concurrent callers
+      // Mix caller-specific query filters across concurrent budgeted callers
       const queryParams: Record<string, string | undefined> =
         idx === 18
-          ? { direction: 'LONG', limit: '2' }
+          ? { budget: '1000', direction: 'LONG', limit: '2' }
           : idx === 19
-          ? { direction: 'SHORT' }
-          : {};
+          ? { budget: '1000', direction: 'SHORT' }
+          : { budget: '1000' };
 
       return createMockContext({
         userId: `concurrent-user-20-${idx}`,
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         region: 'india',
         queryParams,
         includeEncryptedColsSpy: (sql) => executedSqlQueries.push(sql),
@@ -277,8 +277,9 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
       createMockContext({
         userId: `concurrent-user-100-${idx}`,
         exchangeName: 'bybit',
-        environment: 'mainnet',
+        environment: 'realnet',
         region: 'india',
+        queryParams: { budget: '1000' },
       })
     );
 
@@ -310,8 +311,8 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
 
     vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue(mockAdapter as any);
 
-    // t = 0s: Cold cache -> 1 markets, 1 tickers, 24 candles (8 symbols * 3 TFs)
-    const r1 = (await handleGetMarketOpportunities(createMockContext({ userId: 'ttl-user-1' }))) as any;
+    // t = 0s: Cold cache (budgeted) -> 1 markets, 1 tickers, 24 candles (8 symbols * 3 TFs)
+    const r1 = (await handleGetMarketOpportunities(createMockContext({ userId: 'ttl-user-1', queryParams: { budget: '1000' } }))) as any;
     expect(r1.success).toBe(true);
     expect(mockAdapter.fetchMarkets).toHaveBeenCalledTimes(1);
     expect(mockAdapter.fetchTickers).toHaveBeenCalledTimes(1);
@@ -319,7 +320,7 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
 
     // t = 15s (< 30s TTL): Warm cache hit for a DIFFERENT user -> 0 upstream calls
     vi.setSystemTime(startMs + 15_000);
-    const r2 = (await handleGetMarketOpportunities(createMockContext({ userId: 'ttl-user-2' }))) as any;
+    const r2 = (await handleGetMarketOpportunities(createMockContext({ userId: 'ttl-user-2', queryParams: { budget: '1000' } }))) as any;
     expect(r2.telemetry.cycleId).toBe(r1.telemetry.cycleId);
     expect(mockAdapter.fetchMarkets).toHaveBeenCalledTimes(1);
     expect(mockAdapter.fetchTickers).toHaveBeenCalledTimes(1);
@@ -328,7 +329,7 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
     // t = 31s (> 30s opportunity TTL; > 15s 5m candle TTL; < 60s 15m TTL; < 5m 1h TTL; < 15m 4h TTL)
     // Only 5m candles (8 symbols) expire and re-fetch; 1h and 15m (16 series) are served from CandleStore!
     vi.setSystemTime(startMs + 31_000);
-    const r3 = (await handleGetMarketOpportunities(createMockContext({ userId: 'ttl-user-3' }))) as any;
+    const r3 = (await handleGetMarketOpportunities(createMockContext({ userId: 'ttl-user-3', queryParams: { budget: '1000' } }))) as any;
     expect(r3.success).toBe(true);
     expect(r3.telemetry.cycleId).not.toBe(r1.telemetry.cycleId);
     expect(mockAdapter.fetchMarkets).toHaveBeenCalledTimes(2);
@@ -394,7 +395,9 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
 
     const degradedResponses = await Promise.all(
       Array.from({ length: 4 }, (_, i) =>
-        handleGetMarketOpportunities(createMockContext({ userId: `deg-${i}`, environment: 'demo' })) as Promise<any>
+        handleGetMarketOpportunities(
+          createMockContext({ userId: `deg-${i}`, environment: 'demo', queryParams: { budget: '1000' } })
+        ) as Promise<any>
       )
     );
     for (const dRes of degradedResponses) {
@@ -436,12 +439,12 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
     };
 
     vi.spyOn(ExchangeManager, 'getProvider').mockImplementation(async (_ex, cfg) => {
-      return (cfg.environment === 'testnet' ? testnetAdapter : mainnetAdapter) as any;
+      return (cfg.environment === 'demo' ? testnetAdapter : mainnetAdapter) as any;
     });
 
     const [mainnetRes, testnetRes] = await Promise.all([
-      handleGetMarketOpportunities(createMockContext({ userId: 'u-main', environment: 'mainnet' })) as Promise<any>,
-      handleGetMarketOpportunities(createMockContext({ userId: 'u-test', environment: 'testnet' })) as Promise<any>,
+      handleGetMarketOpportunities(createMockContext({ userId: 'u-main', environment: 'realnet' })) as Promise<any>,
+      handleGetMarketOpportunities(createMockContext({ userId: 'u-test', environment: 'demo' })) as Promise<any>,
     ]);
 
     expect(mainnetRes.opportunities).toHaveLength(1);
@@ -453,16 +456,15 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
     expect(testnetRes.opportunities[0].dominantDirection).toBe('SHORT');
 
     // Verify dependency-complete key changes across every dimension
-    const baseKey = buildPublicOpportunityCacheKey('bybit', 'mainnet', 'india', DEFAULT_SCANNER_CONFIG, 8, 70);
-    expect(buildPublicOpportunityCacheKey('bybit', 'testnet', 'india', DEFAULT_SCANNER_CONFIG, 8, 70)).not.toBe(baseKey);
+    const baseKey = buildPublicOpportunityCacheKey('bybit', 'realnet', 'india', DEFAULT_SCANNER_CONFIG, 8, 70);
     expect(buildPublicOpportunityCacheKey('bybit', 'demo', 'india', DEFAULT_SCANNER_CONFIG, 8, 70)).not.toBe(baseKey);
-    expect(buildPublicOpportunityCacheKey('bybit', 'mainnet', 'global', DEFAULT_SCANNER_CONFIG, 8, 70)).not.toBe(baseKey);
-    expect(buildPublicOpportunityCacheKey('bybit', 'mainnet', 'india', DEFAULT_SCANNER_CONFIG, 12, 70)).not.toBe(baseKey);
-    expect(buildPublicOpportunityCacheKey('bybit', 'mainnet', 'india', DEFAULT_SCANNER_CONFIG, 8, 100)).not.toBe(baseKey);
+    expect(buildPublicOpportunityCacheKey('bybit', 'realnet', 'global', DEFAULT_SCANNER_CONFIG, 8, 70)).not.toBe(baseKey);
+    expect(buildPublicOpportunityCacheKey('bybit', 'realnet', 'india', DEFAULT_SCANNER_CONFIG, 12, 70)).not.toBe(baseKey);
+    expect(buildPublicOpportunityCacheKey('bybit', 'realnet', 'india', DEFAULT_SCANNER_CONFIG, 8, 100)).not.toBe(baseKey);
     expect(
       buildPublicOpportunityCacheKey(
         'bybit',
-        'mainnet',
+        'realnet',
         'india',
         { ...DEFAULT_SCANNER_CONFIG, minNetEdgeRatio: 4.5 },
         8,
@@ -484,6 +486,8 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
         active: true,
         category: 'linear',
         contractType: 'LinearPerpetual',
+        precision: { price: 0.01, amount: 0.001 },
+        limits: { amount: { min: 0.001, max: 100000 }, cost: { min: 5 } },
       },
     ];
     const sharedTicker = [
@@ -515,12 +519,12 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
     };
 
     vi.spyOn(ExchangeManager, 'getProvider').mockImplementation(async (_ex, cfg) => {
-      return (cfg.environment === 'testnet' ? testnetAdapter : mainnetAdapter) as any;
+      return (cfg.environment === 'demo' ? testnetAdapter : mainnetAdapter) as any;
     });
 
-    // Populate mainnet CandleStore for BTC/USDT (BULL -> LONG)
+    // Populate mainnet CandleStore for BTC/USDT (BULL -> LONG) under valid budget
     const mainRes1 = (await handleGetMarketOpportunities(
-      createMockContext({ userId: 'main-1', environment: 'mainnet' })
+      createMockContext({ userId: 'main-1', environment: 'realnet', queryParams: { budget: '1000' } })
     )) as any;
     expect(mainRes1.opportunities[0].dominantDirection).toBe('LONG');
     expect(mainnetAdapter.fetchCandles).toHaveBeenCalledTimes(3);
@@ -530,21 +534,21 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
 
     // Testnet scan for the SAME symbol BTC/USDT MUST NOT reuse mainnet's cached 1h/15m BULL candles!
     const testRes = (await handleGetMarketOpportunities(
-      createMockContext({ userId: 'test-1', environment: 'testnet' })
+      createMockContext({ userId: 'test-1', environment: 'demo', queryParams: { budget: '1000' } })
     )) as any;
     expect(testnetAdapter.fetchCandles).toHaveBeenCalledTimes(3);
     expect(testRes.opportunities[0].dominantDirection).toBe('SHORT');
 
     // Mainnet scan at t0 + 31s reuses mainnet's warm 1h/15m candles (fetching only expired 5m) and stays LONG
     const mainRes2 = (await handleGetMarketOpportunities(
-      createMockContext({ userId: 'main-2', environment: 'mainnet' })
+      createMockContext({ userId: 'main-2', environment: 'realnet', queryParams: { budget: '1000' } })
     )) as any;
     expect(mainnetAdapter.fetchCandles).toHaveBeenCalledTimes(3 + 1);
     expect(mainRes2.opportunities[0].dominantDirection).toBe('LONG');
 
     const diag = __getPublicOpportunityDiagnosticsForTests();
-    expect(diag.candleStoreKeys).toContain('bybit:mainnet:india:cd70');
-    expect(diag.candleStoreKeys).toContain('bybit:testnet:india:cd70');
+    expect(diag.candleStoreKeys).toContain('bybit:realnet:india:cd70');
+    expect(diag.candleStoreKeys).toContain('bybit:demo:india:cd70');
   });
 
   it('7. preserves strict multi-user personalization isolation on /api/market/candidates and caller filters on /api/market/opportunities', async () => {
@@ -586,12 +590,12 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
 
     vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue(mockAdapter as any);
 
-    // Public opportunities route returns both symbols unfiltered, while caller-specific filters stay isolated
+    // Budgeted opportunities route filters caller direction cleanly while keeping shared scan isolated
     const [pubLongOnly, pubAll] = await Promise.all([
       handleGetMarketOpportunities(
-        createMockContext({ userId: 'small-user', queryParams: { direction: 'LONG' } })
+        createMockContext({ userId: 'small-user', queryParams: { budget: '10000', direction: 'LONG' } })
       ) as Promise<any>,
-      handleGetMarketOpportunities(createMockContext({ userId: 'whale-user' })) as Promise<any>,
+      handleGetMarketOpportunities(createMockContext({ userId: 'whale-user', queryParams: { budget: '10000' } })) as Promise<any>,
     ]);
     expect(pubLongOnly.opportunities.map((o: any) => o.symbol)).toEqual(['BTC/USDT']);
     expect(pubAll.opportunities).toHaveLength(2);
@@ -605,7 +609,7 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
             bind: vi.fn().mockReturnValue({
               first: vi.fn().mockResolvedValue({
                 exchange_name: 'bybit',
-                exchange_environment: 'mainnet',
+                exchange_environment: 'realnet',
               }),
             }),
           }),
@@ -655,7 +659,7 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
 
     // 1. Direct baseline execution: fresh MarketOpportunityScanner(adapter) with default internal CandleStore
     const baselineScanner = new MarketOpportunityScanner(mockAdapter);
-    const baselineScanResult = await baselineScanner.scan({ markets, tickers });
+    const baselineScanResult = await baselineScanner.scan({ markets, tickers, tradeAmountUsdt: 1000 });
     const baselineFormatted = {
       success: true,
       timestamp: baselineScanResult.timestamp,
@@ -669,12 +673,12 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
       telemetry: baselineScanResult.telemetry,
     };
 
-    // 2. Phase 1 route execution: cold scan + cached hit
+    // 2. Phase 1 route execution: cold scan + cached hit (with matching authoritative budget)
     const phase1ColdRes = (await handleGetMarketOpportunities(
-      createMockContext({ userId: 'parity-user-1' })
+      createMockContext({ userId: 'parity-user-1', queryParams: { budget: '1000' } })
     )) as any;
     const phase1WarmRes = (await handleGetMarketOpportunities(
-      createMockContext({ userId: 'parity-user-2' })
+      createMockContext({ userId: 'parity-user-2', queryParams: { budget: '1000' } })
     )) as any;
 
     const normBaseline = normalizeVolatileResponseMetadata(baselineFormatted);
@@ -747,5 +751,72 @@ describe('Phase 1 — Shared Public Market-Data Cache & Single-Flight Coalescing
     expect(callerC.opportunities[0].symbol).toBe(originalFirstSymbol);
     expect(callerC.opportunities[0].reasons).toHaveLength(originalReasonsCount);
     expect(callerC.telemetry.opportunities).toHaveLength(originalCount);
+    // Strict budget-first invariant: Test 9 ran without budget -> ZERO historical candles fetched
+    expect(mockAdapter.fetchCandles).not.toHaveBeenCalled();
+  });
+
+  it('10. enforces strict budget-first invariant on no-budget public overview: coalesces lightweight discovery with ZERO historical candle fetches even when caller forges eligible=true', async () => {
+    const { markets, tickers } = buildEightSymbolUniverse();
+    const fetchCandlesSpy = vi.fn();
+    const fetchKlinesSpy = vi.fn();
+    const fetchKlinesBatchSpy = vi.fn();
+
+    const mockAdapter = {
+      fetchMarkets: vi.fn().mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return markets;
+      }),
+      fetchTickers: vi.fn().mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return tickers;
+      }),
+      fetchCandles: fetchCandlesSpy,
+      fetchKlines: fetchKlinesSpy,
+      fetchKlinesBatch: fetchKlinesBatchSpy,
+    } as unknown as IExchangeProvider & ICandleProvider;
+
+    vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue(mockAdapter as any);
+
+    const contexts = Array.from({ length: 12 }, (_, idx) =>
+      createMockContext({
+        userId: `no-budget-public-${idx}`,
+        exchangeName: 'bybit',
+        environment: 'realnet',
+        region: 'india',
+        queryParams:
+          idx === 0
+            ? { mode: 'lightweight', eligible: 'true', eligibilityProof: JSON.stringify({ isExecutable: true, eligible: true }) }
+            : idx === 1
+            ? { mode: 'lightweight', direction: 'LONG', limit: '3' }
+            : { mode: 'lightweight' },
+      })
+    );
+
+    const responses = await Promise.all(contexts.map((ctx) => handleGetMarketOpportunities(ctx) as Promise<any>));
+
+    expect(mockAdapter.fetchMarkets).toHaveBeenCalledTimes(1);
+    expect(mockAdapter.fetchTickers).toHaveBeenCalledTimes(1);
+    expect(fetchCandlesSpy).not.toHaveBeenCalled();
+    expect(fetchKlinesSpy).not.toHaveBeenCalled();
+    expect(fetchKlinesBatchSpy).not.toHaveBeenCalled();
+
+    expect(responses[0].__httpStatus).toBe(200);
+    expect(responses[0].success).toBe(true);
+    expect(responses[0].opportunities).toHaveLength(8);
+    expect(responses[0].telemetry.deepScanCount).toBe(0);
+    expect(
+      responses[0].opportunities.every(
+        (o: any) =>
+          o.state === 'DISCOVERED' &&
+          Object.keys(o.timeframes || {}).length === 0 &&
+          typeof o.lastPrice === 'number' &&
+          o.lastPrice > 0
+      )
+    ).toBe(true);
+
+    // Caller filter still works on lightweight direction derived from 24h ticker change
+    expect(responses[1].opportunities.length).toBeLessThanOrEqual(3);
+    expect(responses[1].opportunities.every((o: any) => o.dominantDirection === 'LONG')).toBe(true);
   });
 });
+

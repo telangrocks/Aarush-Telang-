@@ -38,9 +38,9 @@ describe('Cache & WebCrypto Signer Unit Tests', () => {
 
   it('ProviderPool hashes credentials with SHA-256 and manages provider keys safely', async () => {
     const pool = new ProviderPool(10, 60000);
-    const key1 = await pool.generateCacheKey('binance', 'mainnet', 'key123', 'sec456');
-    const key2 = await pool.generateCacheKey('binance', 'mainnet', 'key123', 'sec456');
-    const key3 = await pool.generateCacheKey('binance', 'mainnet', 'key999', 'sec456');
+    const key1 = await pool.generateCacheKey('binance', 'realnet', 'key123', 'sec456');
+    const key2 = await pool.generateCacheKey('binance', 'realnet', 'key123', 'sec456');
+    const key3 = await pool.generateCacheKey('binance', 'realnet', 'key999', 'sec456');
 
     expect(key1).toBe(key2); // Deterministic
     expect(key1).not.toBe(key3); // Different API key produces different SHA-256 digest
@@ -48,3 +48,4 @@ describe('Cache & WebCrypto Signer Unit Tests', () => {
     expect(key1.includes('sec456')).toBe(false); // Plaintext secret is NOT leaked in string
   });
 });
+

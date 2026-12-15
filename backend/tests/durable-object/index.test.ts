@@ -50,6 +50,12 @@ vi.mock("../../src/exchanges", async (importOriginal) => {
   };
 });
 
+const createMockExecutionContext = (): ExecutionContext =>
+  ({
+    waitUntil: vi.fn(),
+    passThroughOnException: vi.fn(),
+  }) as unknown as ExecutionContext;
+
 beforeEach(() => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
     const urlStr = typeof url === "string" ? url : (url as any).url || "";
@@ -256,10 +262,17 @@ describe("App Endpoints", () => {
       } as unknown as D1Database,
     };
 
-    const res = await worker.fetch(
-      new Request("http://localhost/db-status"),
-      mockEnv as Env,
-    );
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    let res: Response;
+    try {
+      res = await worker.fetch(
+        new Request("http://localhost/db-status"),
+        mockEnv as Env,
+        createMockExecutionContext(),
+      );
+    } finally {
+      dateNowSpy.mockRestore();
+    }
     expect(res.status).toBe(200);
     const data = await res.json<{
       status: string;
@@ -292,10 +305,17 @@ describe("App Endpoints", () => {
       } as unknown as D1Database,
     };
 
-    const res = await worker.fetch(
-      new Request("http://localhost/db-status"),
-      mockEnv as Env,
-    );
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 125_000);
+    let res: Response;
+    try {
+      res = await worker.fetch(
+        new Request("http://localhost/db-status"),
+        mockEnv as Env,
+        createMockExecutionContext(),
+      );
+    } finally {
+      dateNowSpy.mockRestore();
+    }
     expect(res.status).toBe(500);
     const data = await res.json<{ status: string; message: string }>();
     expect(data.status).toBe("error");
@@ -333,6 +353,7 @@ describe("App Endpoints", () => {
         }),
       }),
       mockEnv as Env,
+      createMockExecutionContext(),
     );
 
     expect(res.status).toBe(201);
@@ -441,6 +462,7 @@ describe("App Endpoints", () => {
         }),
       }),
       mockEnv as Env,
+      createMockExecutionContext(),
     );
     expect(res.status).toBe(429);
   });
@@ -476,11 +498,23 @@ describe("App Endpoints", () => {
         ENCRYPTION_KEY: "test-encryption-key-12345678901234567890123456789012",
         JWT_SECRET: "test-jwt-secret-12345678901234567890123456789012",
         RESEND_API_KEY: "test-resend-key",
-        TRADING_BOTS: {} as DurableObjectNamespace,
+        TRADING_BOTS: {
+          idFromName: vi.fn((id: string) => id),
+          get: vi.fn(() => ({
+            fetch: vi.fn(async (req: Request) => {
+              const url = typeof req === "string" ? req : req.url;
+              if (url.includes("/status")) {
+                return new Response(JSON.stringify({ isActive: false }), { status: 200 });
+              }
+              return new Response(JSON.stringify({ success: true }), { status: 200 });
+            }),
+          })),
+        } as unknown as DurableObjectNamespace,
         ALLOWED_ORIGINS: "https://example.com",
       };
+      const uniqueJti = `${testJti}-${Math.random().toString(36).slice(2)}`;
       token = await sign(
-        { sub: userId, email: "test@test.com", type: "access", jti: testJti },
+        { sub: userId, email: "test@test.com", type: "access", jti: uniqueJti },
         mockEnv.JWT_SECRET!,
       );
     });
@@ -709,7 +743,7 @@ describe("App Endpoints", () => {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
-      const res = await worker.fetch(req, logoutEnv as Env);
+      const res = await worker.fetch(req, logoutEnv as Env, createMockExecutionContext());
       expect(res.status).toBe(200);
       const data = await res.json<{ success: boolean; message: string }>();
       expect(data.success).toBe(true);
@@ -831,6 +865,7 @@ describe("App Endpoints", () => {
           body: JSON.stringify({ email: "pending@example.com" }),
         }),
         env as Env,
+        createMockExecutionContext(),
       );
 
       expect(res.status).toBe(200);
@@ -882,6 +917,7 @@ describe("App Endpoints", () => {
     const res = await worker.fetch(
       new Request(`http://localhost/api/verify-email?token=${token}`),
       env as Env,
+      createMockExecutionContext(),
     );
 
     expect(res.status).toBe(200);
@@ -923,6 +959,7 @@ describe("App Endpoints", () => {
           body: JSON.stringify({ email: "user@example.com", pin: "1234" }),
         }),
         mockEnv,
+        createMockExecutionContext(),
       );
 
       expect(res.status).toBe(200);
@@ -960,6 +997,7 @@ describe("App Endpoints", () => {
             body: JSON.stringify({ email: "user@example.com" }),
           }),
           mockEnv,
+          createMockExecutionContext(),
         );
 
         expect(res.status).toBe(200);

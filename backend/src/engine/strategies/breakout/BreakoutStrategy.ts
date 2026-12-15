@@ -348,8 +348,20 @@ export class BreakoutStrategy implements IStrategy {
         nominalRisk
       );
 
-      const hasBuyTrigger = triggerSignal?.type === SignalType.BUY;
-      const hasSellTrigger = triggerSignal?.type === SignalType.SELL;
+      const tfTrend = conditionRes.timeframes[targetTimeframe]?.trend;
+      const hasBullishTrend = Boolean(
+        tfTrend &&
+        tfTrend.priceAboveEMA === true &&
+        (tfTrend.trendDirection === 'UP' || tfTrend.emaCrossoverState === 'BULLISH')
+      );
+      const hasBearishTrend = Boolean(
+        tfTrend &&
+        tfTrend.priceAboveEMA === false &&
+        (tfTrend.trendDirection === 'DOWN' || tfTrend.emaCrossoverState === 'BEARISH')
+      );
+
+      const hasBuyTrigger = triggerSignal?.type === SignalType.BUY && hasBullishTrend;
+      const hasSellTrigger = triggerSignal?.type === SignalType.SELL && hasBearishTrend;
 
       return {
         isAlignedBuy: hasBuyTrigger,

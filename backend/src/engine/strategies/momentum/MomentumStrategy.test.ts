@@ -20,7 +20,8 @@ function createBullishCandles(
   const candles: NormalizedCandle[] = [];
   for (let i = 0; i < count; i++) {
     const openTime = endTimestamp - (count - i) * tfMs;
-    const p = basePrice + i * 2.0;
+    const accel = i >= count - 6 ? Math.pow(i - (count - 6) + 1, 2) * 0.15 : 0;
+    const p = basePrice + i * 2.0 + accel;
     candles.push({
       openTime,
       timestamp: openTime,
@@ -44,7 +45,8 @@ function createBearishCandles(
   const candles: NormalizedCandle[] = [];
   for (let i = 0; i < count; i++) {
     const openTime = endTimestamp - (count - i) * tfMs;
-    const p = basePrice - i * 2.0;
+    const accel = i >= count - 6 ? Math.pow(i - (count - 6) + 1, 2) * 0.15 : 0;
+    const p = basePrice - i * 2.0 - accel;
     candles.push({
       openTime,
       timestamp: openTime,
@@ -75,6 +77,33 @@ function createFlatCandles(
       high: basePrice + 0.1,
       low: basePrice - 0.1,
       close: basePrice,
+      volume: 100
+    });
+  }
+  return candles;
+}
+
+// Neutral sideways consolidation with realistic micro-oscillations (~50 RSI, flat EMAs)
+// so a subsequent bearish breakdown tests healthy momentum rather than an artificial RSI=0 oversold crash.
+function createConsolidationCandles(
+  count = 249,
+  tf: '5m' | '15m' | '1h' | '4h' = '5m',
+  endTimestamp = BASE_TIME,
+  basePrice = 100
+): NormalizedCandle[] {
+  const tfMs = CandleValidator.timeframeToMs(tf);
+  const candles: NormalizedCandle[] = [];
+  for (let i = 0; i < count; i++) {
+    const openTime = endTimestamp - (count - i) * tfMs;
+    const offset = i % 2 === 0 ? 0.6 : -0.6;
+    const close = basePrice + offset;
+    candles.push({
+      openTime,
+      timestamp: openTime,
+      open: basePrice - offset * 0.5,
+      high: basePrice + 0.8,
+      low: basePrice - 0.8,
+      close,
       volume: 100
     });
   }
@@ -825,19 +854,19 @@ describe('MomentumStrategy — 4TF Edge-Transition Confluence & Closed-Candle Se
 
     for (const tf of timeframes) {
       const tfMs = CandleValidator.timeframeToMs(tf);
-      const flatBase = createFlatCandles(249, tf, BASE_TIME - tfMs, 100);
+      const baseCandles = createConsolidationCandles(249, tf, BASE_TIME - tfMs, 100);
       const dropCandle: NormalizedCandle = {
         openTime: BASE_TIME - tfMs,
         timestamp: BASE_TIME - tfMs,
         open: 100,
         high: 100,
-        low: 79,
-        close: 80,
+        low: 95.5,
+        close: 96,
         volume: 50000,
       };
       const snapshot = buildMtfSnapshot({
-        [tf]: [...flatBase, dropCandle],
-      }, BASE_TIME, 80);
+        [tf]: [...baseCandles, dropCandle],
+      }, BASE_TIME, 96);
 
       const strategy = new MomentumStrategy();
       const result = strategy.evaluate(new StrategyContext(snapshot, 10000).freeze(), tf);
@@ -944,18 +973,18 @@ describe('MomentumStrategy — 4TF Edge-Transition Confluence & Closed-Candle Se
   it('22. Bearish SELL edge transition (EMA(50) < EMA(200)) rejected by EXTREME risk at Bar 1 recovers at Bar 2 and suppresses Bar 3', () => {
     const strategy = new MomentumStrategy();
 
-    const flat5m = createFlatCandles(249, '5m', BASE_TIME - 300000, 100);
+    const base5m = createConsolidationCandles(249, '5m', BASE_TIME - 300000, 100);
     const dropBar1: NormalizedCandle = {
       openTime: BASE_TIME - 300000,
       timestamp: BASE_TIME - 300000,
       open: 100,
       high: 100,
-      low: 79,
-      close: 80,
+      low: 97.2,
+      close: 97.5,
       volume: 50000,
     };
-    const candlesBar1 = [...flat5m, dropBar1];
-    const snapBar1 = buildMtfSnapshot({ '5m': candlesBar1 }, BASE_TIME, 80);
+    const candlesBar1 = [...base5m, dropBar1];
+    const snapBar1 = buildMtfSnapshot({ '5m': candlesBar1 }, BASE_TIME, 97.5);
 
     vi.spyOn((strategy as any).riskEngine, 'evaluate').mockReturnValueOnce({
       timestamp: BASE_TIME,
@@ -975,32 +1004,32 @@ describe('MomentumStrategy — 4TF Edge-Transition Confluence & Closed-Candle Se
     const dropBar2: NormalizedCandle = {
       openTime: BASE_TIME,
       timestamp: BASE_TIME,
-      open: 80,
-      high: 80.5,
-      low: 74,
-      close: 75,
+      open: 97.5,
+      high: 98.2,
+      low: 95.0,
+      close: 95.5,
       volume: 50000,
     };
     const candlesBar2 = [...candlesBar1, dropBar2];
-    const snapBar2 = buildMtfSnapshot({ '5m': candlesBar2 }, BASE_TIME + 300000, 75);
+    const snapBar2 = buildMtfSnapshot({ '5m': candlesBar2 }, BASE_TIME + 300000, 95.5);
 
     const resBar2 = strategy.evaluate(new StrategyContext(snapBar2, 10000).freeze(), '5m');
     expect(resBar2.hasSignal).toBe(true);
     expect(resBar2.metadata.signal?.type).toBe(SignalType.SELL);
     expect(resBar2.metadata.reasoning.some((r: string) => r.includes('[5M EDGE RECOVERY] Recovered SELL event'))).toBe(true);
 
-    // Bar 3: Continuation suppressed
+    // Bar 3: Continuation suppressed (bearish momentum remains healthy without RSI oversold)
     const dropBar3: NormalizedCandle = {
       openTime: BASE_TIME + 300000,
       timestamp: BASE_TIME + 300000,
-      open: 75,
-      high: 75.5,
-      low: 69,
-      close: 70,
+      open: 95.5,
+      high: 96.4,
+      low: 93.2,
+      close: 93.8,
       volume: 50000,
     };
     const candlesBar3 = [...candlesBar2, dropBar3];
-    const snapBar3 = buildMtfSnapshot({ '5m': candlesBar3 }, BASE_TIME + 600000, 70);
+    const snapBar3 = buildMtfSnapshot({ '5m': candlesBar3 }, BASE_TIME + 600000, 93.8);
 
     const resBar3 = strategy.evaluate(new StrategyContext(snapBar3, 10000).freeze(), '5m');
     expect(resBar3.hasSignal).toBe(false);
@@ -1136,10 +1165,10 @@ describe('MomentumStrategy — 4TF Edge-Transition Confluence & Closed-Candle Se
     }, BASE_TIME, 125);
     const sellSnap = buildMtfSnapshot({
       '5m': [
-        ...createFlatCandles(249, '5m', BASE_TIME - tfMs, 100),
-        { openTime: BASE_TIME - tfMs, timestamp: BASE_TIME - tfMs, open: 100, high: 100, low: 79, close: 80, volume: 50000 },
+        ...createConsolidationCandles(249, '5m', BASE_TIME - tfMs, 100),
+        { openTime: BASE_TIME - tfMs, timestamp: BASE_TIME - tfMs, open: 100, high: 100, low: 95.5, close: 96, volume: 50000 },
       ],
-    }, BASE_TIME, 80);
+    }, BASE_TIME, 96);
 
     const fundedBuy = new MomentumStrategy().evaluate(new StrategyContext(buySnap, 10000).freeze(), '5m');
     const fundedSell = new MomentumStrategy().evaluate(new StrategyContext(sellSnap, 10000).freeze(), '5m');

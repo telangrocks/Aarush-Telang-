@@ -9,14 +9,14 @@ describe('BybitAdapter V5 Unit Tests', () => {
   });
 
   it('selects correct environment hosts for mainnet, demo, and testnet', async () => {
-    await adapter.connect({ environment: 'mainnet' });
+    await adapter.connect({ environment: 'realnet' });
     expect(adapter.getHost()).toBe('https://api.bybit.com');
 
     await adapter.connect({ environment: 'demo' });
     expect(adapter.getHost()).toBe('https://api-demo.bybit.com');
 
-    await adapter.connect({ environment: 'testnet' });
-    expect(adapter.getHost()).toBe('https://api-testnet.bybit.com');
+    await adapter.connect({ environment: 'testnet' as any });
+    expect(() => adapter.getHost()).toThrow(/INVALID_ENVIRONMENT|Invalid or missing exchange environment/i);
   });
 
   it('normalizes symbols consistently', () => {
@@ -68,7 +68,7 @@ describe('BybitAdapter V5 Unit Tests', () => {
 
   describe('Permission Parsing & Validation Fixtures', () => {
     it('correctly validates Bybit Real UTA account with ContractTrade orders and transfer/convert permissions', async () => {
-      await adapter.connect({ environment: 'mainnet', apiKey: 'liveKey', secret: 'liveSec' });
+      await adapter.connect({ environment: 'realnet', apiKey: 'liveKey', secret: 'liveSec' });
       (adapter as any).makeRequest = async () => ({
         readOnly: 0,
         permissions: {
@@ -88,7 +88,7 @@ describe('BybitAdapter V5 Unit Tests', () => {
     });
 
     it('correctly detects Read-Only API key', async () => {
-      await adapter.connect({ environment: 'mainnet', apiKey: 'roKey', secret: 'roSec' });
+      await adapter.connect({ environment: 'realnet', apiKey: 'roKey', secret: 'roSec' });
       (adapter as any).makeRequest = async () => ({
         readOnly: 1,
         permissions: { Wallet: ['AccountTransfer'] },
@@ -120,7 +120,7 @@ describe('BybitAdapter V5 Unit Tests', () => {
     });
 
     it('rejects API key with withdrawal permission enabled with WITHDRAWAL_PERMISSION_FORBIDDEN', async () => {
-      await adapter.connect({ environment: 'mainnet', apiKey: 'withdrawKey', secret: 'withdrawSec' });
+      await adapter.connect({ environment: 'realnet', apiKey: 'withdrawKey', secret: 'withdrawSec' });
       (adapter as any).makeRequest = async () => ({
         readOnly: 0,
         permissions: {
@@ -429,4 +429,64 @@ describe('BybitAdapter V5 Unit Tests', () => {
       expect((solPositions[0] as any).positionIdx).toBeUndefined();
     });
   });
+
+  describe('VERIFY-02 & VERIFY-03: Idempotent GET Transient Retry & Telemetry Environment Tagging', () => {
+    it('retries once on transient HTTP 403 WAF_BLOCKED for idempotent GET /v5/account/wallet-balance and tags BYBIT_HTTP_OK with demo environment', async () => {
+      const PipelineTelemetry = await import('../monitoring/PipelineTelemetry');
+      const spanSpy = vi.spyOn(PipelineTelemetry, 'emitStageSpan');
+      const freshAdapter = new BybitAdapter();
+      await freshAdapter.connect({ environment: 'demo', apiKey: 'testKey', secret: 'testSecret' });
+
+      let callNum = 0;
+      vi.spyOn(freshAdapter as any, 'fetchServerTimeOffset').mockResolvedValue(0);
+      vi.spyOn(freshAdapter as any, 'fetchWithTimeout').mockImplementation(async () => {
+        callNum++;
+        if (callNum === 1) {
+          return new Response('<html><title>403 ERROR</title>Request blocked by CloudFront</html>', {
+            status: 403,
+            headers: { 'content-type': 'text/html', server: 'CloudFront' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [{ coin: [{ coin: 'USDT', equity: '100', walletBalance: '100', availableToWithdraw: '100' }] }] } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      });
+
+      try {
+        const res = await (freshAdapter as any).makeRequest('GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }, true);
+        expect(callNum).toBe(2);
+        expect(res?.list?.[0]?.coin?.[0]?.coin).toBe('USDT');
+
+        const retrySpan = spanSpy.mock.calls.find(c => c[0]?.eventType === 'BYBIT_TRANSIENT_RETRY');
+        expect(retrySpan).toBeDefined();
+        expect(retrySpan![0].environment).toBe('demo');
+
+        const okSpan = spanSpy.mock.calls.find(c => c[0]?.eventType === 'BYBIT_HTTP_OK');
+        expect(okSpan).toBeDefined();
+        expect(okSpan![0].environment).toBe('demo');
+        expect((okSpan![0].outputSummary as any)?.retryCount).toBe(1);
+      } finally {
+        spanSpy.mockRestore();
+      }
+    });
+
+    it('never retries POST /v5/order/create on HTTP 403 or 503 (strict order mutation safety)', async () => {
+      const freshAdapter = new BybitAdapter();
+      await freshAdapter.connect({ environment: 'demo', apiKey: 'testKey', secret: 'testSecret' });
+
+      let callNum = 0;
+      vi.spyOn(freshAdapter as any, 'fetchServerTimeOffset').mockResolvedValue(0);
+      vi.spyOn(freshAdapter as any, 'fetchWithTimeout').mockImplementation(async () => {
+        callNum++;
+        return new Response('<html>CloudFront 403</html>', { status: 403, headers: { server: 'CloudFront' } });
+      });
+
+      await expect(
+        (freshAdapter as any).makeRequest('POST', '/v5/order/create', { symbol: 'BTCUSDT', side: 'Buy', orderType: 'Market', qty: '0.001' }, true)
+      ).rejects.toThrow();
+      expect(callNum).toBe(1);
+    });
+  });
 });
+

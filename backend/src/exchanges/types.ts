@@ -1,6 +1,6 @@
 export type ExchangeName = "binance" | "bybit" | "kucoin" | "delta";
 
-export type ExchangeEnvironment = "mainnet" | "testnet" | "demo";
+export type ExchangeEnvironment = "demo" | "realnet";
 
 export enum ValidationErrorReason {
   EXCHANGE_METADATA_UNAVAILABLE = "EXCHANGE_METADATA_UNAVAILABLE",
@@ -129,8 +129,8 @@ export interface ExchangeConfig {
   environment?: ExchangeEnvironment;
   /** Base REST URL per region (keyed by ExchangeRegion). */
   regionUrls: Record<ExchangeRegion, string>;
-  /** Optional testnet override per region. */
-  regionTestnetUrls?: Partial<Record<ExchangeRegion, string>>;
+  /** Optional demo override per region. */
+  regionDemoUrls?: Partial<Record<ExchangeRegion, string>>;
 }
 
 export interface MarketTicker {
@@ -210,9 +210,9 @@ export const SUPPORTED_EXCHANGES: ExchangeConfig[] = [
       global: "https://api.bybit.com",
       india: "https://api.bybit.com",
     },
-    regionTestnetUrls: {
-      global: "https://api-testnet.bybit.com",
-      india: "https://api-testnet.bybit.com",
+    regionDemoUrls: {
+      global: "https://api-demo.bybit.com",
+      india: "https://api-demo.bybit.com",
     },
   }
 ];

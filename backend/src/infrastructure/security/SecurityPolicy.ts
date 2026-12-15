@@ -6,7 +6,7 @@ export type ExchangeCapability =
   | 'CAN_STREAM'
   | 'CAN_ADMIN';
 
-export type EnvironmentMode = 'mainnet' | 'demo' | 'testnet' | 'sandbox';
+export type EnvironmentMode = 'realnet' | 'demo';
 
 export interface ExchangePermissionSet {
   readonly environment: EnvironmentMode;

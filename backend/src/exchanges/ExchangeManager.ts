@@ -10,6 +10,7 @@ import { Result } from '../domain/types/Result';
 import { WebCryptoSigner } from '../infrastructure/crypto/WebCryptoSigner';
 import { UnifiedError } from './models/UnifiedError';
 import { ExchangeRoutingResolver } from './routing/ExchangeRoutingResolver';
+import { checkStagingExchangeEnvironment, StagingIsolationEnv } from '../infrastructure/monitoring/PipelineTelemetry';
 
 // Bootstrap registration of Bybit adapter
 ExchangeRegistry.register({ exchangeId: 'bybit', factory: () => new BybitAdapter() });
@@ -51,8 +52,15 @@ export class ExchangeManager {
 
   /**
    * Retrieves a connected Exchange Provider from the bounded ProviderPool.
+   * Enforces staging isolation before provider creation when env bindings are provided.
    */
-  public static async getProvider(exchangeId: string, config: ProviderConfig): Promise<IExchangeProvider> {
+  public static async getProvider(exchangeId: string, config: ProviderConfig, env?: StagingIsolationEnv | null): Promise<IExchangeProvider> {
+    if (env) {
+      const stagingCheck = checkStagingExchangeEnvironment(env, config.environment);
+      if (!stagingCheck.allowed) {
+        throw new UnifiedError(stagingCheck.error || 'Staging exchange environment rejected.', stagingCheck.code, undefined, undefined, stagingCheck.status);
+      }
+    }
     // Fix EC-M2: Hash credentials before generating cache key
     const cacheKey = await this.getHashedCacheKey(exchangeId, config);
 
@@ -79,8 +87,15 @@ export class ExchangeManager {
 
   /**
    * Creates a fresh, uncached Exchange Provider instance for validation flows.
+   * Enforces staging isolation before provider creation when env bindings are provided.
    */
-  public static async createUncachedProvider(exchangeId: string, config: ProviderConfig): Promise<IExchangeProvider> {
+  public static async createUncachedProvider(exchangeId: string, config: ProviderConfig, env?: StagingIsolationEnv | null): Promise<IExchangeProvider> {
+    if (env) {
+      const stagingCheck = checkStagingExchangeEnvironment(env, config.environment);
+      if (!stagingCheck.allowed) {
+        throw new UnifiedError(stagingCheck.error || 'Staging exchange environment rejected.', stagingCheck.code, undefined, undefined, stagingCheck.status);
+      }
+    }
     const canonicalEnv = ExchangeRoutingResolver.getCanonicalEnvironment(config?.environment);
     const normalizedConfig: ProviderConfig = {
       ...config,

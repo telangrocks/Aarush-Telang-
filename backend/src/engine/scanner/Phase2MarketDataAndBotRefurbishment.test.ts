@@ -46,7 +46,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
 
       // 20 concurrent requests for markets
       const marketPromises = Array.from({ length: 20 }, () =>
-        service.getMarkets(fakeEnv, 'bybit', 'mainnet', 'india')
+        service.getMarkets(fakeEnv, 'bybit', 'realnet', 'india')
       );
       const marketResults = await Promise.all(marketPromises);
 
@@ -61,7 +61,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
 
       // 20 concurrent requests for tickers
       const tickerPromises = Array.from({ length: 20 }, () =>
-        service.getTickers(fakeEnv, 'bybit', 'mainnet', 'india')
+        service.getTickers(fakeEnv, 'bybit', 'realnet', 'india')
       );
       const tickerResults = await Promise.all(tickerPromises);
 
@@ -98,7 +98,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue(mockAdapter as any);
 
       const coordinator = new PublicMarketDataCoordinator(mockState, {
-        ENVIRONMENT: 'production',
+        ENVIRONMENT: 'demo',
       } as any);
 
       // Request markets
@@ -340,7 +340,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       header: vi.fn(),
     } as any);
 
-    const createConnectedUserDb = (exchangeEnvironment: 'demo' | 'mainnet' = 'demo') => ({
+    const createConnectedUserDb = (exchangeEnvironment: 'demo' | 'realnet' = 'demo') => ({
       prepare: vi.fn().mockReturnValue({
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
@@ -378,7 +378,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
 
       const coordinator = new PublicMarketDataCoordinator(
         { storage: { get: vi.fn(), put: vi.fn(), delete: vi.fn(), list: vi.fn() }, blockConcurrencyWhile: (fn: any) => fn() } as any,
-        { ENVIRONMENT: 'production' } as any
+        { ENVIRONMENT: 'demo' } as any
       );
       const doNamespace = {
         idFromName: vi.fn((name: string) => ({ toString: () => name })),
@@ -410,7 +410,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       };
       vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue(unboundAdapter as any);
 
-      const unboundCtx = createTickerContext({ DB: createConnectedUserDb('mainnet') }, 'ETH');
+      const unboundCtx = createTickerContext({ DB: createConnectedUserDb('realnet') }, 'ETH');
       const unboundBody = await handleGetTicker(unboundCtx) as any;
 
       expect(unboundCtx.status).not.toHaveBeenCalledWith(503);
@@ -434,7 +434,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
 
       const coordinator = new PublicMarketDataCoordinator(
         { storage: { get: vi.fn(), put: vi.fn(), delete: vi.fn(), list: vi.fn() }, blockConcurrencyWhile: (fn: any) => fn() } as any,
-        { ENVIRONMENT: 'production' } as any
+        { ENVIRONMENT: 'demo' } as any
       );
       const observedStatuses: number[] = [];
       const doNamespace = {
@@ -474,7 +474,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
 
       const coordinator = new PublicMarketDataCoordinator(
         { storage: { get: vi.fn(), put: vi.fn(), delete: vi.fn(), list: vi.fn() }, blockConcurrencyWhile: (fn: any) => fn() } as any,
-        { ENVIRONMENT: 'production' } as any
+        { ENVIRONMENT: 'demo' } as any
       );
 
       const doNamespace = {
@@ -505,7 +505,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       };
       vi.spyOn(ExchangeManager, 'getProvider').mockResolvedValue(directAdapter as any);
 
-      const ctx = createTickerContext({ DB: createConnectedUserDb('mainnet') }, 'BTC/USDT');
+      const ctx = createTickerContext({ DB: createConnectedUserDb('realnet') }, 'BTC/USDT');
       const res = await handleGetTicker(ctx) as any;
 
       expect(ctx.status).toHaveBeenCalledWith(503);
@@ -592,9 +592,9 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       });
 
       const mainnetAdapter = new BybitAdapter();
-      await mainnetAdapter.connect({ environment: 'mainnet', region: 'india' });
+      await mainnetAdapter.connect({ environment: 'realnet', region: 'india' });
       vi.spyOn(mainnetAdapter, 'fetchTickers').mockImplementation(async () => {
-        seenAdapterHosts.push({ env: 'mainnet', host: mainnetAdapter.getHost() });
+        seenAdapterHosts.push({ env: 'realnet', host: mainnetAdapter.getHost() });
         return [
           {
             symbol: 'ETH/USDT',
@@ -619,9 +619,10 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       const getCoordinator = (key: string) => {
         let coord = coordinators.get(key);
         if (!coord) {
+          const envFromKey = String(key).includes('realnet') ? 'realnet' : 'demo';
           coord = new PublicMarketDataCoordinator(
             { storage: { get: vi.fn(), put: vi.fn(), delete: vi.fn(), list: vi.fn() }, blockConcurrencyWhile: (fn: any) => fn() } as any,
-            { ENVIRONMENT: 'production' } as any
+            { ENVIRONMENT: envFromKey } as any
           );
           coordinators.set(key, coord);
         }
@@ -651,16 +652,16 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       expect(demoBodyRaw.price).toBe(3510.5);
 
       // Mainnet user must NOT read demo's L1 or DO cache
-      const mainnetCtx = createTickerContext({ DB: createConnectedUserDb('mainnet'), PUBLIC_MARKET_COORDINATOR: doNamespace }, 'ETH/USDT');
+      const mainnetCtx = createTickerContext({ DB: createConnectedUserDb('realnet'), PUBLIC_MARKET_COORDINATOR: doNamespace }, 'ETH/USDT');
       const mainnetBody = await handleGetTicker(mainnetCtx) as any;
       expect(mainnetBody.price).toBe(3599.25);
       expect(mainnetBody.volume24h).toBe(90000);
 
       expect(seenCoordinatorUrls).toContain('http://coordinator/tickers?environment=demo&region=india');
-      expect(seenCoordinatorUrls).toContain('http://coordinator/tickers?environment=mainnet&region=india');
+      expect(seenCoordinatorUrls).toContain('http://coordinator/tickers?environment=realnet&region=india');
       expect(seenAdapterHosts).toEqual([
         { env: 'demo', host: 'https://api-demo.bybit.com' },
-        { env: 'mainnet', host: 'https://api.bybit.com' },
+        { env: 'realnet', host: 'https://api.bybit.com' },
       ]);
     });
   });
@@ -711,7 +712,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       },
     ];
 
-    const createUserDb = (exchangeEnvironment: 'demo' | 'mainnet' = 'demo') => ({
+    const createUserDb = (exchangeEnvironment: 'demo' | 'realnet' = 'demo') => ({
       prepare: vi.fn().mockReturnValue({
         bind: vi.fn().mockReturnValue({
           first: vi.fn().mockResolvedValue({
@@ -891,7 +892,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       const stagingMainnetUserEnv: any = {
         ENVIRONMENT: 'demo',
         STAGING_ISOLATION_MODE: 'demo',
-        DB: createUserDb('mainnet'),
+        DB: createUserDb('realnet'),
         ENCRYPTION_KEY: 'test-key-32-chars-minimum-sample!!',
         PUBLIC_MARKET_COORDINATOR: {
           idFromName: vi.fn((n: string) => n),
@@ -900,24 +901,24 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
       };
 
       const service = PublicMarketDataService.getInstance();
-      await expect(service.getMarkets(stagingMainnetUserEnv, 'bybit', 'mainnet', 'india')).rejects.toThrow(/Mainnet is blocked in staging/i);
-      await expect(service.getTickers(stagingMainnetUserEnv, 'bybit', 'mainnet', 'india')).rejects.toThrow(/Mainnet is blocked in staging/i);
-      await expect(service.getKlines(stagingMainnetUserEnv, 'SOL/USDT', '5m', 100, 'bybit', 'mainnet', 'india')).rejects.toThrow(/Mainnet is blocked in staging/i);
-      await expect(service.getOpportunities(stagingMainnetUserEnv, 'bybit', 'mainnet', 'india')).rejects.toThrow(/Mainnet is blocked in staging/i);
+      await expect(service.getMarkets(stagingMainnetUserEnv, 'bybit', 'realnet', 'india')).rejects.toThrow(/Realnet is blocked in staging/i);
+      await expect(service.getTickers(stagingMainnetUserEnv, 'bybit', 'realnet', 'india')).rejects.toThrow(/Realnet is blocked in staging/i);
+      await expect(service.getKlines(stagingMainnetUserEnv, 'SOL/USDT', '5m', 100, 'bybit', 'realnet', 'india')).rejects.toThrow(/Realnet is blocked in staging/i);
+      await expect(service.getOpportunities(stagingMainnetUserEnv, 'bybit', 'realnet', 'india')).rejects.toThrow(/Realnet is blocked in staging/i);
       expect(coordFetchSpy).not.toHaveBeenCalled();
 
       // Direct handler invocation bypassing middleware still blocks mainnet candle fetches
       const oppsCtx = createDiscoveryContext(stagingMainnetUserEnv);
       const oppsRes = await handleGetMarketOpportunities(oppsCtx) as any;
-      expect(oppsCtx.status).toHaveBeenCalledWith(503);
-      expect(oppsRes.code).toBe('MARKET_DATA_DEGRADED');
+      expect(oppsCtx.status).toHaveBeenCalledWith(403);
+      expect(oppsRes.code).toBe('STAGING_REALNET_BLOCKED');
       expect(publicAdapter.fetchCandles).not.toHaveBeenCalled();
       expect(publicAdapter.fetchKlines).not.toHaveBeenCalled();
 
       __resetPublicOpportunityStateForTests();
       const candCtx = createDiscoveryContext(stagingMainnetUserEnv);
       const candRes = await handleGetPersonalizedMarketCandidates(candCtx) as any;
-      expect(candCtx.status).toHaveBeenCalledWith(503);
+      expect(candCtx.status).toHaveBeenCalledWith(403);
       expect(candRes.success).toBe(false);
       expect(publicAdapter.fetchCandles).not.toHaveBeenCalled();
       expect(publicAdapter.fetchKlines).not.toHaveBeenCalled();
@@ -961,7 +962,7 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
 
       const coordinator = new PublicMarketDataCoordinator(
         { storage: { get: vi.fn(), put: vi.fn(), delete: vi.fn(), list: vi.fn() }, blockConcurrencyWhile: (fn: any) => fn() } as any,
-        { ENVIRONMENT: 'production' } as any
+        { ENVIRONMENT: 'demo' } as any
       );
       const scheduleSpy = vi.spyOn((coordinator as any).scheduler, 'schedule');
 
@@ -998,3 +999,4 @@ describe('Phase 2 — Unified Public Market Data & Bot Refurbishment', () => {
     });
   });
 });
+

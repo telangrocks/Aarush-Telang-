@@ -198,7 +198,7 @@ export class MonitoringService {
                component, event_type, user_id, bot_id, correlation_id,
                lifecycle_stage, error_code, message, evidence,
                occurrences, first_seen_at, last_seen_at, status
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'UNRESOLVED')
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'UNRESOLVED')
              ON CONFLICT(fingerprint, window_bucket, status) DO UPDATE SET
                occurrences = occurrences + 1,
                last_seen_at = excluded.last_seen_at`

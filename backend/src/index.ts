@@ -50,6 +50,10 @@ import {
 } from "./handlers/exchange";
 import { handleRegisterFcmToken } from "./handlers/notifications";
 import {
+  handleGetRiskPreferences,
+  handleUpdateRiskPreferences,
+} from "./handlers/riskPreferences";
+import {
   handleGetFleetOverview,
   handleGetUsersList,
   handleGetBotFleet,
@@ -71,16 +75,22 @@ import {
 } from "./infrastructure/monitoring/AdminAuth";
 
 import { isTokenRevoked } from "./handlers/auth";
-import { chatWithKimiK3 } from "./services/kimi";
+import { handleChat } from "./handlers/chat";
+import { OPENROUTER_DEFAULT_FREE_MODEL } from "./services/openrouter";
 import { LruTtlCache } from "./infrastructure/cache/LruTtlCache";
 import {
+  BackendProducerName,
   bindTelemetryEnv,
   checkStagingExchangeEnvironment,
   createScopedTelemetryEmitter,
+  emitBackendErrorSpan,
   flushTelemetry,
+  getTelemetryContext,
+  resolveRequestTraceId,
   runWithTelemetryContext,
   validateStagingIsolationEnv,
 } from "./infrastructure/monitoring/PipelineTelemetry";
+import { TelemetryQueueEnvelope } from "../../shared/monitoring";
 
 export interface Env {
   DB: D1Database;
@@ -98,8 +108,14 @@ export interface Env {
   PUBLIC_MARKET_COORDINATOR?: DurableObjectNamespace;
   /** Workers AI binding — used to call Moonshot AI Kimi K3 (moonshotai/kimi-k3). Optional so non-AI routes/tests don't require it. */
   AI?: Ai;
+  /** OpenRouter API key (secret). When set, /api/chat uses OpenRouter free models instead of Workers AI. */
+  OPENROUTER_API_KEY?: string;
+  /** Optional OpenRouter model override. Must be a free model (id ending in ':free'). */
+  OPENROUTER_MODEL?: string;
   ENVIRONMENT?: string;
   SIGNAL_MANAGER_MODE?: string;
+  /** Feature flag for PositionHoldingManager (default false/disabled). */
+  ENABLE_HOLDING_MANAGER?: string;
   /** Explicit staging-only exchange isolation constraint (e.g. "demo"); never set in production. */
   STAGING_ISOLATION_MODE?: string;
   ADMIN_API_KEY?: string;
@@ -110,6 +126,16 @@ export interface Env {
   MONITORING_SERVICE?: Fetcher;
   /** Shared secret for queue-free service-binding telemetry ingest (staging/monitoring only). */
   INTERNAL_INGEST_SECRET?: string;
+  /** Direct Grafana Cloud OTLP configuration (built-in telemetry pipeline). */
+  GRAFANA_OTLP_ENDPOINT?: string;
+  GRAFANA_INSTANCE_ID?: string;
+  GRAFANA_API_TOKEN?: string;
+  GRAFANA_OTLP_PROTOCOL?: string;
+  TELEMETRY_SINK_MODE?: string;
+  TELEMETRY_DEPLOYMENT_ENVIRONMENT?: string;
+  TELEMETRY_FALLBACK_ON_ERROR?: string;
+  TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR?: string;
+  DISABLE_MONITORING_TELEMETRY?: string;
 }
 
 function validateEnv(env: Env): void {
@@ -159,10 +185,46 @@ function ensureEnvValidated(env: Env): void {
   }
 }
 
+function getSafeExecutionWaitUntil(c: { executionCtx?: { waitUntil?: (p: Promise<unknown>) => void } }): ((p: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx;
+    if (ctx && typeof ctx.waitUntil === "function") {
+      return (p: Promise<unknown>) => ctx.waitUntil!(p);
+    }
+  } catch {
+    // Hono throws when accessing c.executionCtx outside Cloudflare Workers runtime (e.g., unit tests)
+  }
+  return undefined;
+}
+
 const app = new Hono<{ Bindings: Env }>();
 
-// Apply security headers and CORS middleware to all routes
+// Apply security headers, outermost request telemetry context, and CORS middleware to all routes
 app.use("*", secureHeaders());
+app.use("*", async (c, next) => {
+  const traceId = resolveRequestTraceId(c.req.raw.headers);
+  c.set("correlationId" as any, traceId);
+  c.header("X-Correlation-Id", traceId);
+  c.header("X-Trace-Id", traceId);
+  bindTelemetryEnv(c.env, "crypto-pulse-backend");
+  const reqEmitter = createScopedTelemetryEmitter("crypto-pulse-backend", c.env);
+  const waitUntil = getSafeExecutionWaitUntil(c);
+  return runWithTelemetryContext(
+    {
+      // Keep infrastructure deployment environment separate from per-event trading session environment.
+      traceId,
+      emitter: reqEmitter,
+      waitUntil,
+    },
+    async () => {
+      try {
+        await next();
+      } finally {
+        flushTelemetry(waitUntil, reqEmitter);
+      }
+    }
+  );
+});
 app.use("*", async (c, next) => {
   ensureEnvValidated(c.env);
   const allowedOrigins = c.env.ALLOWED_ORIGINS.split(",")
@@ -190,6 +252,7 @@ app.use("*", async (c, next) => {
     exposeHeaders: [
       "X-Empty-Reason",
       "X-Eligible-Market-Count",
+      "X-Discovery-Mode",
     ],
     allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   });
@@ -217,6 +280,10 @@ app.get("/health", (c) => {
     service: "Crypto Pulse Backend",
     environment: c.env?.ENVIRONMENT || "production",
     stagingIsolationMode: c.env?.STAGING_ISOLATION_MODE || null,
+    chatProvider: c.env.OPENROUTER_API_KEY ? "openrouter" : c.env.AI ? "workers-ai" : "none",
+    chatModel: c.env.OPENROUTER_API_KEY
+      ? c.env.OPENROUTER_MODEL || OPENROUTER_DEFAULT_FREE_MODEL
+      : "moonshotai/kimi-k3",
     timestamp: new Date().toISOString(),
   });
 });
@@ -245,22 +312,7 @@ app.use("*", async (c, next) => {
       });
     }
   }
-  bindTelemetryEnv(c.env, "crypto-pulse-backend");
-  const reqEmitter = createScopedTelemetryEmitter("crypto-pulse-backend", c.env);
-  return runWithTelemetryContext(
-    { environment: c.env?.ENVIRONMENT, emitter: reqEmitter },
-    async () => {
-      try {
-        await next();
-      } finally {
-        flushTelemetry((p) => {
-          try {
-            c.executionCtx.waitUntil(p);
-          } catch {}
-        }, reqEmitter);
-      }
-    }
-  );
+  return next();
 });
 
 const DB_STATUS_CACHE = new LruTtlCache<string, { status: string; message: string; tablesChecked: string[] }>(5, 60_000);
@@ -326,21 +378,10 @@ app.get("/db-status", async (c) => {
   }
 });
 
-// Chat with Kimi K3 (moonshotai/kimi-k3 via Workers AI)
-app.post("/api/chat", async (c) => {
-  try {
-    const body = await c.req.json<any>();
-    if (!c.env.AI) {
-      c.status(503);
-      return c.json({ error: "AI service binding unavailable" });
-    }
-    const result = await chatWithKimiK3(c.env.AI, body);
-    return c.json(result);
-  } catch (err: any) {
-    c.status(500);
-    return c.json({ error: err?.message || String(err) });
-  }
-});
+// Chat (POST /api/chat) is registered on the JWT-protected `api` router
+// below via handleChat (see handlers/chat.ts): OpenRouter free models when
+// OPENROUTER_API_KEY is configured, otherwise the legacy Workers AI Kimi K3
+// fallback, always behind authentication and D1-backed rate limiting.
 
 // User routes (some are public, some need JWT)
 const api = new Hono<{ Bindings: Env }>();
@@ -359,9 +400,11 @@ const PUBLIC_AUTH_PATHS = new Set([
 ]);
 
 api.use("*", async (c, next) => {
-  const incomingCorrId = c.req.header("x-correlation-id") || c.req.header("cf-ray") || crypto.randomUUID();
+  const incomingCorrId =
+    getTelemetryContext()?.traceId || resolveRequestTraceId(c.req.raw.headers);
   c.set("correlationId" as any, incomingCorrId);
   c.header("X-Correlation-Id", incomingCorrId);
+  c.header("X-Trace-Id", incomingCorrId);
   await next();
 });
 
@@ -404,6 +447,22 @@ api.use("*", async (c, next) => {
     }
   } catch (_err) {
     if (isHighStakes) {
+      emitBackendErrorSpan(
+        {
+          error: _err,
+          eventType: "HIGH_STAKES_AUTH_REVOCATION_CHECK_ERROR",
+          stage: 1,
+          component: "authRevocationMiddleware",
+          sourceFile: "backend/src/index.ts",
+          userId: payload?.sub,
+          statusCode: 503,
+          extraDetails: {
+            path: c.req.path,
+            method: c.req.method,
+          },
+        },
+        c.env
+      );
       c.status(503);
       return c.json({ error: "Authentication verification service temporarily unavailable. Operation locked for safety." });
     }
@@ -512,6 +571,9 @@ api.use("*", async (c, next) => {
   return await next();
 });
 
+// AI Chat (JWT-protected by the middleware above; D1 rate-limited in the handler)
+api.post("/chat", handleChat);
+
 api.get("/profile", handleGetProfile);
 
 api.get("/watchlist", async (c) => {
@@ -593,6 +655,12 @@ api.post("/trading-bot/alerts/:alertId/dismiss", handleDismissAlert);
 api.post("/trading-bot/alerts/dismiss", handleDismissAlert);
 api.get("/trading-bot/execution-status/:positionId", handleGetExecutionStatus);
 
+// Permanent User Risk Management Preferences (D1-backed, isolated from active DO sessions)
+api.get("/user/risk-preferences", handleGetRiskPreferences);
+api.put("/user/risk-preferences", handleUpdateRiskPreferences);
+// POST alias (same upsert semantics as PUT) for clients/tools that save via POST.
+api.post("/user/risk-preferences", handleUpdateRiskPreferences);
+
 // FCM token registration for push notifications
 api.post("/fcm/register", handleRegisterFcmToken);
 api.delete("/fcm/register", handleDeleteFcmToken);
@@ -654,68 +722,44 @@ adminApi.get("/monitoring/health", handleGetComponentHealth);
 adminApi.get("/monitoring/quotas", handleGetQuotaStatus);
 adminApi.post("/monitoring/report-incident", handleReportClientIncident);
 
-// Strictly read-only proxy to isolated monitoring-worker v2 query API
-adminApi.use("/monitor/v2/*", async (c, next) => {
-  if (c.req.method !== "GET" && c.req.method !== "OPTIONS") {
-    c.status(405);
-    return c.json({ error: "Method Not Allowed: monitoring API is strictly read-only", readOnly: true });
-  }
-  return await next();
-});
-adminApi.use("/monitor/v2/*", adminAuthMiddleware);
-adminApi.get("/monitor/v2/*", async (c) => {
-  if (!c.env.MONITORING_SERVICE) {
-    c.status(503);
-    return c.json({ error: "Monitoring service binding not configured" });
-  }
-  const url = new URL(c.req.url);
-  const rewrittenPath = url.pathname.replace(/^\/api\/admin\/monitor\/v2/, "/api/monitor/v2");
-  const targetUrl = `https://monitoring-worker${rewrittenPath}${url.search}`;
-  const fwdHeaders = new Headers();
-  const authHeader = c.req.header("Authorization");
-  const adminKey = c.req.header("X-Admin-Key");
-  if (authHeader) fwdHeaders.set("Authorization", authHeader);
-  if (adminKey) fwdHeaders.set("X-Admin-Key", adminKey);
-  if (!authHeader && !adminKey && c.env.JWT_SECRET) {
-    const adminSession = (c.get as any)("adminSession");
-    if (adminSession?.authMethod === "DEVICE_SESSION") {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const delegated = await signJwt(
-        {
-          sub: "admin_device_owner",
-          email: adminSession.email || "device@cryptopulse.internal",
-          role: "ADMIN",
-          monitoringScope: "OPERATOR",
-          sessionId: adminSession.sessionId,
-          iat: nowSec,
-          exp: nowSec + 60,
-        },
-        c.env.JWT_SECRET,
-        "HS256"
-      );
-      fwdHeaders.set("Authorization", `Bearer ${delegated}`);
-    }
-  }
-  return c.env.MONITORING_SERVICE.fetch(targetUrl, {
-    method: "GET",
-    headers: fwdHeaders,
-  });
-});
-adminApi.all("/monitor/v2/*", (c) => {
-  c.status(405);
-  return c.json({ error: "Method Not Allowed: monitoring API is strictly read-only", readOnly: true });
-});
 
 app.route("/api/admin", adminApi);
-
-export default app;
 
 // Generic error handler
 app.onError((err, c) => {
   console.error(`${err}`);
-  if (err instanceof HTTPException) {
-    return err.getResponse();
+  const traceId = getTelemetryContext()?.traceId || resolveRequestTraceId(c.req.raw.headers);
+  const status = err instanceof HTTPException ? err.status : 500;
+  if (status >= 500) {
+    emitBackendErrorSpan(
+      {
+        error: err,
+        eventType: "UNHANDLED_WORKER_EXCEPTION",
+        stage: 1,
+        component: "app.onError",
+        sourceFile: "backend/src/index.ts",
+        statusCode: status,
+        extraDetails: {
+          path: c.req.path,
+          method: c.req.method,
+        },
+      },
+      c.env
+    );
   }
+  if (err instanceof HTTPException) {
+    const res = err.getResponse();
+    const headers = new Headers(res.headers);
+    if (!headers.has("X-Trace-Id")) headers.set("X-Trace-Id", traceId);
+    if (!headers.has("X-Correlation-Id")) headers.set("X-Correlation-Id", traceId);
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  }
+  c.header("X-Trace-Id", traceId);
+  c.header("X-Correlation-Id", traceId);
   c.status(500);
   return c.json({ error: "Internal Server Error", message: err.message });
 });
@@ -728,6 +772,77 @@ app.notFound((c) => {
     message: `Endpoint '${c.req.path}' not found.`,
   });
 });
+
+const worker = Object.assign(app, {
+  async queue(batch: MessageBatch<TelemetryQueueEnvelope>, env: Env): Promise<void> {
+    const allowedProducers: readonly BackendProducerName[] = [
+      "crypto-pulse-backend",
+      "trading-bot-do",
+      "public-market-coordinator",
+      "android-app",
+    ];
+    for (const message of batch.messages) {
+      const exponentialDelay = Math.min(300, 2 ** Math.min(message.attempts, 8));
+      try {
+        const envelope = message.body;
+        if (
+          !envelope ||
+          !Array.isArray(envelope.events) ||
+          envelope.events.length === 0 ||
+          !allowedProducers.includes(envelope.producer as BackendProducerName)
+        ) {
+          message.retry({ delaySeconds: exponentialDelay });
+          continue;
+        }
+        const producer = envelope.producer as BackendProducerName;
+        const emitter = createScopedTelemetryEmitter(
+          producer,
+          {
+            ...env,
+            TELEMETRY_SINK_MODE: "grafana",
+            TELEMETRY_FALLBACK_ON_ERROR: "false",
+            TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR: "false",
+            TELEMETRY_QUEUE: undefined,
+            MONITOR_INGEST_SERVICE: undefined,
+          },
+          { includeSelfDiagnostic: false }
+        );
+        const acceptedCount = envelope.events.reduce(
+          (count, event) => count + (emitter.emit(event) ? 1 : 0),
+          0
+        );
+        if (acceptedCount !== envelope.events.length) {
+          message.retry({ delaySeconds: exponentialDelay });
+          continue;
+        }
+        const result = await emitter.flushWithDetails();
+        if (result.failedEvents === 0 && result.deliveredEvents === envelope.events.length) {
+          message.ack();
+          continue;
+        }
+        console.error(
+          "[TELEMETRY_QUEUE_FORWARD_FAILED]",
+          JSON.stringify({
+            messageId: message.id,
+            eventCount: envelope.events.length,
+            deliveryStatus: result.deliveryStatus,
+          })
+        );
+        message.retry({
+          delaySeconds: result.retryAfterSeconds ?? exponentialDelay,
+        });
+      } catch {
+        console.error(
+          "[TELEMETRY_QUEUE_CONSUMER_ERROR]",
+          JSON.stringify({ messageId: message.id })
+        );
+        message.retry({ delaySeconds: exponentialDelay });
+      }
+    }
+  },
+});
+
+export default worker;
 
 export { TradingBot } from "./trading-bot";
 export { PublicMarketDataCoordinator } from "./infrastructure/market-data/PublicMarketDataCoordinator";

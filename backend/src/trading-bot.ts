@@ -14,6 +14,8 @@ import { StrategyOrchestrator, MarketDataEngine, AdapterCandleProvider } from '.
 import { EngineAPIService, AnalysisSnapshotMapper } from './api/engine';
 import { EvaluationResult } from './engine/dto/EvaluationResult';
 import { StrategyRegistry } from './engine/strategies/StrategyRegistry';
+import { validateRiskParametersOverride, RISK_LIMITS } from './engine/risk/RiskConfigValidator';
+import { OrderSizing } from './engine/risk/OrderSizing';
 import { MarketRegimeEngine, MarketRegime } from './engine/regime/MarketRegimeEngine';
 import { DirectionalMtfArbitrator } from './engine/arbitration/DirectionalMtfArbitrator';
 import { StructuredLogger } from './infrastructure/telemetry/Telemetry';
@@ -21,6 +23,7 @@ import { UnifiedError } from './exchanges/models/UnifiedError';
 import { resolveCanonicalRoutingRegion } from './utils/region';
 import { ReconciliationEngine } from './engine/reconciliation/ReconciliationEngine';
 import { FinalDispatchSafetyGate } from './engine/safety/FinalDispatchSafetyGate';
+import { ExecutionPriceValidator } from './engine/safety/ExecutionPriceValidator';
 import { BybitAdapter } from './infrastructure/exchange/adapters/BybitAdapter';
 import { ExecutionEligibilityGate } from './engine/scanner/ExecutionEligibilityGate';
 import type { EconomicIntent } from './engine/wal/WalTypes';
@@ -102,6 +105,11 @@ export interface TradeAlert {
   dispatchAttemptCount?: number;
   dispatchError?: string;
   candleTimestamp?: number;
+  maxRiskPerTradeUsdt?: number;
+  estimatedRoundTripFeeRate?: number;
+  estimatedSlippageBufferRate?: number;
+  intendedRiskReward?: number;
+  wasReducedByRiskSizing?: boolean;
 }
 
 export const ALLOWED_CONNECTED_EXCHANGE_STATUSES: ReadonlySet<string> = new Set(['CONNECTED']);
@@ -447,17 +455,27 @@ export function computeRSI(closes: number[], period = 14): number | null {
 }
 
 export function calculateAtr(highs: number[], lows: number[], closes: number[], period = 14): number {
-  if (highs.length < period + 1) return 0;
-  let atr = 0;
+  if (highs.length < period + 1 || period <= 0) return 0;
+  let initialSum = 0;
   for (let i = 1; i <= period; i++) {
     const tr = Math.max(
       highs[i] - lows[i],
       Math.abs(highs[i] - closes[i - 1]),
       Math.abs(lows[i] - closes[i - 1]),
     );
-    atr += tr;
+    initialSum += tr;
   }
-  return atr / period;
+  let atr = initialSum / period;
+  // Wilder's smoothing through the latest candle in ascending chronological series
+  for (let i = period + 1; i < highs.length; i++) {
+    const tr = Math.max(
+      highs[i] - lows[i],
+      Math.abs(highs[i] - closes[i - 1]),
+      Math.abs(lows[i] - closes[i - 1]),
+    );
+    atr = ((atr * (period - 1)) + tr) / period;
+  }
+  return atr;
 }
 
 export function computeIndicators(closes: number[]): IndicatorSet {
@@ -646,6 +664,9 @@ export interface GateRejectionRecord {
   rejectedAt: number;
   timeframe?: string;
   strategyId?: string;
+  confidenceScore?: number;
+  signalType?: string | null;
+  detail?: string;
 }
 
 export interface GateRejectionState {
@@ -755,12 +776,59 @@ export class TradingBot {
   } | null = null;
 
   private readonly marketMetadataCache = new LruTtlCache<string, any>(100, 5 * 60 * 1000);
+  private readonly feeRateCache = new LruTtlCache<string, { takerFeeRate: number; makerFeeRate: number }>(100, 15 * 60 * 1000);
 
   public invalidateCredentialsCache(): void {
     this.cachedCredentials = null;
     this.lastAccountBalance = null;
     this.lastBalanceFetchedAt = 0;
     this.marketMetadataCache.clear();
+    this.feeRateCache.clear();
+  }
+
+  /**
+   * Phase 1C: Resolves the estimated round-trip fee rate for a symbol.
+   * Uses account-specific Bybit taker fee rate (x2 for open+close) cached per DO for 15 minutes,
+   * falling back safely to the configurable conservative round-trip estimate (default 0.24% = 0.0024).
+   * Clearly distinguishes estimated fees from actual exchange execution fees.
+   */
+  private async resolveEstimatedRoundTripFeeRate(
+    adapter: any,
+    symbol: string,
+    category: string = 'linear',
+    fallbackRoundTripRate?: number
+  ): Promise<number> {
+    const safeFallback =
+      typeof fallbackRoundTripRate === 'number' &&
+      Number.isFinite(fallbackRoundTripRate) &&
+      fallbackRoundTripRate >= 0 &&
+      fallbackRoundTripRate <= RISK_LIMITS.ESTIMATED_RATE_MAX
+        ? fallbackRoundTripRate
+        : RISK_LIMITS.DEFAULT_ESTIMATED_FALLBACK_ROUND_TRIP_FEE_RATE;
+
+    const normSym = this.normalizeSymbol(symbol);
+    const cacheKey = `${category}:${normSym}`;
+    const cached = this.feeRateCache.get(cacheKey);
+    if (cached && Number.isFinite(cached.takerFeeRate) && cached.takerFeeRate >= 0) {
+      return Math.min(RISK_LIMITS.ESTIMATED_RATE_MAX, cached.takerFeeRate * 2);
+    }
+
+    if (adapter && typeof adapter.fetchFeeRate === 'function') {
+      try {
+        const res = await adapter.fetchFeeRate(symbol, category);
+        if (res && typeof res.takerFeeRate === 'number' && Number.isFinite(res.takerFeeRate) && res.takerFeeRate >= 0) {
+          this.feeRateCache.set(cacheKey, {
+            takerFeeRate: res.takerFeeRate,
+            makerFeeRate: Number.isFinite(res.makerFeeRate) ? res.makerFeeRate : res.takerFeeRate,
+          });
+          return Math.min(RISK_LIMITS.ESTIMATED_RATE_MAX, res.takerFeeRate * 2);
+        }
+      } catch (feeErr: any) {
+        console.warn(`[trading-bot] Fee-rate lookup failed for ${symbol}; using configurable estimated RT fallback (${(safeFallback * 100).toFixed(3)}%):`, feeErr?.message || feeErr);
+      }
+    }
+
+    return safeFallback;
   }
 
   public getSignalLifecycleManager(): SignalLifecycleManager {
@@ -1214,7 +1282,8 @@ export class TradingBot {
     timeframe: string,
     candleTimestamp: number,
     gate: string,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    diagnostics?: { confidenceScore?: number; signalType?: string | null; detail?: string }
   ): Promise<void> {
     if (!candleTimestamp || candleTimestamp <= 0) return;
     const normStrat = StrategyRegistry.getInstance().normalizeStrategyId(strategyId).toLowerCase();
@@ -1227,6 +1296,11 @@ export class TradingBot {
       rejectedAt: nowMs,
       timeframe: tf,
       strategyId: normStrat,
+      ...(typeof diagnostics?.confidenceScore === 'number' && Number.isFinite(diagnostics.confidenceScore)
+        ? { confidenceScore: diagnostics.confidenceScore }
+        : {}),
+      ...(diagnostics?.signalType !== undefined ? { signalType: diagnostics.signalType } : {}),
+      ...(diagnostics?.detail ? { detail: diagnostics.detail } : {}),
     };
     await this.persistState('gateRejections', state);
   }
@@ -2229,7 +2303,7 @@ export class TradingBot {
       },
       async () => {
         try {
-          await this.ensureInitialized();
+      await this.ensureInitialized();
           const url = new URL(request.url);
 
           return await runWithTelemetryContext(
@@ -2377,6 +2451,30 @@ export class TradingBot {
             return;
           }
 
+          // Fail-closed upfront validation of riskParameters before mutating DO state
+          let frozenStrategyConfig: Record<string, any> | undefined = config ? { ...config } : undefined;
+          if (config?.riskParameters !== undefined) {
+            const riskValidation = validateRiskParametersOverride(config.riskParameters);
+            if (!riskValidation.valid) {
+              earlyErrorResponse = new Response(
+                JSON.stringify({
+                  success: false,
+                  code: riskValidation.code,
+                  error: `Cannot activate bot: ${riskValidation.error}`,
+                }),
+                { status: 400, headers: { 'Content-Type': 'application/json' } }
+              );
+              return;
+            }
+            frozenStrategyConfig = {
+              ...config,
+              riskParameters: {
+                ...config.riskParameters,
+                ...riskValidation.value,
+              },
+            };
+          }
+
           const canonicalUserEnv = normalizeEnvironment(user?.exchange_environment);
           if (!canonicalUserEnv || !checkStagingExchangeEnvironment(this.env, canonicalUserEnv).allowed) {
             earlyErrorResponse = new Response(
@@ -2457,7 +2555,24 @@ export class TradingBot {
             approvalGeneration: approvedRecord.approvalGeneration,
           });
 
-          await this.logAuditEvent(userId, 'BOT_ACTIVATED', { strategy, coinId: primaryCoinId, symbols: resolvedSymbols, positionSize, targetEntryPrice });
+          const activeRiskLogSummary = frozenStrategyConfig?.riskParameters
+            ? {
+                riskMode: frozenStrategyConfig.riskParameters.riskMode || 'ATR',
+                stopLossPercent: frozenStrategyConfig.riskParameters.stopLossPercent,
+                takeProfitPercent: frozenStrategyConfig.riskParameters.takeProfitPercent,
+                atrStopLossMultiplier: frozenStrategyConfig.riskParameters.atrStopLossMultiplier,
+                atrTakeProfitMultiplier: frozenStrategyConfig.riskParameters.atrTakeProfitMultiplier,
+                maxRiskPerTradeUsdt: frozenStrategyConfig.riskParameters.maxRiskPerTradeUsdt ?? null,
+              }
+            : undefined;
+          await this.logAuditEvent(userId, 'BOT_ACTIVATED', {
+            strategy,
+            coinId: primaryCoinId,
+            symbols: resolvedSymbols,
+            positionSize,
+            targetEntryPrice,
+            ...(activeRiskLogSummary ? { riskConfig: activeRiskLogSummary } : {}),
+          });
 
           const initialLogs: AnalysisLog[] = [
             { timestamp: new Date().toISOString(), level: 'info' as const, message: `Bot activated for strategy: ${strategy || 'default'}` },
@@ -2497,8 +2612,8 @@ export class TradingBot {
             await txn.put('strategy', strategy);
             await txn.put('userId', userId);
             await txn.delete('newAnalysis');
-            if (config) {
-              await txn.put('strategyConfig', config);
+            if (frozenStrategyConfig) {
+              await txn.put('strategyConfig', frozenStrategyConfig);
             } else {
               await txn.delete('strategyConfig');
             }
@@ -2531,7 +2646,7 @@ export class TradingBot {
           this.runtimeState.monitoredSymbols = resolvedSymbols;
           this.runtimeState.strategy = strategy;
           this.runtimeState.userId = userId;
-          this.runtimeState.strategyConfig = config ?? undefined;
+          this.runtimeState.strategyConfig = frozenStrategyConfig ?? undefined;
           this.runtimeState.positionSize = positionSize ?? undefined;
           this.runtimeState.alerts = updatedAlertsOnActivate;
           this.runtimeState.setupSnapshot = setupSnapshot;
@@ -2834,7 +2949,7 @@ export class TradingBot {
         const fallbackResult = {
           strategyId: manifest.id,
           timestamp: Date.now(),
-          confidenceScore: 50,
+          confidenceScore: 0,
           hasSignal: false,
           metadata: {
             reasoning: ['Analysis pending initial evaluation cycle'],
@@ -2844,11 +2959,11 @@ export class TradingBot {
         const fallbackSnapshot = {
           symbol: coinId,
           timestamp: Date.now(),
-          currentPrice: 50000.0,
-          volume24h: 1000000.0,
-          quoteVolume24h: 1000000.0,
+          currentPrice: 0,
+          volume24h: 0,
+          quoteVolume24h: 0,
           candles: { '1m': [], '3m': [], '5m': [], '15m': [], '30m': [], '1h': [], '4h': [] },
-          metadata: { priceChange24h: 0, priceChangePercent24h: 0, highPrice24h: 51000.0, lowPrice24h: 49000.0 },
+          metadata: { priceChange24h: 0, priceChangePercent24h: 0, highPrice24h: 0, lowPrice24h: 0 },
         };
 
         const snapshotDto = AnalysisSnapshotMapper.map(
@@ -2874,6 +2989,61 @@ export class TradingBot {
           committedStrategy,
           engineStatus,
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      case '/wallet-balance': {
+        const url = new URL(request.url);
+        const userId =
+          url.searchParams.get('userId') ||
+          (this.runtimeState.userId as string) ||
+          ((await this.state.storage.get('userId')) as string | undefined);
+        if (!userId) {
+          return new Response(JSON.stringify({ success: false, usdtBalance: 0 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const nowBal = Date.now();
+        if (
+          this.lastAccountBalance !== null &&
+          this.lastAccountBalance > 0 &&
+          nowBal - this.lastBalanceFetchedAt < 30_000
+        ) {
+          return new Response(JSON.stringify({ success: true, usdtBalance: this.lastAccountBalance, cached: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        try {
+          const userKeys = await this.getOrLoadExchangeCredentials(userId);
+          const balEnv = normalizeEnvironment(userKeys?.environment);
+          if (userKeys?.exchangeName && balEnv && checkStagingExchangeEnvironment(this.env, balEnv).allowed) {
+            const adapter = await ExchangeManager.getProvider(userKeys.exchangeName as ExchangeName, {
+              environment: balEnv,
+              apiKey: userKeys.apiKey,
+              secret: userKeys.secret,
+              password: userKeys.password,
+              region: resolveCanonicalRoutingRegion(userKeys.region),
+            });
+            const balanceResult = await adapter.fetchBalance();
+            const usdtBalance = extractUsdtBalance(balanceResult, 0);
+            if (usdtBalance > 0) {
+              this.lastAccountBalance = usdtBalance;
+              this.lastBalanceFetchedAt = nowBal;
+            }
+            return new Response(JSON.stringify({ success: true, usdtBalance, cached: false }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+        } catch (balErr: unknown) {
+          new StructuredLogger().warn('[TradingBot] /wallet-balance non-fatal fallback', {
+            error: String(balErr),
+          });
+        }
+        return new Response(JSON.stringify({ success: false, usdtBalance: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
       case '/strategies': {
         const manifests = StrategyRegistry.getInstance().getAllManifests();
@@ -3131,13 +3301,35 @@ export class TradingBot {
       }
       case '/acknowledge': {
         const { alertId } = await request.json<{ alertId: string }>();
-        const alerts = this.runtimeState.alerts as TradeAlert[] || [];
+        const alerts = ((await this.state.storage.get<TradeAlert[]>('alerts')) || this.runtimeState.alerts || []) as TradeAlert[];
+        this.runtimeState.alerts = alerts;
         const alert = alerts.find((a) => a.id === alertId);
         if (alert) {
-          alert.status = 'acknowledged';
-          await this.persistState('alerts', this.pruneAlerts(alerts));
+          const existingIntent = ((await this.state.storage.get(`intent:order:${alertId}`)) as any) || this.runtimeState.activeIntents.get(alertId);
+          const hasExecutionIntent = Boolean(
+            existingIntent &&
+            ['INTENT_PERSISTED', 'PENDING', 'DISPATCHING', 'DISPATCHED', 'OPEN', 'PARTIALLY_FILLED', 'FILLED', 'COMPLETED'].includes(existingIntent.status)
+          );
+          if (alert.status === 'pending' && !hasExecutionIntent) {
+            alert.status = 'acknowledged';
+            const pruned = this.pruneAlerts(alerts);
+            await this.persistState('alerts', pruned);
+            this.runtimeState.alerts = pruned;
+            return new Response(JSON.stringify({ success: true, status: alert.status }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }
+          // BUG-01 Guard: Never regress submitted/filled/executed/dismissed/expired alerts back to 'acknowledged'
+          return new Response(JSON.stringify({ success: true, status: alert.status, ignored: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
         }
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
       }
       case '/dismiss-alert': {
         try {
@@ -3913,7 +4105,10 @@ export class TradingBot {
             });
           }
 
-          const releasePreReservation = async (reason: string) => {
+          const releasePreReservation = async (
+            reason: string,
+            alertStatus: 'failed' | 'expired' = 'failed'
+          ) => {
             if (reservationIntent && !reservationIntent.dispatchedAt) {
               reservationIntent.status = 'FAILED';
               reservationIntent.terminalReason = reason;
@@ -3921,11 +4116,15 @@ export class TradingBot {
               if (clientOrderId !== target.id) {
                 await this.persistIntentSnapshot(clientOrderId, reservationIntent);
               }
-              target.status = 'failed';
+              target.status = alertStatus;
               const currentAlerts = ((await this.state.storage.get<TradeAlert[]>('alerts')) || this.runtimeState.alerts || []) as TradeAlert[];
               const idx = currentAlerts.findIndex(a => a.id === target.id);
               if (idx >= 0) {
-                currentAlerts[idx] = { ...currentAlerts[idx], status: 'failed' };
+                currentAlerts[idx] = {
+                  ...currentAlerts[idx],
+                  status: alertStatus,
+                  ...(alertStatus === 'expired' ? { ineligibilityReason: reason } : {}),
+                };
                 await this.persistState('alerts', this.pruneAlerts(currentAlerts));
               }
             }
@@ -4481,6 +4680,117 @@ export class TradingBot {
 
               if (approvedQuantity !== undefined && rulesRes.quantizedQuantity !== approvedQuantity) {
                 throw new Error(`Order validation changed the approved quantity from ${approvedQuantity} to ${rulesRes.quantizedQuantity}. Fresh user confirmation is required.`);
+              }
+
+              // Phase 1D Option 2A: Pre-Dispatch Live Executable Price & Effective R:R Protection (MARKET orders only)
+              // Runs after hard budget/lot validation (TradeValidator) and strictly BEFORE executionSnapshot,
+              // FinalDispatchSafetyGate, and WAL dispatch. Reuses already-fetched `ticker` (ask for BUY / bid for SELL,
+              // fallback last) with 0 extra exchange API calls. Existing MARKET order execution semantics remain unchanged.
+              const effectiveValidatorOrderType: 'MARKET' | 'LIMIT' | 'TRIGGER' =
+                triggerPrice !== undefined ? 'TRIGGER' : orderType;
+              const hasAlertRiskBoundaries =
+                typeof target.stopLoss === 'number' &&
+                Number.isFinite(target.stopLoss) &&
+                target.stopLoss > 0 &&
+                typeof target.takeProfit === 'number' &&
+                Number.isFinite(target.takeProfit) &&
+                target.takeProfit > 0;
+
+              if (effectiveValidatorOrderType === 'MARKET' && hasAlertRiskBoundaries) {
+                const liveBookPrice = ExecutionPriceValidator.resolveExecutableBookPrice(ticker, targetSideEnum);
+                const liveExecPrice = liveBookPrice.price ?? currentPrice;
+                const isCustomTargetAlert =
+                  typeof target.targetEntryPrice === 'number' &&
+                  Number.isFinite(target.targetEntryPrice) &&
+                  target.targetEntryPrice > 0 &&
+                  target.entryPrice === target.targetEntryPrice;
+                const intendedAlertEntry =
+                  isCustomTargetAlert &&
+                  typeof target.signalPrice === 'number' &&
+                  Number.isFinite(target.signalPrice) &&
+                  target.signalPrice > 0
+                    ? target.signalPrice
+                    : (typeof target.entryPrice === 'number' && Number.isFinite(target.entryPrice) && target.entryPrice > 0
+                        ? target.entryPrice
+                        : target.signalPrice);
+
+                const execPriceValidation = ExecutionPriceValidator.validate({
+                  side: targetSideEnum,
+                  orderType: 'MARKET',
+                  intendedEntryPrice: intendedAlertEntry,
+                  stopLoss: target.stopLoss,
+                  takeProfit: target.takeProfit,
+                  liveExecutablePrice: liveExecPrice,
+                  livePriceSource: liveBookPrice.source,
+                  approvedQuantity,
+                  maxRiskPerTradeUsdt: target.maxRiskPerTradeUsdt,
+                  estimatedRoundTripFeeRate: target.estimatedRoundTripFeeRate,
+                  estimatedSlippageBufferRate: target.estimatedSlippageBufferRate,
+                });
+
+                if (!execPriceValidation.isValid) {
+                  const driftCode = execPriceValidation.code || 'EFFECTIVE_RR_DEGRADED';
+                  console.error(
+                    `[SAFETY GATE: PHASE_1D] Execution rejected for ${orderSymbol} (${driftCode}): ${execPriceValidation.message}`
+                  );
+                  this.telemetrySink.emit({
+                    userId,
+                    category: 'SAFETY',
+                    component: 'ExecutionPriceValidator',
+                    eventName: 'EXECUTION_PRICE_DRIFT_REJECTED',
+                    severity: 'WARN',
+                    correlationId: target.id,
+                    symbol: orderSymbol,
+                    strategyId: target.strategy,
+                    payload: {
+                      code: driftCode,
+                      side: targetSideEnum,
+                      orderType: effectiveValidatorOrderType,
+                      metrics: execPriceValidation.metrics ?? null,
+                      message: execPriceValidation.message,
+                    },
+                  });
+                  emitStageSpan(
+                    {
+                      stage: 6,
+                      tier: 'TIER_1',
+                      eventType: 'EXECUTION_PRICE_DRIFT_REJECTED',
+                      status: 'FAIL',
+                      severity: 'WARNING',
+                      component: 'ExecutionPriceValidator',
+                      sourceFile: 'backend/src/trading-bot.ts',
+                      userId,
+                      symbol: orderSymbol,
+                      strategyId: target.strategy,
+                      timeframe: target.timeframe,
+                      alertId: target.id,
+                      errorCode: driftCode,
+                      message: execPriceValidation.message || `Execution rejected: ${driftCode}`,
+                      outputSummary: {
+                        gateName: 'ExecutionPriceValidator',
+                        gateCategory: 'EXECUTION_PRICE_PROTECTION',
+                        decision: 'BLOCK',
+                        code: driftCode,
+                        ...(execPriceValidation.metrics || {}),
+                      },
+                    },
+                    this.env
+                  );
+                  target.status = 'expired';
+                  target.ineligibilityReason = driftCode;
+                  await this.revokeExecutionAuthorization(target.id, driftCode);
+                  await releasePreReservation(driftCode, 'expired');
+                  return new Response(
+                    JSON.stringify({
+                      success: false,
+                      code: driftCode,
+                      error: driftCode,
+                      message: execPriceValidation.message,
+                      metrics: execPriceValidation.metrics,
+                    }),
+                    { status: 409, headers: { 'Content-Type': 'application/json' } }
+                  );
+                }
               }
 
               const qty = rulesRes.quantizedQuantity ?? 0;
@@ -5124,22 +5434,63 @@ export class TradingBot {
                 // Any network, timeout, 5xx, 429, parse, abort, or unclassified exception transitions to UNKNOWN
                 // and goes through WAL + ReconciliationEngine.
                 const errStr = String(e?.message || e || '');
+                const errStrLower = errStr.toLowerCase();
                 const errCode = String(e?.code || '').toUpperCase();
                 const statusNum = Number(e?.status ?? e?.httpStatus ?? 0);
                 const statusStr = String(e?.status || e?.httpStatus || '');
+                const rawExchangeCodeCandidate = e?.retCode ?? e?.rawCode ?? e?.originalExchangeErrorCode;
+                const rawExchangeCode =
+                  typeof rawExchangeCodeCandidate === 'number'
+                    ? rawExchangeCodeCandidate
+                    : (typeof rawExchangeCodeCandidate === 'string' && /^-?\d+$/.test(rawExchangeCodeCandidate.trim())
+                        ? Number(rawExchangeCodeCandidate.trim())
+                        : NaN);
+
+                // Transient, rate-limit, system, or duplicate-orderLinkId exchange codes whose
+                // execution outcome is ambiguous and MUST go through WAL + ReconciliationEngine.
+                const AMBIGUOUS_OR_TRANSIENT_BYBIT_RETCODES = new Set<number>([
+                  0,
+                  10002,  // Timestamp out of sync
+                  10006,  // Too many visits / rate limit
+                  10016,  // Server error / service unavailable
+                  10018,  // IP rate limit
+                  10027,  // Trading banned / transient service state
+                  10028,  // Unified account transient error
+                  110072, // OrderLinkId is not unique (order may already exist on exchange -> MUST reconcile!)
+                  170007, // Timeout waiting for response from backend server
+                  170130, // System error
+                  170217, // System error
+                  30037,  // System error
+                ]);
+
+                const isAmbiguousExchangeRetCode =
+                  Number.isFinite(rawExchangeCode) && AMBIGUOUS_OR_TRANSIENT_BYBIT_RETCODES.has(rawExchangeCode);
+
                 const isExplicitNetworkOrAmbiguous =
+                  isAmbiguousExchangeRetCode ||
                   errCode === 'EXCHANGE_NOT_REACHABLE' ||
                   errCode === 'EXCHANGE_TIMEOUT' ||
                   errCode === 'NETWORK_ERROR' ||
                   errCode === 'RATE_LIMITED' ||
+                  errCode === 'RATE_LIMIT_EXCEEDED' ||
+                  errCode === 'API_RATE_LIMIT_REACHED' ||
+                  errCode === 'WAF_BLOCKED' ||
                   statusNum === 429 ||
                   statusStr.startsWith('5') ||
-                  errStr.toLowerCase().includes('timeout') ||
-                  errStr.toLowerCase().includes('timed out') ||
-                  errStr.toLowerCase().includes('network') ||
-                  errStr.toLowerCase().includes('abort') ||
-                  errStr.toLowerCase().includes('fetch failed') ||
-                  errStr.toLowerCase().includes('econnreset') ||
+                  errStrLower.includes('timeout') ||
+                  errStrLower.includes('timed out') ||
+                  errStrLower.includes('network') ||
+                  errStrLower.includes('abort') ||
+                  errStrLower.includes('fetch failed') ||
+                  errStrLower.includes('econnreset') ||
+                  errStrLower.includes('system error') ||
+                  errStrLower.includes('service unavailable') ||
+                  errStrLower.includes('internal error') ||
+                  errStrLower.includes('too many') ||
+                  errStrLower.includes('rate limit') ||
+                  errStrLower.includes('try again') ||
+                  errStrLower.includes('duplicate') ||
+                  errStrLower.includes('already exists') ||
                   errStr.includes('500') ||
                   errStr.includes('502') ||
                   errStr.includes('503') ||
@@ -5150,16 +5501,25 @@ export class TradingBot {
                   'INSUFFICIENT_FUNDS',
                   'INVALID_ORDER',
                   'INVALID_PARAMETERS',
+                  'INVALID_REQUEST',
                   'INVALID_SYMBOL',
                   'EXCHANGE_REJECTED',
                   'RISK_GATE_REJECTED',
                   'PERMISSION_DENIED',
+                  'INSUFFICIENT_PERMISSIONS',
+                  'READ_ONLY_API_KEY',
+                  'SPOT_TRADING_NOT_ENABLED',
+                  'IP_NOT_WHITELISTED',
+                  'INVALID_API_KEY',
+                  'INVALID_SIGNATURE',
                   'AUTHENTICATION_FAILED',
                   'BAD_REQUEST',
                   'ORDER_REJECTED',
                 ]);
                 const hasBybitDeterministicRetCode =
-                  typeof e?.retCode === 'number' && Number.isFinite(e.retCode) && e.retCode !== 0 && e.retCode !== 10006;
+                  Number.isFinite(rawExchangeCode) &&
+                  rawExchangeCode > 0 &&
+                  !AMBIGUOUS_OR_TRANSIENT_BYBIT_RETCODES.has(rawExchangeCode);
                 const isDeterministicPreAcceptanceRejection =
                   !isExplicitNetworkOrAmbiguous &&
                   (DETERMINISTIC_PRE_ACCEPTANCE_CODES.has(errCode) ||
@@ -5233,6 +5593,33 @@ export class TradingBot {
                   if (intentObj.intentId !== target.id) {
                     await this.persistIntentSnapshot(target.id, intentObj);
                   }
+                  emitStageSpan(
+                    {
+                      stage: 7,
+                      tier: 'TIER_1',
+                      eventType: 'ORDER_SUBMIT_FAILED',
+                      status: 'FAIL',
+                      severity: 'ERROR',
+                      component: 'TradingBot',
+                      sourceFile: 'backend/src/trading-bot.ts',
+                      userId,
+                      symbol: orderSymbol,
+                      strategyId: target.strategy,
+                      timeframe: target.timeframe,
+                      alertId: target.id,
+                      intentId: intentObj.intentId,
+                      clientOrderId,
+                      errorCode: Number.isFinite(rawExchangeCode) ? `BYBIT_${rawExchangeCode}` : (errCode || 'EXCHANGE_REJECTED'),
+                      message: `Exchange deterministically rejected ${orderSymbol} before acceptance: ${intentObj.terminalReason}`,
+                      outputSummary: {
+                        deterministicRejection: true,
+                        retCode: Number.isFinite(rawExchangeCode) ? rawExchangeCode : undefined,
+                        code: errCode || undefined,
+                        httpStatus: statusNum || undefined,
+                      },
+                    },
+                    this.env
+                  );
                   throw e;
                 }
               }
@@ -5277,6 +5664,76 @@ export class TradingBot {
                 slOrderId: null,
                 protectionMode: 'ATTACHED_TPSL'
               };
+
+              // Phase 1D Option 2A: Read-only post-fill slippage audit telemetry (non-throwing, never mutates SL/TP)
+              if (
+                fillPrice !== null &&
+                Number.isFinite(fillPrice) &&
+                fillPrice > 0 &&
+                (mappedStatus === 'filled' || mappedStatus === 'partially_filled')
+              ) {
+                try {
+                  const auditAlertEntry =
+                    typeof target.entryPrice === 'number' && Number.isFinite(target.entryPrice) && target.entryPrice > 0
+                      ? target.entryPrice
+                      : target.signalPrice;
+                  const fillAudit = ExecutionPriceValidator.computePostFillSlippageAudit({
+                    side: targetSideEnum,
+                    alertEntryPrice: auditAlertEntry,
+                    actualFillPrice: fillPrice,
+                    stopLoss: target.stopLoss,
+                    takeProfit: target.takeProfit,
+                    quantity: filledQty > 0 ? filledQty : reqQty,
+                    maxRiskPerTradeUsdt: target.maxRiskPerTradeUsdt,
+                  });
+                  if (fillAudit) {
+                    const auditSeverity =
+                      fillAudit.actualPriceBreachedSl ||
+                      (fillAudit.rrDegradationPct !== null && fillAudit.rrDegradationPct > 15)
+                        ? 'WARN'
+                        : 'INFO';
+                    const fillAuditPayload = {
+                      orderId: rawOrder.id ? String(rawOrder.id) : null,
+                      orderType,
+                      fillStatus: mappedStatus,
+                      ...fillAudit,
+                    };
+                    this.telemetrySink.emit({
+                      userId,
+                      category: 'EXCHANGE',
+                      component: 'ExecutionPriceValidator',
+                      eventName: 'FILL_SLIPPAGE_AUDIT',
+                      severity: auditSeverity,
+                      correlationId: target.id,
+                      symbol: orderSymbol,
+                      strategyId: target.strategy,
+                      payload: fillAuditPayload,
+                    });
+                    emitStageSpan(
+                      {
+                        stage: 7,
+                        tier: 'TIER_1',
+                        eventType: 'FILL_SLIPPAGE_AUDIT',
+                        status: fillAudit.actualPriceBreachedSl ? 'FAIL' : 'PASS',
+                        severity: auditSeverity === 'WARN' ? 'WARNING' : 'INFO',
+                        component: 'ExecutionPriceValidator',
+                        sourceFile: 'backend/src/trading-bot.ts',
+                        userId,
+                        symbol: orderSymbol,
+                        strategyId: target.strategy,
+                        timeframe: target.timeframe,
+                        alertId: target.id,
+                        orderId: rawOrder.id ? String(rawOrder.id) : undefined,
+                        message: `Post-fill slippage audit for ${orderSymbol}: fill=${fillPrice} vs alert=${auditAlertEntry} (${fillAudit.slippageBps} bps, SL expansion=${fillAudit.slExpansionPct}%)`,
+                        outputSummary: fillAuditPayload,
+                      },
+                      this.env
+                    );
+                  }
+                } catch (_) {
+                  // Read-only telemetry must never interfere with trade persistence or protection
+                }
+              }
             }
           } catch (e: any) {
             if (e?.isPositionModeUnverified) {
@@ -5432,31 +5889,6 @@ export class TradingBot {
             const currentStatus = orderResult.status === 'open' ? 'open' : 'filled';
             const actionType = currentStatus === 'open' ? 'TRADE_SUBMITTED' : 'TRADE_FILLED';
             await this.logAuditEvent(snapshot.userId, actionType, { symbol: snapshot.symbol, side: snapshot.side, orderId: orderResult.orderId, price: averageFillPrice, quantity: orderResult.quantity, filledQuantity: filledQuantityVal, strategy: snapshot.strategy });
-
-            // FCM Push Notification for Trade Execution (Informational confirmation, not actionable alert)
-            try {
-              if (snapshot.userId) {
-                await sendTradeFillNotification(this.env, snapshot.userId, {
-                  alertId: snapshot.alertId,
-                  orderId: orderResult.orderId || null,
-                  symbol: snapshot.symbol,
-                  side: snapshot.side,
-                  entryPrice: averageFillPrice || snapshot.signalPrice,
-                  targetEntryPrice: snapshot.targetEntryPrice || snapshot.signalPrice,
-                  signalPrice: snapshot.signalPrice,
-                  stopLoss: snapshot.stopLoss || 0,
-                  takeProfit: snapshot.takeProfit || 0,
-                  estimatedPnl: 3.0,
-                  positionSize: snapshot.positionSizeUsdt,
-                  strategy: snapshot.strategy,
-                  actionType: actionType as 'TRADE_SUBMITTED' | 'TRADE_FILLED',
-                  timestamp: new Date().toISOString(),
-                }, this.telemetrySink);
-                await this.logAuditEvent(snapshot.userId, 'FCM_NOTIFICATION_SENT', { orderId: orderResult.orderId, action: actionType });
-              }
-            } catch (fcmErr: any) {
-              console.error('[trading-bot] FCM execution notification error:', fcmErr?.message || String(fcmErr));
-            }
 
             // Condition 2: If deactivation or authorization invalidation happened after dispatch-lease acquisition,
             // the exchange accepted this position; keep tradeActive=true and ensure open-position/safety alarm runs.
@@ -5704,6 +6136,62 @@ export class TradingBot {
             // ensure monitoring & recovery alarm stays scheduled for the newly opened position.
             if (!this.runtimeState.isActive) {
               await this.schedulePostLifecycleAlarm({ useLocalExposureOnly: true });
+            }
+
+            // FCM-10: Informational trade-execution push runs ONLY AFTER all critical trading-safety
+            // operations (tradeActive, DO WAL, D1 position sync, SL/TP protection verification / emergency close,
+            // and post-lifecycle alarm scheduling) have completed, under a strict 5-second non-throwing deadline.
+            try {
+              if (snapshot.userId) {
+                const effectiveFillEntryPrice = averageFillPrice || snapshot.signalPrice;
+                const fillEstimatedQty =
+                  (typeof filledQuantityVal === 'number' && Number.isFinite(filledQuantityVal) && filledQuantityVal > 0)
+                    ? filledQuantityVal
+                    : (typeof snapshot.quantizedQuantity === 'number' && Number.isFinite(snapshot.quantizedQuantity) && snapshot.quantizedQuantity > 0
+                        ? snapshot.quantizedQuantity
+                        : (effectiveFillEntryPrice > 0 && snapshot.positionSizeUsdt > 0
+                            ? snapshot.positionSizeUsdt / effectiveFillEntryPrice
+                            : 0));
+                const computedFillEstimatedPnl =
+                  snapshot.takeProfit > 0 && effectiveFillEntryPrice > 0 && fillEstimatedQty > 0
+                    ? Number((Math.abs(snapshot.takeProfit - effectiveFillEntryPrice) * fillEstimatedQty).toFixed(6))
+                    : undefined;
+                const fillDispatchResult = await sendTradeFillNotification(this.env, snapshot.userId, {
+                  alertId: snapshot.alertId,
+                  orderId: orderResult.orderId || null,
+                  symbol: snapshot.symbol,
+                  side: snapshot.side,
+                  entryPrice: effectiveFillEntryPrice,
+                  targetEntryPrice: snapshot.targetEntryPrice || snapshot.signalPrice,
+                  signalPrice: snapshot.signalPrice,
+                  stopLoss: snapshot.stopLoss || 0,
+                  takeProfit: snapshot.takeProfit || 0,
+                  estimatedPnl: computedFillEstimatedPnl,
+                  positionSize: snapshot.positionSizeUsdt,
+                  strategy: snapshot.strategy,
+                  timeframe: target.timeframe,
+                  actionType: actionType as 'TRADE_SUBMITTED' | 'TRADE_FILLED',
+                  timestamp: new Date().toISOString(),
+                }, this.telemetrySink);
+                if (fillDispatchResult.success) {
+                  await this.logAuditEvent(snapshot.userId, 'FCM_NOTIFICATION_SENT', {
+                    orderId: orderResult.orderId,
+                    action: actionType,
+                    messageId: fillDispatchResult.messageId ?? null,
+                    fcmAccepted: true,
+                  });
+                } else {
+                  await this.logAuditEvent(snapshot.userId, 'FCM_NOTIFICATION_FAILED', {
+                    orderId: orderResult.orderId,
+                    action: actionType,
+                    outcome: fillDispatchResult.outcome,
+                    errorCode: fillDispatchResult.errorCode ?? 'UNKNOWN',
+                    httpStatus: fillDispatchResult.httpStatus,
+                  });
+                }
+              }
+            } catch (fcmErr: any) {
+              console.error('[trading-bot] FCM execution notification error:', fcmErr?.message || String(fcmErr));
             }
           } else {
             emitStageSpan(
@@ -7346,10 +7834,11 @@ export class TradingBot {
       const id = crypto.randomUUID();
       const ip = 'internal-do';
       const userAgent = 'trading-bot-do';
+      const createdAtIso = new Date().toISOString();
       await this.env.DB.prepare(
-        'INSERT INTO audit_log (id, user_id, action, ip, user_agent, metadata) VALUES (?, ?, ?, ?, ?, ?)'
+        'INSERT INTO audit_log (id, user_id, action, ip, user_agent, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
       )
-        .bind(id, userId, action, ip, userAgent, JSON.stringify(metadata))
+        .bind(id, userId, action, ip, userAgent, JSON.stringify(metadata), createdAtIso)
         .run();
     } catch (e) {
       console.error('Failed to write audit log:', e);
@@ -7719,7 +8208,142 @@ export class TradingBot {
     this.runtimeState.activePositions = updatedActive;
     await this.persistState('activePositions', updatedActive);
 
+    // 8. Deferred Closed-PnL Backfill Queue:
+    // If Bybit's closed-pnl ledger had not yet indexed a sub-second-old SL/TP exit, enqueue bounded
+    // backfill retries so subsequent monitoring cycles can upgrade HISTORICAL_DATA_UNAVAILABLE -> VERIFIED_EXCHANGE_RECORD.
+    if (evidenceStatus === 'HISTORICAL_DATA_UNAVAILABLE' && position?.symbol) {
+      try {
+        const entryTimeMs = position.created_at
+          ? new Date(position.created_at).getTime()
+          : (position.entry_at ? new Date(position.entry_at).getTime() : 0);
+        const entryPrice = Number(position.average_fill_price || position.entry_price || position.entryPrice || 0);
+        const posQty = Number(position.filled_quantity || position.quantity || 0);
+        const existingQueue = (await this.state.storage.get<any[]>('pendingPnlBackfills')) || [];
+        const filtered = existingQueue.filter((item: any) => item && item.auditId !== auditId);
+        filtered.push({
+          auditId,
+          positionId,
+          userId,
+          symbol: position.symbol,
+          side: position.side,
+          entryTimeMs,
+          entryPrice,
+          posQty,
+          attempts: 0,
+          createdAt: Date.now(),
+        });
+        await this.state.storage.put('pendingPnlBackfills', filtered.slice(-10));
+      } catch (qErr) {
+        console.warn(`[PNL_BACKFILL_ENQUEUE_ERR] Failed to queue closed PnL backfill for ${positionId}:`, qErr);
+      }
+    }
+
     return { closed: true, auditId, closeResult: closureMetadata };
+  }
+
+  private async processPendingPnlBackfills(adapter: any, userId: string): Promise<void> {
+    if (!adapter || typeof adapter.fetchClosedPnl !== 'function') return;
+    try {
+      const queue = (await this.state.storage.get<any[]>('pendingPnlBackfills')) || [];
+      if (!Array.isArray(queue) || queue.length === 0) return;
+
+      const MAX_BACKFILL_ATTEMPTS = 5;
+      const remaining: any[] = [];
+
+      for (const item of queue) {
+        if (!item || !item.auditId || !item.symbol) continue;
+        const nextAttempts = Number(item.attempts || 0) + 1;
+
+        try {
+          const fetched = await adapter.fetchClosedPnl(item.symbol);
+          const pnlList = Array.isArray(fetched) ? fetched : [];
+          const matched = pnlList.filter((p: any) => {
+            if (!p) return false;
+            if (p.updatedTime && item.entryTimeMs > 0 && p.updatedTime < item.entryTimeMs - 1000) return false;
+            if (item.entryPrice > 0 && p.avgEntryPrice > 0) {
+              const diff = Math.abs(Number(p.avgEntryPrice) - item.entryPrice) / item.entryPrice;
+              if (diff > 0.01) return false;
+            }
+            return true;
+          });
+
+          if (matched.length > 0) {
+            let sumClosedSize = 0;
+            let sumPnl = 0;
+            let sumWeightedPrice = 0;
+            const candidateFills: any[] = [];
+            for (const m of matched) {
+              const fillQty = Number(m.closedSize > 0 ? m.closedSize : m.qty || 0);
+              const pnl = Number(m.closedPnl || 0);
+              const exitP = Number(m.avgExitPrice || 0);
+              if (fillQty > 0) {
+                sumClosedSize += fillQty;
+                sumPnl += pnl;
+                sumWeightedPrice += exitP * fillQty;
+                candidateFills.push({
+                  orderId: m.orderId,
+                  qty: fillQty,
+                  exitPrice: exitP,
+                  realizedPnl: pnl,
+                  timestamp: m.updatedTime,
+                });
+              }
+            }
+
+            const isSizeMatched =
+              item.posQty <= 0 ||
+              (sumClosedSize > 0 && Math.abs(sumClosedSize - item.posQty) / item.posQty <= 0.01);
+            if (isSizeMatched && sumClosedSize > 0) {
+              const closedAtIso = matched[0]?.updatedTime
+                ? new Date(Number(matched[0].updatedTime)).toISOString()
+                : new Date().toISOString();
+              const upgradedMetadata = {
+                positionId: item.positionId,
+                symbol: item.symbol,
+                side: item.side,
+                evidenceStatus: 'VERIFIED_EXCHANGE_RECORD',
+                realizedPnl: sumPnl,
+                closePrice: sumWeightedPrice / sumClosedSize,
+                closedQty: sumClosedSize,
+                fills: candidateFills,
+                closeReason: 'exchange_closed_pnl',
+                closedAt: closedAtIso,
+              };
+              await this.env.DB.prepare(
+                `INSERT INTO audit_log (id, user_id, action, metadata, created_at)
+                 VALUES (?, ?, 'POSITION_CLOSED', ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   metadata = excluded.metadata,
+                   created_at = excluded.created_at
+                 WHERE (
+                   json_valid(audit_log.metadata) = 0
+                   OR json_extract(audit_log.metadata, '$.evidenceStatus') = 'HISTORICAL_DATA_UNAVAILABLE'
+                 )
+                 AND json_extract(excluded.metadata, '$.evidenceStatus') = 'VERIFIED_EXCHANGE_RECORD'`
+              )
+                .bind(item.auditId, item.userId || userId, JSON.stringify(upgradedMetadata), closedAtIso)
+                .run();
+              console.log(`[PNL_BACKFILL_UPGRADED] Upgraded ${item.auditId} (${item.symbol}) to VERIFIED_EXCHANGE_RECORD (pnl=${sumPnl}).`);
+              continue; // Successfully upgraded; drop from retry queue
+            }
+          }
+        } catch (bfErr) {
+          console.warn(`[PNL_BACKFILL_ERR] Attempt ${nextAttempts} failed for ${item.auditId}:`, bfErr);
+        }
+
+        if (nextAttempts < MAX_BACKFILL_ATTEMPTS) {
+          remaining.push({ ...item, attempts: nextAttempts });
+        }
+      }
+
+      if (remaining.length === 0) {
+        await this.state.storage.delete('pendingPnlBackfills');
+      } else {
+        await this.state.storage.put('pendingPnlBackfills', remaining);
+      }
+    } catch (e) {
+      console.warn('[PNL_BACKFILL_SWEEP_ERR] Error processing pending PnL backfills:', e);
+    }
   }
 
   private async reconcileMissingD1PositionsGroup(
@@ -7978,6 +8602,41 @@ export class TradingBot {
             if (pendingPositionSync?.id) await this.deleteIntent(pendingPositionSync.id);
           } catch (e) {
             console.error('Failed to sync pending WAL position to D1 in alarm:', e);
+          }
+        }
+
+        // Phase 2A (corrected): read-only holding observation runs ONLY after WAL recovery + pending sync succeed.
+        if (this.env.ENABLE_HOLDING_MANAGER === 'true') {
+          try {
+            const adapter = (this as any).exchangeAdapter || null;
+            const { recoverHoldingState } = await import('./infrastructure/position/HoldingRestartRecovery');
+            await recoverHoldingState(this.env, adapter, this.runtimeState.activePositions || []);
+            const { observeHoldingPositions } = await import('./infrastructure/position/HoldingObservationHook');
+            await observeHoldingPositions(this.env, this.runtimeState.activePositions || []);
+
+            // Phase 2B: reconciliation (flag-gated, non-fatal)
+            let bybitPositions: any[] = [];
+            let paginationComplete = false;
+            try {
+              if (adapter && typeof adapter.fetchPositions === 'function') {
+                bybitPositions = await adapter.fetchPositions('linear');
+                paginationComplete = true;
+              }
+            } catch (e) {
+              console.warn('[HoldingRecon] fetchPositions failed (non-fatal):', e);
+              paginationComplete = false;
+            }
+            if (paginationComplete) {
+              const { reconcileHoldingPositions } = await import('./infrastructure/position/PositionReconciliationService');
+              await reconcileHoldingPositions({
+                env: this.env,
+                activePositions: this.runtimeState.activePositions || [],
+                bybitPositions,
+                paginationComplete,
+              });
+            }
+          } catch (e) {
+            console.warn('[PositionHoldingManager] holding pipeline failed (non-fatal):', e);
           }
         }
 
@@ -8966,12 +9625,55 @@ export class TradingBot {
                   const normalizedCommittedStrat = committedStratRaw ? registry.normalizeStrategyId(committedStratRaw) : null;
                   const committedStrat = normalizedCommittedStrat || committedStratRaw;
 
-                  // Map and persist newAnalysis for UI preview:
+                  // Map newAnalysis for UI display (persisted atomically AFTER all inline gates complete so
+                  // no half-evaluated THRESHOLD_MET snapshot is ever served mid-cycle):
                   // Prioritize if current candidate has an active signal, or if this is the primary symbol and not yet mapped
                   let candidateAnalysisSnapshot: any = null;
                   if (displayResult?.hasSignal || (!primarySnapshotMapped && currentSymbol === primarySymbol)) {
-                    const newAnalysis = AnalysisSnapshotMapper.map(displayResult, displayManifest, snapshot, currentState.toString(), true);
+                    const newAnalysis = AnalysisSnapshotMapper.map(
+                      displayResult,
+                      displayManifest,
+                      snapshot,
+                      currentState.toString(),
+                      true,
+                      symbolMarketRegime
+                    );
                     newAnalysis.strategyAnalyses = AnalysisSnapshotMapper.mapStrategyEvaluations(results, registry, Date.now());
+
+                    // BUG-04 Fix: Preserve active per-candle gate rejections on subsequent cycles of the same closed
+                    // candle when isCandidateSuppressed skipped re-evaluating that timeframe (prevents card flicker
+                    // from BLOCKED (REGIME_PROHIBITED) to another timeframe's NO_DIRECTIONAL_SIGNAL or PENDING).
+                    const activeStrategyRejs = this.getGateRejectionsState().strategyRejections;
+                    for (const entry of newAnalysis.strategyAnalyses) {
+                      if (entry.hasSignal) continue;
+                      const normEntryStrat = registry.normalizeStrategyId(entry.strategyId).toLowerCase();
+                      const prefix = `${currentNormSymbol}:${normEntryStrat}:`;
+                      let matchingRej: GateRejectionRecord | null = null;
+                      for (const [rejKey, rejRec] of Object.entries(activeStrategyRejs)) {
+                        if (!rejKey.startsWith(prefix) || !rejRec?.timeframe) continue;
+                        const tfCandleTs = this.resolveClosedCandleTimestamp(snapshot, rejRec.timeframe as Timeframe);
+                        if (tfCandleTs > 0 && rejRec.candleTimestamp === tfCandleTs) {
+                          if (!matchingRej || rejRec.rejectedAt > matchingRej.rejectedAt) {
+                            matchingRej = rejRec;
+                          }
+                        }
+                      }
+                      if (matchingRej) {
+                        entry.qualificationStatus = 'BLOCKED_BY_EXISTING_GATE';
+                        entry.suppressionReason = matchingRej.gate;
+                        entry.timeframe = matchingRej.timeframe || entry.timeframe;
+                        if (matchingRej.signalType) {
+                          entry.signalType = matchingRej.signalType;
+                        }
+                        if (typeof matchingRej.confidenceScore === 'number' && Number.isFinite(matchingRej.confidenceScore) && matchingRej.confidenceScore > 0) {
+                          entry.confidenceScore = matchingRej.confidenceScore;
+                        }
+                        if (matchingRej.detail) {
+                          entry.gateDetail = matchingRej.detail;
+                        }
+                      }
+                    }
+
                     newAnalysis.engineStatus = {
                       ...(newAnalysis.engineStatus || {}),
                       state: this.runtimeState.isActive ? currentState.toString() : 'STOPPED',
@@ -8980,14 +9682,18 @@ export class TradingBot {
                     };
                     newAnalysis.isActive = this.runtimeState.isActive || false;
                     newAnalysis.committedStrategy = normalizedCommittedStrat || null;
-                    await this.state.storage.put('newAnalysis', newAnalysis);
                     if (currentSymbol === primarySymbol) {
                       primarySnapshotMapped = true;
                     }
                     candidateAnalysisSnapshot = newAnalysis;
                   }
 
-                  const recordStrategyStatus = (stratId: string, status: string, suppressionReason?: string) => {
+                  const recordStrategyStatus = (
+                    stratId: string,
+                    status: string,
+                    suppressionReason?: string,
+                    extra?: { timeframe?: string; signalType?: string | null; gateDetail?: string; isExecutable?: boolean }
+                  ) => {
                     if (candidateAnalysisSnapshot?.strategyAnalyses) {
                       const normTarget = registry.normalizeStrategyId(stratId).toLowerCase();
                       const entry = candidateAnalysisSnapshot.strategyAnalyses.find(
@@ -8995,12 +9701,27 @@ export class TradingBot {
                       );
                       if (entry) {
                         entry.qualificationStatus = status;
-                        if (suppressionReason) {
+                        if (suppressionReason !== undefined) {
                           entry.suppressionReason = suppressionReason;
+                        }
+                        if (extra?.timeframe) {
+                          entry.timeframe = extra.timeframe;
+                        }
+                        if (extra?.signalType !== undefined) {
+                          entry.signalType = extra.signalType;
+                        }
+                        if (extra?.gateDetail) {
+                          entry.gateDetail = extra.gateDetail;
+                        }
+                        if (extra?.isExecutable !== undefined) {
+                          entry.isExecutable = extra.isExecutable;
                         }
                       }
                     }
                   };
+
+                  // Tracks coin-wide gate/alert break so remaining actionable strategies never stay at THRESHOLD_MET (BUG-03)
+                  let loopBreakGate: { gate: string; detail?: string } | null = null;
 
                   // Independent Strategy Alert Evaluation:
                   // All 5 strategies (ScalperV2, Momentum, Breakout, MeanReversion, VWAP) evaluate independently.
@@ -9040,7 +9761,8 @@ export class TradingBot {
                       const existingSymbolRej = this.isSymbolRejectedForCandle(currentNormSymbol, effectiveSymbolCandleTs);
                       if (existingSymbolRej) {
                         legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: existingSymbolRej.gate };
-                        recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', existingSymbolRej.gate);
+                        recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', existingSymbolRej.gate, { timeframe: typeof runtimeTargetTf === 'string' ? runtimeTargetTf : undefined, signalType: result.metadata?.signal?.type ?? null, gateDetail: existingSymbolRej.detail });
+                        loopBreakGate = { gate: existingSymbolRej.gate, detail: existingSymbolRej.detail };
                         break;
                       }
 
@@ -9053,7 +9775,7 @@ export class TradingBot {
                         );
                         if (existingStratRej) {
                           legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: existingStratRej.gate };
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', existingStratRej.gate);
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', existingStratRej.gate, { timeframe: runtimeTargetTf, signalType: result.metadata?.signal?.type ?? null, gateDetail: existingStratRej.detail });
                           continue;
                         }
                       }
@@ -9137,7 +9859,9 @@ export class TradingBot {
                         );
                         if (existingActiveAlert) {
                           legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'SAME_TIMEFRAME_ACTIVE_ALERT' };
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'SAME_TIMEFRAME_ACTIVE_ALERT');
+                          const activeAlertDetail = `An active alert (${existingActiveAlert.strategy?.replace(/_NEW$/i, '') || 'strategy'}) is already open for ${currentSymbol}.`;
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'SAME_TIMEFRAME_ACTIVE_ALERT', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: activeAlertDetail });
+                          loopBreakGate = { gate: 'SAME_TIMEFRAME_ACTIVE_ALERT', detail: activeAlertDetail };
                           console.log(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId} @ ${targetTimeframe}): Existing active alert (${existingActiveAlert.id}, strategy: ${existingActiveAlert.strategy}) already exists.`);
                           this.telemetrySink.emit({
                             userId,
@@ -9196,7 +9920,9 @@ export class TradingBot {
                         }
                         if (hasActiveIntent) {
                           legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'IN_FLIGHT_INTENT' };
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'IN_FLIGHT_INTENT');
+                          const intentDetail = `An order is currently executing or reconciling for ${currentSymbol}.`;
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'IN_FLIGHT_INTENT', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: intentDetail });
+                          loopBreakGate = { gate: 'IN_FLIGHT_INTENT', detail: intentDetail };
                           this.telemetrySink.emit({
                             userId,
                             category: 'SAFETY',
@@ -9219,7 +9945,9 @@ export class TradingBot {
                         const existingPos = activePositions.find((p: any) => this.normalizeSymbol(p.symbol) === currentNorm);
                         if (existingPos) {
                           legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'ACTIVE_POSITION' };
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'ACTIVE_POSITION');
+                          const posDetail = `An open ${existingPos.side || ''} position already exists for ${currentSymbol}.`.replace(/\s+/g, ' ');
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'ACTIVE_POSITION', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: posDetail });
+                          loopBreakGate = { gate: 'ACTIVE_POSITION', detail: posDetail };
                           console.log(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId}): Active position already exists (id: ${existingPos.id}, side: ${existingPos.side}).`);
                           this.telemetrySink.emit({
                             userId,
@@ -9252,13 +9980,16 @@ export class TradingBot {
                         const riskClass = sig.riskAssessment?.riskClassification;
                         if (riskClass === 'EXTREME') {
                           legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'RISK_GATE_REJECTED' };
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'RISK_GATE_REJECTED');
+                          const riskDetail = `Market risk classification is EXTREME for ${currentSymbol}.`;
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'RISK_GATE_REJECTED', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: riskDetail });
                           await this.recordStrategyGateRejection(
                             currentNorm,
                             result.strategyId,
                             targetTimeframe,
                             candidateCandleTs,
-                            'RISK_GATE_REJECTED'
+                            'RISK_GATE_REJECTED',
+                            Date.now(),
+                            { confidenceScore: Math.round(result.confidenceScore || 0), signalType: sig.type, detail: riskDetail }
                           );
                           console.warn(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId}): Risk classification is EXTREME.`);
                           this.telemetrySink.emit({
@@ -9294,7 +10025,8 @@ export class TradingBot {
                         if (size <= 0) {
                           alertIsExecutable = false;
                           alertIneligibilityReason = 'INSUFFICIENT_BUDGET';
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INSUFFICIENT_BUDGET');
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INSUFFICIENT_BUDGET', { timeframe: targetTimeframe, signalType: sig.type, isExecutable: false });
+                          loopBreakGate = { gate: 'INSUFFICIENT_BUDGET' };
                           await this.recordSymbolGateRejection(currentNorm, effectiveSymbolCandleTs, 'INSUFFICIENT_BUDGET');
                           console.warn(`[trading-bot] Trade opportunity detected for ${currentSymbol} (${result.strategyId}) with non-positive budget ($${size}). Skipping alert publication.`);
                           break;
@@ -9339,14 +10071,17 @@ export class TradingBot {
                         );
 
                         if (!arbitration.passed) {
-                          legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: arbitration.gate };
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', arbitration.gate || 'ARBITRATION_FAILED');
+                          const arbGate = arbitration.gate || 'ARBITRATION_FAILED';
+                          legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: arbGate };
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', arbGate, { timeframe: targetTimeframe, signalType: sig.type, gateDetail: arbitration.reasoning });
                           await this.recordStrategyGateRejection(
                             currentNorm,
                             result.strategyId,
                             targetTimeframe,
                             candidateCandleTs,
-                            arbitration.gate || 'ARBITRATION_FAILED'
+                            arbGate,
+                            Date.now(),
+                            { confidenceScore: Math.round(result.confidenceScore || 0), signalType: sig.type, detail: arbitration.reasoning }
                           );
                           console.warn(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId}): ${arbitration.reasoning}`);
                           this.telemetrySink.emit({
@@ -9385,7 +10120,8 @@ export class TradingBot {
                         if ((!isBuySignal && !isSellSignal) || !Number.isFinite(alertSignalPrice) || alertSignalPrice <= 0) {
                           alertIsExecutable = false;
                           alertIneligibilityReason = 'INVALID_SIGNAL_PARAMETERS';
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INVALID_SIGNAL_PARAMETERS');
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INVALID_SIGNAL_PARAMETERS', { timeframe: targetTimeframe, signalType: sig.type });
+                          loopBreakGate = { gate: 'INVALID_SIGNAL_PARAMETERS' };
                           await this.recordStrategyGateRejection(
                             currentNorm,
                             result.strategyId,
@@ -9469,7 +10205,8 @@ export class TradingBot {
                         ) {
                           alertIsExecutable = false;
                           alertIneligibilityReason = 'MISSING_STRATEGY_RISK_DISTANCES';
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'MISSING_STRATEGY_RISK_DISTANCES');
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'MISSING_STRATEGY_RISK_DISTANCES', { timeframe: targetTimeframe, signalType: sig.type });
+                          loopBreakGate = { gate: 'MISSING_STRATEGY_RISK_DISTANCES' };
                           await this.recordStrategyGateRejection(
                             currentNorm,
                             result.strategyId,
@@ -9508,20 +10245,21 @@ export class TradingBot {
 
                         let eligibilityResult: any = null;
                         let freshTickerPrice: number | null = null;
+                        let freshTickerBid: number | null = null;
+                        let freshTickerAsk: number | null = null;
                         let normalized: NormalizedPrices | null = null;
                         let approvedAlertEntryPrice: number | null = null;
 
                         // Fetch latest uncached Bybit ticker before Entry/SL/TP anchoring and post-signal recheck
                         try {
                           const freshTicker = await adapter.fetchTicker(currentSymbol);
-                          const rawPrice = (typeof (freshTicker as any)?.last?.toNumber === 'function')
-                            ? (freshTicker as any).last.toNumber()
-                            : (typeof (freshTicker as any)?.last === 'number'
-                              ? (freshTicker as any).last
-                              : Number((freshTicker as any)?.last));
-                          if (rawPrice !== null && Number.isFinite(rawPrice) && rawPrice > 0) {
-                            freshTickerPrice = rawPrice;
-                          }
+                          const parseTickerNum = (v: any): number | null => {
+                            const n = typeof v?.toNumber === 'function' ? v.toNumber() : (typeof v === 'number' ? v : Number(v));
+                            return Number.isFinite(n) && n > 0 ? n : null;
+                          };
+                          freshTickerPrice = parseTickerNum((freshTicker as any)?.last);
+                          freshTickerBid = parseTickerNum((freshTicker as any)?.bid);
+                          freshTickerAsk = parseTickerNum((freshTicker as any)?.ask);
                         } catch (tickerErr: any) {
                           console.warn(`[trading-bot] Failed to fetch fresh Bybit ticker for ${currentSymbol}:`, tickerErr?.message || tickerErr);
                         }
@@ -9533,7 +10271,8 @@ export class TradingBot {
                           } else {
                             alertIsExecutable = false;
                             alertIneligibilityReason = 'TICKER_UNAVAILABLE';
-                            recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'TICKER_UNAVAILABLE');
+                            recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'TICKER_UNAVAILABLE', { timeframe: targetTimeframe, signalType: sig.type });
+                            loopBreakGate = { gate: 'TICKER_UNAVAILABLE' };
                             await this.recordSymbolGateRejection(currentNorm, effectiveSymbolCandleTs, 'TICKER_UNAVAILABLE');
                             this.telemetrySink.emit({
                               userId,
@@ -9560,12 +10299,118 @@ export class TradingBot {
                           ? alertTargetPrice
                           : freshTickerPrice;
                         approvedAlertEntryPrice = resolvedEntryPrice;
+
+                        // Live Liquidity / Bid-Ask Spread Guard (0 extra exchange API calls — reuses freshTicker):
+                        // Reject MARKET alerts when live top-of-book spread exceeds 0.30% (30 bps).
+                        if (
+                          !isLimitAlert &&
+                          freshTickerBid !== null &&
+                          freshTickerAsk !== null &&
+                          freshTickerAsk >= freshTickerBid &&
+                          resolvedEntryPrice > 0
+                        ) {
+                          const liveSpreadPct = ((freshTickerAsk - freshTickerBid) / resolvedEntryPrice) * 100;
+                          if (Number.isFinite(liveSpreadPct) && liveSpreadPct > 0.30) {
+                            legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'EXCESSIVE_SPREAD' };
+                            const spreadDetail = `Live bid-ask spread (${liveSpreadPct.toFixed(2)}%) exceeds 0.30% safety limit.`;
+                            recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'EXCESSIVE_SPREAD', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: spreadDetail });
+                            loopBreakGate = { gate: 'EXCESSIVE_SPREAD', detail: spreadDetail };
+                            await this.recordSymbolGateRejection(currentNorm, effectiveSymbolCandleTs, 'EXCESSIVE_SPREAD');
+                            this.telemetrySink.emit({
+                              userId,
+                              category: 'SAFETY',
+                              component: 'TradingBot',
+                              eventName: 'FINAL_DISPATCH_GATE',
+                              severity: 'WARN',
+                              cycleId,
+                              symbol: currentSymbol,
+                              strategyId: alertStrategyKey,
+                              payload: {
+                                passed: false,
+                                gate: 'EXCESSIVE_SPREAD',
+                                spreadPct: Number(liveSpreadPct.toFixed(4)),
+                                maxAllowedSpreadPct: 0.30,
+                                bid: freshTickerBid,
+                                ask: freshTickerAsk,
+                              }
+                            });
+                            console.warn(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId}): Live bid-ask spread ${liveSpreadPct.toFixed(3)}% exceeds 0.30% limit.`);
+                            break;
+                          }
+                        }
+
+                        // In PERCENTAGE mode, compute exact percentage distances directly off resolvedEntryPrice
+                        // so SL/TP remain exact to the tick even if live price moved slightly after candle close.
+                        const activeRiskParams = this.runtimeState.strategyConfig?.riskParameters;
+                        const usePercentageAnchor =
+                          activeRiskParams?.riskMode === 'PERCENTAGE' &&
+                          typeof activeRiskParams.stopLossPercent === 'number' &&
+                          Number.isFinite(activeRiskParams.stopLossPercent) &&
+                          activeRiskParams.stopLossPercent > 0 &&
+                          typeof activeRiskParams.takeProfitPercent === 'number' &&
+                          Number.isFinite(activeRiskParams.takeProfitPercent) &&
+                          activeRiskParams.takeProfitPercent > 0;
+
+                        const anchoredSlDistance = usePercentageAnchor
+                          ? resolvedEntryPrice * (activeRiskParams.stopLossPercent / 100)
+                          : effectiveSlDistance;
+                        const anchoredTpDistance = usePercentageAnchor
+                          ? resolvedEntryPrice * (activeRiskParams.takeProfitPercent / 100)
+                          : effectiveTpDistance;
+
+                        // Percentage-Mode SL-vs-ATR Noise Guard (0 extra exchange API calls — reuses canonical entry-TF ATR):
+                        // Reject fixed-percentage stops that are tighter than 1.0x single-candle entry-timeframe ATR noise.
+                        if (usePercentageAnchor) {
+                          const entryTfIndicators = (result.metadata as any)?.indicatorSnapshot?.timeframes?.[targetTimeframe];
+                          const atrPeriod = (result.metadata as any)?.strategyConfig?.conditionConfig?.atrPeriod ?? 14;
+                          const atrSeries = entryTfIndicators?.atr?.[atrPeriod];
+                          const entryTfAtr = Array.isArray(atrSeries) && atrSeries.length > 0
+                            ? Number(atrSeries[atrSeries.length - 1])
+                            : NaN;
+                          if (Number.isFinite(entryTfAtr) && entryTfAtr > 0 && anchoredSlDistance < entryTfAtr) {
+                            const slToAtrRatio = anchoredSlDistance / entryTfAtr;
+                            const entryAtrPct = (entryTfAtr / resolvedEntryPrice) * 100;
+                            const slNoiseDetail = `Configured ${activeRiskParams.stopLossPercent}% SL is tighter than 1.0x ${targetTimeframe} ATR noise (${entryAtrPct.toFixed(2)}%).`;
+                            legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'SL_TIGHTER_THAN_ATR_NOISE' };
+                            recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'SL_TIGHTER_THAN_ATR_NOISE', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: slNoiseDetail });
+                            await this.recordStrategyGateRejection(
+                              currentNorm,
+                              result.strategyId,
+                              targetTimeframe,
+                              candidateCandleTs,
+                              'SL_TIGHTER_THAN_ATR_NOISE',
+                              Date.now(),
+                              { confidenceScore: Math.round(result.confidenceScore || 0), signalType: sig.type, detail: slNoiseDetail }
+                            );
+                            this.telemetrySink.emit({
+                              userId,
+                              category: 'SAFETY',
+                              component: 'TradingBot',
+                              eventName: 'FINAL_DISPATCH_GATE',
+                              severity: 'WARN',
+                              cycleId,
+                              symbol: currentSymbol,
+                              strategyId: alertStrategyKey,
+                              payload: {
+                                passed: false,
+                                gate: 'SL_TIGHTER_THAN_ATR_NOISE',
+                                timeframe: targetTimeframe,
+                                stopLossPercent: activeRiskParams.stopLossPercent,
+                                entryAtrPct: Number(entryAtrPct.toFixed(4)),
+                                slToAtrRatio: Number(slToAtrRatio.toFixed(3)),
+                              }
+                            });
+                            console.warn(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId} @ ${targetTimeframe}): Configured ${activeRiskParams.stopLossPercent}% SL is tighter than 1.0x entry ATR (${entryAtrPct.toFixed(2)}%, ratio=${slToAtrRatio.toFixed(2)}x).`);
+                            continue;
+                          }
+                        }
+
                         const theoreticalSL = isBuySignal
-                          ? (resolvedEntryPrice - effectiveSlDistance)
-                          : (resolvedEntryPrice + effectiveSlDistance);
+                          ? (resolvedEntryPrice - anchoredSlDistance)
+                          : (resolvedEntryPrice + anchoredSlDistance);
                         const theoreticalTP = isBuySignal
-                          ? (resolvedEntryPrice + effectiveTpDistance)
-                          : (resolvedEntryPrice - effectiveTpDistance);
+                          ? (resolvedEntryPrice + anchoredTpDistance)
+                          : (resolvedEntryPrice - anchoredTpDistance);
 
                         // Normalize Entry, SL and TP for both executable and signal-only alerts
                         normalized = PriceNormalizer.normalizeTradePrices({
@@ -9592,7 +10437,8 @@ export class TradingBot {
                         if (!isValidRiskBoundaries || !normalized) {
                           alertIsExecutable = false;
                           alertIneligibilityReason = 'INVALID_RISK_BOUNDARIES_AT_CURRENT_PRICE';
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INVALID_RISK_BOUNDARIES_AT_CURRENT_PRICE');
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INVALID_RISK_BOUNDARIES_AT_CURRENT_PRICE', { timeframe: targetTimeframe, signalType: sig.type });
+                          loopBreakGate = { gate: 'INVALID_RISK_BOUNDARIES_AT_CURRENT_PRICE' };
                           await this.recordStrategyGateRejection(
                             currentNorm,
                             result.strategyId,
@@ -9621,40 +10467,129 @@ export class TradingBot {
                           break;
                         }
 
-                        if (alertIsExecutable) {
-                          eligibilityResult = ExecutionEligibilityGate.evaluate({
-                            tradeAmountUsdt: size,
-                            currentPrice: resolvedEntryPrice,
-                            qtyStep: validStepSize,
-                            minOrderQty: validMinOrderQty,
-                            minNotional: resolvedMinNotional,
-                            maxOrderQty: applicableAlertMaxOrderQty,
-                          });
+                        let wasReducedByRiskSizing = false;
+                        const configuredMaxRiskUsdt =
+                          typeof activeRiskParams?.maxRiskPerTradeUsdt === 'number' &&
+                          Number.isFinite(activeRiskParams.maxRiskPerTradeUsdt) &&
+                          activeRiskParams.maxRiskPerTradeUsdt > 0
+                            ? activeRiskParams.maxRiskPerTradeUsdt
+                            : undefined;
+                        let resolvedEstimatedFeeRate: number | undefined = undefined;
+                        let resolvedEstimatedSlippageRate: number | undefined = undefined;
 
-                          if (!eligibilityResult.isExecutable) {
-                            alertIsExecutable = false;
-                            alertIneligibilityReason = 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE';
-                            this.telemetrySink.emit({
-                              userId,
-                              category: 'SAFETY',
-                              component: 'TradingBot',
-                              eventName: 'FINAL_DISPATCH_GATE',
-                              severity: 'WARN',
-                              symbol: currentSymbol,
-                              strategyId: alertStrategyKey,
-                              payload: {
-                                passed: false,
-                                gate: 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE',
-                                budget: size,
-                                currentPrice: approvedAlertEntryPrice,
-                                qtyStep: validStepSize,
-                                rejectionReason: eligibilityResult.rejectionReason,
-                              }
+                        if (alertIsExecutable) {
+                          if (configuredMaxRiskUsdt !== undefined) {
+                            const matchedMarketCategory =
+                              typeof (matchedMarket as any)?.category === 'string' && (matchedMarket as any).category
+                                ? (matchedMarket as any).category
+                                : 'linear';
+                            resolvedEstimatedFeeRate = await this.resolveEstimatedRoundTripFeeRate(
+                              adapter,
+                              currentSymbol,
+                              matchedMarketCategory,
+                              activeRiskParams?.estimatedFallbackRoundTripFeeRate
+                            );
+                            resolvedEstimatedSlippageRate =
+                              typeof activeRiskParams?.estimatedSlippageBufferRate === 'number' &&
+                              Number.isFinite(activeRiskParams.estimatedSlippageBufferRate)
+                                ? activeRiskParams.estimatedSlippageBufferRate
+                                : RISK_LIMITS.DEFAULT_ESTIMATED_SLIPPAGE_BUFFER_RATE;
+                            const resolvedLeverage =
+                              typeof (strategyConfig as any)?.leverage === 'number' &&
+                              Number.isFinite((strategyConfig as any).leverage) &&
+                              (strategyConfig as any).leverage > 1
+                                ? (strategyConfig as any).leverage
+                                : undefined;
+
+                            const riskSizingResult = OrderSizing.calculateRiskCappedNotional({
+                              entryPrice: resolvedEntryPrice,
+                              stopLossPrice: normalized.stopLoss,
+                              maxRiskPerTradeUsdt: configuredMaxRiskUsdt,
+                              configuredBudgetUsdt: size,
+                              maxExposureUsdt: Math.max(0, maxExposure - currentExposure),
+                              estimatedRoundTripFeeRate: resolvedEstimatedFeeRate,
+                              estimatedSlippageBufferRate: resolvedEstimatedSlippageRate,
+                              leverage: resolvedLeverage,
+                              qtyStep: validStepSize,
+                              minOrderQty: validMinOrderQty,
+                              minNotional: resolvedMinNotional,
+                              maxOrderQty: applicableAlertMaxOrderQty,
                             });
-                            console.warn(`[SAFETY_GATE: LEVEL_1] Trade opportunity for ${currentSymbol} (${result.strategyId}) is execution-ineligible (BUDGET_INSUFFICIENT_AT_CURRENT_PRICE: ${eligibilityResult.rejectionReason}). Skipping alert creation.`);
-                            recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE');
-                            await this.recordSymbolGateRejection(currentNorm, effectiveSymbolCandleTs, 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE');
-                            break;
+
+                            if (!riskSizingResult.isEligible || !riskSizingResult.eligibility) {
+                              const riskRejectCode = riskSizingResult.rejectionCode || 'RISK_SIZING_REJECTED';
+                              alertIsExecutable = false;
+                              alertIneligibilityReason = riskRejectCode;
+                              this.telemetrySink.emit({
+                                userId,
+                                category: 'SAFETY',
+                                component: 'TradingBot',
+                                eventName: 'RISK_SIZING_REJECTED',
+                                severity: 'WARN',
+                                cycleId,
+                                symbol: currentSymbol,
+                                strategyId: alertStrategyKey,
+                                payload: {
+                                  passed: false,
+                                  gate: riskRejectCode,
+                                  maxRiskPerTradeUsdt: configuredMaxRiskUsdt,
+                                  configuredBudgetUsdt: size,
+                                  riskCappedNotional: riskSizingResult.riskCappedNotional,
+                                  estimatedRoundTripFeeRate: resolvedEstimatedFeeRate,
+                                  estimatedSlippageBufferRate: resolvedEstimatedSlippageRate,
+                                  currentPrice: approvedAlertEntryPrice,
+                                  stopLoss: normalized.stopLoss,
+                                  qtyStep: validStepSize,
+                                  minOrderQty: validMinOrderQty,
+                                  minNotional: resolvedMinNotional,
+                                  rejectionReason: riskSizingResult.rejectionReason,
+                                }
+                              });
+                              console.warn(`[SAFETY_GATE: LEVEL_1] Trade opportunity for ${currentSymbol} (${result.strategyId}) rejected by opt-in risk sizing (${riskRejectCode}: ${riskSizingResult.rejectionReason}). Skipping alert creation.`);
+                              recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', riskRejectCode, { timeframe: targetTimeframe, signalType: sig.type, gateDetail: riskSizingResult.rejectionReason, isExecutable: false });
+                              loopBreakGate = { gate: riskRejectCode, detail: riskSizingResult.rejectionReason };
+                              await this.recordSymbolGateRejection(currentNorm, effectiveSymbolCandleTs, riskRejectCode);
+                              break;
+                            }
+
+                            eligibilityResult = riskSizingResult.eligibility;
+                            wasReducedByRiskSizing = riskSizingResult.wasReducedByRiskSizing;
+                          } else {
+                            eligibilityResult = ExecutionEligibilityGate.evaluate({
+                              tradeAmountUsdt: size,
+                              currentPrice: resolvedEntryPrice,
+                              qtyStep: validStepSize,
+                              minOrderQty: validMinOrderQty,
+                              minNotional: resolvedMinNotional,
+                              maxOrderQty: applicableAlertMaxOrderQty,
+                            });
+
+                            if (!eligibilityResult.isExecutable) {
+                              alertIsExecutable = false;
+                              alertIneligibilityReason = 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE';
+                              this.telemetrySink.emit({
+                                userId,
+                                category: 'SAFETY',
+                                component: 'TradingBot',
+                                eventName: 'FINAL_DISPATCH_GATE',
+                                severity: 'WARN',
+                                symbol: currentSymbol,
+                                strategyId: alertStrategyKey,
+                                payload: {
+                                  passed: false,
+                                  gate: 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE',
+                                  budget: size,
+                                  currentPrice: approvedAlertEntryPrice,
+                                  qtyStep: validStepSize,
+                                  rejectionReason: eligibilityResult.rejectionReason,
+                                }
+                              });
+                              console.warn(`[SAFETY_GATE: LEVEL_1] Trade opportunity for ${currentSymbol} (${result.strategyId}) is execution-ineligible (BUDGET_INSUFFICIENT_AT_CURRENT_PRICE: ${eligibilityResult.rejectionReason}). Skipping alert creation.`);
+                              recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: eligibilityResult.rejectionReason, isExecutable: false });
+                              loopBreakGate = { gate: 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE', detail: eligibilityResult.rejectionReason };
+                              await this.recordSymbolGateRejection(currentNorm, effectiveSymbolCandleTs, 'BUDGET_INSUFFICIENT_AT_CURRENT_PRICE');
+                              break;
+                            }
                           }
                         }
 
@@ -9708,13 +10643,16 @@ export class TradingBot {
                             await this.state.storage.put('isExecutingTrade', false);
                           } else {
                             console.warn(`[SAFETY GATE] Discarding alert for ${currentSymbol}: trade execution is currently in progress.`);
-                            recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'TRADE_EXECUTION_IN_PROGRESS');
+                            recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'TRADE_EXECUTION_IN_PROGRESS', { timeframe: targetTimeframe, signalType: sig.type });
+                            loopBreakGate = { gate: 'TRADE_EXECUTION_IN_PROGRESS' };
                             break;
                           }
                         }
                         if (this.unprotectedExposureLock) {
                           console.warn(`[SAFETY GATE] Discarding alert for ${currentSymbol}: active unprotected exposure lock on ${this.unprotectedExposureLock.symbol}.`);
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'ACTIVE_EXPOSURE_LOCK');
+                          const lockDetail = `Trading paused by safety lock on ${this.unprotectedExposureLock.symbol}.`;
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'ACTIVE_EXPOSURE_LOCK', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: lockDetail });
+                          loopBreakGate = { gate: 'ACTIVE_EXPOSURE_LOCK', detail: lockDetail };
                           this.telemetrySink.emit({
                             userId,
                             category: 'SAFETY',
@@ -9748,7 +10686,8 @@ export class TradingBot {
 
                         if (prePersistActivePosition || prePersistActiveIntent || prePersistActiveAlert) {
                           console.warn(`[SAFETY GATE] Discarding alert for ${currentSymbol}: conflicting position, in-flight intent, or active alert detected immediately prior to persistence.`);
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'CONFLICTING_ACTIVE_ENTITY');
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'CONFLICTING_ACTIVE_ENTITY', { timeframe: targetTimeframe, signalType: sig.type });
+                          loopBreakGate = { gate: 'CONFLICTING_ACTIVE_ENTITY' };
                           this.telemetrySink.emit({
                             userId,
                             category: 'SAFETY',
@@ -9769,13 +10708,25 @@ export class TradingBot {
                           break;
                         }
 
-                        const effectiveAlertPositionSize = (alertIsExecutable && eligibilityResult?.wasClampedToMax)
-                          ? eligibilityResult.postRoundingNotional
-                          : (alertIsExecutable ? size : undefined);
+                        const effectiveAlertPositionSize =
+                          alertIsExecutable && (eligibilityResult?.wasClampedToMax || wasReducedByRiskSizing)
+                            ? eligibilityResult.postRoundingNotional
+                            : (alertIsExecutable ? size : undefined);
 
                         const effectiveAlertEstimatedPnl = (alertIsExecutable && normalized && approvedAlertEntryPrice)
                           ? Math.abs(normalized.takeProfit - approvedAlertEntryPrice) * (eligibilityResult?.quantizedQty ?? (approvedAlertEntryPrice > 0 ? size / approvedAlertEntryPrice : 0))
                           : undefined;
+
+                        const alertIntendedSlDist = normalized && approvedAlertEntryPrice
+                          ? Math.abs(approvedAlertEntryPrice - normalized.stopLoss)
+                          : 0;
+                        const alertIntendedTpDist = normalized && approvedAlertEntryPrice
+                          ? Math.abs(normalized.takeProfit - approvedAlertEntryPrice)
+                          : 0;
+                        const alertIntendedRiskReward =
+                          alertIntendedSlDist > 0 && alertIntendedTpDist > 0
+                            ? Number((alertIntendedTpDist / alertIntendedSlDist).toFixed(4))
+                            : undefined;
 
                         if (
                           !normalized ||
@@ -9788,7 +10739,8 @@ export class TradingBot {
                           approvedAlertEntryPrice <= 0
                         ) {
                           console.warn(`[SAFETY GATE] Discarding alert for ${currentSymbol}: missing or invalid normalized Entry/SL/TP.`);
-                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INVALID_RISK_BOUNDARIES_AT_CURRENT_PRICE');
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'INVALID_RISK_BOUNDARIES_AT_CURRENT_PRICE', { timeframe: targetTimeframe, signalType: sig.type });
+                          loopBreakGate = { gate: 'INVALID_RISK_BOUNDARIES_AT_CURRENT_PRICE' };
                           this.telemetrySink.emit({
                             userId,
                             category: 'SAFETY',
@@ -9803,7 +10755,13 @@ export class TradingBot {
                           break;
                         }
 
-                        recordStrategyStatus(result.strategyId, 'TRADE_QUALIFIED');
+                        const nonExecutableSuppression = !alertIsExecutable ? alertIneligibilityReason : undefined;
+                        recordStrategyStatus(
+                          result.strategyId,
+                          nonExecutableSuppression ? 'BLOCKED_BY_EXISTING_GATE' : 'TRADE_QUALIFIED',
+                          nonExecutableSuppression,
+                          { timeframe: targetTimeframe, signalType: sig.type, isExecutable: alertIsExecutable }
+                        );
                         emitStageSpan(
                           {
                             stage: 6,
@@ -9856,6 +10814,11 @@ export class TradingBot {
                           dispatchState: 'UNSENT',
                           dispatchAttemptCount: 0,
                           candleTimestamp: typeof candidateCandleTs === 'number' ? candidateCandleTs : undefined,
+                          maxRiskPerTradeUsdt: configuredMaxRiskUsdt,
+                          estimatedRoundTripFeeRate: resolvedEstimatedFeeRate,
+                          estimatedSlippageBufferRate: resolvedEstimatedSlippageRate,
+                          intendedRiskReward: alertIntendedRiskReward,
+                          wasReducedByRiskSizing: wasReducedByRiskSizing || undefined,
                         };
                         alerts.push(alert);
                         legacySignalForCandidate = alert;
@@ -9894,7 +10857,12 @@ export class TradingBot {
                           await this.state.storage.put(`executionAuth:${alert.id}`, execGrant);
                         }
                         await this.pruneOrphanedExecutionAuthorizations(prunedAlertsOnCreate);
-                        recordStrategyStatus(result.strategyId, 'TRADE_ALERT_CREATED');
+                        recordStrategyStatus(
+                          result.strategyId,
+                          nonExecutableSuppression ? 'BLOCKED_BY_EXISTING_GATE' : 'TRADE_ALERT_CREATED',
+                          nonExecutableSuppression,
+                          { timeframe: targetTimeframe, signalType: sig.type, isExecutable: alertIsExecutable }
+                        );
 
                         this.telemetrySink.emit({
                           userId,
@@ -9932,14 +10900,44 @@ export class TradingBot {
                             targetTimeframe,
                             runtimeThreshold
                           );
-                          recordStrategyStatus(result.strategyId, dispatchRes && (dispatchRes as any).success ? 'FCM_DISPATCHED' : 'FCM_FAILED');
+                          recordStrategyStatus(
+                            result.strategyId,
+                            nonExecutableSuppression
+                              ? 'BLOCKED_BY_EXISTING_GATE'
+                              : (dispatchRes && (dispatchRes as any).success ? 'FCM_DISPATCHED' : 'FCM_FAILED'),
+                            nonExecutableSuppression,
+                            { timeframe: targetTimeframe, signalType: sig.type, isExecutable: alertIsExecutable }
+                          );
                         } catch (notifErr) {
-                          recordStrategyStatus(result.strategyId, 'FCM_FAILED');
+                          recordStrategyStatus(
+                            result.strategyId,
+                            nonExecutableSuppression ? 'BLOCKED_BY_EXISTING_GATE' : 'FCM_FAILED',
+                            nonExecutableSuppression,
+                            { timeframe: targetTimeframe, signalType: sig.type, isExecutable: alertIsExecutable }
+                          );
                           console.error('Failed to dispatch FCM trade notification:', notifErr);
                         }
 
                         // Stage 1: Successful strategy alert creation -> stop evaluating further strategies for this ticker
+                        loopBreakGate = {
+                          gate: 'HIGHER_PRIORITY_ALERT_CREATED',
+                          detail: `Alert already created by ${result.strategyId} for ${currentSymbol}.`
+                        };
                         break;
+                    }
+                  }
+
+                  // BUG-03 Invariant Guarantee: No strategy may remain stuck in THRESHOLD_MET (EVALUATING)
+                  // after an active cycle finishes — propagate the coin-wide break gate to skipped strategies.
+                  if (candidateAnalysisSnapshot?.strategyAnalyses) {
+                    for (const entry of candidateAnalysisSnapshot.strategyAnalyses) {
+                      if (entry.qualificationStatus === 'THRESHOLD_MET') {
+                        entry.qualificationStatus = 'BLOCKED_BY_EXISTING_GATE';
+                        entry.suppressionReason = loopBreakGate?.gate || 'HIGHER_PRIORITY_ALERT_CREATED';
+                        if (loopBreakGate?.detail) {
+                          entry.gateDetail = loopBreakGate.detail;
+                        }
+                      }
                     }
                   }
 
@@ -10232,7 +11230,9 @@ export class TradingBot {
       }
 
       const results = Array.from(mergedById.values());
-      if (results.length === 0) return;
+      const pendingBackfills = (await this.state.storage.get<any[]>('pendingPnlBackfills').catch(() => null)) || [];
+      const hasPendingBackfills = Array.isArray(pendingBackfills) && pendingBackfills.length > 0;
+      if (results.length === 0 && !hasPendingBackfills) return;
 
       const userKeys = preloadedUserKeys !== undefined
         ? preloadedUserKeys
@@ -10247,6 +11247,11 @@ export class TradingBot {
         password: userKeys.password,
         region: resolveCanonicalRoutingRegion(userKeys.region),
       });
+
+      if (hasPendingBackfills) {
+        await this.processPendingPnlBackfills(adapter, userId);
+      }
+      if (results.length === 0) return;
 
       const nonMockPositions = results.filter((p: any) => p.exchange !== 'mock' || p.environment !== 'demo');
       const mockPositions = results.filter((p: any) => p.exchange === 'mock' && p.environment === 'demo');

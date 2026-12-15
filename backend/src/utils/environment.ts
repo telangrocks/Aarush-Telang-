@@ -1,23 +1,20 @@
 // backend/src/utils/environment.ts
 import { UnifiedError } from "../exchanges/models/UnifiedError";
 
-export type CanonicalEnvironment = "mainnet" | "demo" | "testnet";
+export type CanonicalEnvironment = "demo" | "realnet";
 
 /**
- * Normalizes an untrusted environment string into a canonical value ("mainnet" | "demo" | "testnet").
+ * Normalizes an untrusted environment string into a canonical value ("demo" | "realnet").
  * Returns null if the value is unrecognized, empty, null, or undefined.
  */
 export function normalizeEnvironment(value: unknown): CanonicalEnvironment | null {
   if (typeof value === "string") {
     const lower = value.toLowerCase().trim();
-    if (lower === "mainnet" || lower === "real" || lower === "live" || lower === "production") {
-      return "mainnet";
-    }
     if (lower === "demo") {
       return "demo";
     }
-    if (lower === "testnet" || lower === "testing" || lower === "sandbox") {
-      return "testnet";
+    if (lower === "realnet") {
+      return "realnet";
     }
   }
   return null;
@@ -31,7 +28,7 @@ export function resolveCanonicalEnvironment(value: unknown): CanonicalEnvironmen
   const normalized = normalizeEnvironment(value);
   if (!normalized) {
     throw new UnifiedError(
-      `Invalid or missing exchange environment: '${String(value ?? "")}'. Supported environments: demo, mainnet, testnet.`,
+      `Invalid or missing exchange environment: '${String(value ?? "")}'. Supported environments: demo, realnet.`,
       "INVALID_ENVIRONMENT",
       undefined,
       undefined,
@@ -45,7 +42,7 @@ export function resolveCanonicalEnvironment(value: unknown): CanonicalEnvironmen
  * Supported environments per exchange registry.
  */
 const SUPPORTED_ENVIRONMENTS: Record<string, CanonicalEnvironment[]> = {
-  bybit: ["demo", "mainnet", "testnet"],
+  bybit: ["demo", "realnet"],
 };
 
 /**
@@ -65,7 +62,7 @@ export function isEnvironmentSupported(exchangeName: string, environment: Canoni
  */
 export function getSupportedEnvironmentsList(exchangeName: string): string {
   const exchangeKey = (exchangeName || "").toLowerCase().trim();
-  const supported = SUPPORTED_ENVIRONMENTS[exchangeKey] || ["demo", "mainnet"];
+  const supported = SUPPORTED_ENVIRONMENTS[exchangeKey] || ["demo", "realnet"];
   return supported.join(", ");
 }
 

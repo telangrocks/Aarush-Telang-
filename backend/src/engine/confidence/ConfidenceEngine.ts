@@ -70,24 +70,30 @@ export class ConfidenceEngine {
       explanation.push('Short trend is Bullish or Sideways.');
     }
 
-    // Long Momentum Scoring (Identical to existing momentum scoring)
+    // Long Momentum Scoring (Penalize buying into RSI overbought exhaustion)
     let longMomentumScore = 0;
-    if (conditions.momentum.macdDirection === 'BULLISH' && (conditions.momentum.rsiState === 'NEUTRAL' || conditions.momentum.rsiState === 'OVERBOUGHT')) {
+    if (conditions.momentum.macdDirection === 'BULLISH' && conditions.momentum.rsiState === 'NEUTRAL') {
       longMomentumScore = 100;
-      explanation.push('Strong Bullish Momentum (MACD & RSI aligned).');
-    } else if (conditions.momentum.macdDirection === 'BULLISH' || conditions.momentum.rsiState === 'OVERBOUGHT') {
+      explanation.push('Strong Bullish Momentum (MACD bullish with healthy non-overbought RSI).');
+    } else if (conditions.momentum.macdDirection === 'BULLISH' && conditions.momentum.rsiState === 'OVERBOUGHT') {
+      longMomentumScore = 50;
+      explanation.push('Cautionary Bullish Momentum (MACD bullish, but RSI is OVERBOUGHT — exhaustion penalty applied).');
+    } else if (conditions.momentum.macdDirection === 'BULLISH') {
       longMomentumScore = 50;
       explanation.push('Partial Bullish Momentum.');
     } else {
       explanation.push('Momentum is Neutral or Bearish.');
     }
 
-    // Short Momentum Scoring (Symmetrical counterpart)
+    // Short Momentum Scoring (Symmetrical counterpart — penalize shorting into RSI oversold exhaustion)
     let shortMomentumScore = 0;
-    if (conditions.momentum.macdDirection === 'BEARISH' && (conditions.momentum.rsiState === 'NEUTRAL' || conditions.momentum.rsiState === 'OVERSOLD')) {
+    if (conditions.momentum.macdDirection === 'BEARISH' && conditions.momentum.rsiState === 'NEUTRAL') {
       shortMomentumScore = 100;
-      explanation.push('Strong Bearish Momentum (MACD & RSI aligned).');
-    } else if (conditions.momentum.macdDirection === 'BEARISH' || conditions.momentum.rsiState === 'OVERSOLD') {
+      explanation.push('Strong Bearish Momentum (MACD bearish with healthy non-oversold RSI).');
+    } else if (conditions.momentum.macdDirection === 'BEARISH' && conditions.momentum.rsiState === 'OVERSOLD') {
+      shortMomentumScore = 50;
+      explanation.push('Cautionary Bearish Momentum (MACD bearish, but RSI is OVERSOLD — exhaustion penalty applied).');
+    } else if (conditions.momentum.macdDirection === 'BEARISH') {
       shortMomentumScore = 50;
       explanation.push('Partial Bearish Momentum.');
     } else {

@@ -6,6 +6,7 @@ import { MeanReversionStrategy } from './mean-reversion/MeanReversionStrategy';
 import { VWAPStrategy } from './vwap/VWAPStrategy';
 import { StrategyManifest } from './StrategyManifest';
 import { LruTtlCache } from '../../infrastructure/cache/LruTtlCache';
+import { validateRiskParametersOverride } from '../risk/RiskConfigValidator';
 
 import { DEFAULT_SCALPER_CONFIG } from './scalper-v2/ScalperV2Config';
 import { DEFAULT_MOMENTUM_CONFIG } from './momentum/MomentumConfig';
@@ -70,32 +71,18 @@ function applyConfigOverrides<T extends Record<string, any>>(defaultConfig: T, o
     if (rp.accountRiskPercent !== undefined) {
       delete rp.accountRiskPercent; // Safely strip legacy Model-B parameter
     }
-    const rawTpMultiplier = rp.atrTakeProfitMultiplier !== undefined && rp.atrTakeProfitMultiplier !== null
-      ? rp.atrTakeProfitMultiplier
-      : rp.riskRewardRatio;
-    if (rawTpMultiplier !== undefined && rawTpMultiplier !== null) {
-      const num = Number(rawTpMultiplier);
-      if (isNaN(num) || num < 1.0 || num > 5.0) {
-        if (rp.atrTakeProfitMultiplier !== undefined && rp.atrTakeProfitMultiplier !== null) {
-          throw new Error(`Invalid atrTakeProfitMultiplier: ${rp.atrTakeProfitMultiplier}. Must be between 1.0 and 5.0.`);
-        } else {
-          throw new Error(`Invalid riskRewardRatio: ${rp.riskRewardRatio}. Must be between 1.0 and 5.0.`);
-        }
-      }
-      rp.atrTakeProfitMultiplier = num;
-      rp.riskRewardRatio = num;
-    }
-    if (rp.atrStopLossMultiplier !== undefined && rp.atrStopLossMultiplier !== null) {
-      const num = Number(rp.atrStopLossMultiplier);
-      if (isNaN(num) || num < 0.5 || num > 5.0) {
-        throw new Error(`Invalid atrStopLossMultiplier: ${rp.atrStopLossMultiplier}. Must be between 0.5 and 5.0.`);
-      }
-      rp.atrStopLossMultiplier = num;
+    const validation = validateRiskParametersOverride(rp);
+    if (!validation.valid) {
+      throw new Error(validation.error);
     }
 
-    // Safely apply overrides, explicitly preserving system-controlled parameters
-    const { maxExposureLimit, ...safeOverrides } = rp;
-    merged.riskParameters = { ...merged.riskParameters, ...safeOverrides };
+    // Safely apply validated overrides, explicitly preserving system-controlled maxExposureLimit
+    const { maxExposureLimit: _ignoredMaxExposure, ...safeRawOverrides } = rp;
+    merged.riskParameters = {
+      ...merged.riskParameters,
+      ...safeRawOverrides,
+      ...validation.value,
+    };
   }
 
   const permittedBlocks = ['indicatorConfig', 'conditionConfig', 'signalRules', 'trendFilter', 'vwapRules', 'entryRules'];

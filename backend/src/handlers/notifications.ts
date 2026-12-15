@@ -61,10 +61,7 @@ function emitStage8NotificationSpan(params: {
         : 'FCM_FILL_DISPATCHED'
     : 'FCM_DISPATCH_FAILED';
   const hasTimeframe = Boolean(params.timeframe && params.timeframe.trim().length > 0);
-  const hasPlaceholderPnl3 =
-    params.notificationType === 'TRADE_ALERT'
-      ? params.estimatedPnl === 3
-      : params.estimatedPnl == null || params.estimatedPnl === 0 || params.estimatedPnl === 3;
+  const hasPlaceholderPnl3 = params.estimatedPnl === 3;
 
   emitStageSpan(
     {
@@ -98,20 +95,20 @@ function emitStage8NotificationSpan(params: {
       },
       outputSummary: {
         notificationType: params.notificationType,
-        fcmMessageId: params.fcmMessageId ?? null,
         fcmHttpStatus: params.httpStatus,
         fcmDispatchStatus: params.success ? 'SENT' : 'FAILED',
-        transport: params.transport,
+        hasTimeframe,
+        hasPlaceholderPnl3,
         symbol: params.symbol,
         strategyId: params.strategy || null,
         timeframe: params.timeframe ?? null,
         price: params.price,
         stopLoss: params.stopLoss ?? null,
         takeProfit: params.takeProfit ?? null,
+        transport: params.transport,
+        fcmMessageId: params.fcmMessageId ?? null,
         ttlSeconds: params.requestedTtlSec ?? null,
         isExecutable: params.isExecutable ?? null,
-        hasTimeframe,
-        hasPlaceholderPnl3,
         errorMessage: params.errorMessage ?? null,
       },
     },
@@ -119,22 +116,62 @@ function emitStage8NotificationSpan(params: {
   );
 }
 
+export const FILL_FCM_MAX_TIMEOUT_MS = 5_000;
+export const ALERT_FCM_MAX_TIMEOUT_MS = 10_000;
+
 export interface FcmTokenPayload {
   fcmToken: string;
 }
 
-// Global cache for OAuth2 access token
+// Global cache for OAuth2 access token, keyed by credential fingerprint so rotations/tests never reuse stale tokens
 let cachedAccessToken: string | null = null;
 let cachedExpiry = 0;
+let cachedCredentialKey: string | null = null;
+
+export function resetOAuthTokenCacheForTesting(): void {
+  cachedAccessToken = null;
+  cachedExpiry = 0;
+  cachedCredentialKey = null;
+}
+
+function normalizePemInput(rawPem: string): string {
+  let trimmed = rawPem.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function computeCredentialCacheKey(clientEmail: string, rawPem: string): string {
+  const normalized = normalizePemInput(rawPem)
+    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
+    .replace(/-----END PRIVATE KEY-----/g, "")
+    .replace(/\\r|\\n/g, "")
+    .replace(/\s+/g, "");
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${clientEmail.trim().toLowerCase()}:${normalized.length}:${(hash >>> 0).toString(16)}`;
+}
 
 function pemToDer(pem: string): Uint8Array {
   const pemHeader = "-----BEGIN PRIVATE KEY-----";
   const pemFooter = "-----END PRIVATE KEY-----";
-  const pemContents = pem
+  const normalized = normalizePemInput(pem);
+  const pemContents = normalized
     .replace(pemHeader, "")
     .replace(pemFooter, "")
+    .replace(/\\r/g, "")
     .replace(/\\n/g, "")
     .replace(/\s+/g, "");
+  if (!pemContents) {
+    throw new Error("FCM_PRIVATE_KEY is empty after PEM normalization");
+  }
   const binary = atob(pemContents);
   const len = binary.length;
   const bytes = new Uint8Array(len);
@@ -166,18 +203,172 @@ function base64url(arr: Uint8Array | string): string {
     .replace(/\//g, "_");
 }
 
+function formatSafeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
+  return raw
+    .replace(/-----BEGIN[\s\S]*?-----END[^\n]*-----/g, "[REDACTED_PEM]")
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .replace(/assertion=[A-Za-z0-9._\-]+/gi, "assertion=[REDACTED]")
+    .slice(0, 500);
+}
+
+function isAbortOrTimeoutError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!err) return false;
+  const name = (err as any)?.name;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    name === "AbortError" ||
+    msg.includes("DISPATCH_TIMEOUT_EXCEEDED") ||
+    msg.toLowerCase().includes("aborted")
+  );
+}
+
+/**
+ * Runs an async operation under a single hard deadline.
+ * Even if an underlying fetch or crypto operation ignores AbortSignal,
+ * the caller regains control strictly at <= timeoutMs with zero timer or listener leaks.
+ */
+async function withHardDeadline<T>(
+  work: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController();
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  let onExternalAbort: (() => void) | null = null;
+
+  const deadlinePromise = new Promise<never>((_, reject) => {
+    const triggerAbort = (reason: unknown) => {
+      try {
+        if (!controller.signal.aborted) {
+          controller.abort(reason);
+        }
+      } catch {
+        // Ignore secondary abort errors
+      }
+      const err = new Error(
+        typeof reason === "string" && reason.length > 0 ? reason : "DISPATCH_TIMEOUT_EXCEEDED",
+      );
+      err.name = "AbortError";
+      reject(err);
+    };
+
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        triggerAbort(externalSignal.reason || "EXTERNAL_ABORT");
+        return;
+      }
+      onExternalAbort = () => triggerAbort(externalSignal.reason || "EXTERNAL_ABORT");
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    timeoutHandle = setTimeout(() => {
+      triggerAbort("DISPATCH_TIMEOUT_EXCEEDED");
+    }, timeoutMs);
+  });
+
+  const workPromise = Promise.resolve().then(() => work(controller.signal));
+  // Suppress unhandled rejection if work settles after deadline wins the race
+  workPromise.catch(() => {});
+
+  try {
+    return await Promise.race([workPromise, deadlinePromise]);
+  } finally {
+    if (timeoutHandle !== null) {
+      clearTimeout(timeoutHandle);
+    }
+    if (externalSignal && onExternalAbort) {
+      try {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
+interface ParsedFcmV1Error {
+  errorCode: string;
+  isUnregistered: boolean;
+  isSenderIdMismatch: boolean;
+  isInvalidArgument: boolean;
+}
+
+function parseFcmV1Error(httpStatus: number, errorText: string): ParsedFcmV1Error {
+  let fcmDetailCode: string | null = null;
+  let grpcStatus: string | null = null;
+  try {
+    const parsed = JSON.parse(errorText) as {
+      error?: {
+        status?: string;
+        details?: Array<{ errorCode?: string }>;
+      };
+    };
+    grpcStatus = typeof parsed?.error?.status === "string" ? parsed.error.status.toUpperCase() : null;
+    if (Array.isArray(parsed?.error?.details)) {
+      for (const detail of parsed.error.details) {
+        if (typeof detail?.errorCode === "string" && detail.errorCode.length > 0) {
+          fcmDetailCode = detail.errorCode.toUpperCase();
+          break;
+        }
+      }
+    }
+  } catch {
+    // Non-JSON error body; fall back to HTTP status classification
+  }
+
+  const effectiveCode = fcmDetailCode || grpcStatus;
+  const isUnregistered = httpStatus === 404 && effectiveCode === "UNREGISTERED";
+  const isSenderIdMismatch = httpStatus === 403 && effectiveCode === "SENDER_ID_MISMATCH";
+  const isInvalidArgument = httpStatus === 400 && effectiveCode === "INVALID_ARGUMENT";
+
+  const errorCode = isUnregistered
+    ? "FCM_UNREGISTERED"
+    : isSenderIdMismatch
+      ? "FCM_SENDER_ID_MISMATCH"
+      : isInvalidArgument
+        ? "FCM_INVALID_ARGUMENT"
+        : `HTTP_${httpStatus}`;
+
+  return { errorCode, isUnregistered, isSenderIdMismatch, isInvalidArgument };
+}
+
+/**
+ * Compare-and-swap cleanup executed ONLY on confirmed HTTP 404 UNREGISTERED from FCM HTTP v1.
+ * Never deletes a newer token registered concurrently, and never throws.
+ */
+async function clearUnregisteredFcmToken(env: Env, userId: string, deadToken: string): Promise<void> {
+  try {
+    await env.DB.prepare(
+      "UPDATE users SET fcm_token = NULL WHERE id = ? AND fcm_token = ?",
+    )
+      .bind(userId, deadToken)
+      .run();
+  } catch (cleanupErr) {
+    console.warn(`[FCM] Failed to clear UNREGISTERED token for user ${userId}: ${formatSafeErrorMessage(cleanupErr)}`);
+  }
+}
+
 async function generateGoogleAccessToken(
   clientEmail: string,
   privateKeyPem: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  // Check memory cache (reuse token if valid for >60 seconds)
-  if (cachedAccessToken && Date.now() < cachedExpiry - 60000) {
+  const trimmedEmail = clientEmail.trim();
+  const credentialKey = computeCredentialCacheKey(trimmedEmail, privateKeyPem);
+
+  // Check memory cache (reuse token only for matching credentials if valid for >60 seconds)
+  if (
+    cachedAccessToken &&
+    cachedCredentialKey === credentialKey &&
+    Date.now() < cachedExpiry - 60000
+  ) {
     return cachedAccessToken;
   }
 
   const key = await importPrivateKey(privateKeyPem);
-  
+
   const header = {
     alg: "RS256",
     typ: "JWT",
@@ -185,7 +376,7 @@ async function generateGoogleAccessToken(
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + 3600; // 1 hour token validity
   const claim = {
-    iss: clientEmail,
+    iss: trimmedEmail,
     scope: "https://www.googleapis.com/auth/firebase.messaging",
     aud: "https://oauth2.googleapis.com/token",
     exp,
@@ -195,16 +386,16 @@ async function generateGoogleAccessToken(
   const headerEncoded = base64url(JSON.stringify(header));
   const claimEncoded = base64url(JSON.stringify(claim));
   const signatureInput = `${headerEncoded}.${claimEncoded}`;
-  
+
   const encoder = new TextEncoder();
   const signatureInputBytes = encoder.encode(signatureInput);
-  
+
   const signature = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     key,
     signatureInputBytes,
   );
-  
+
   const signatureEncoded = base64url(new Uint8Array(signature));
   const assertion = `${signatureInput}.${signatureEncoded}`;
 
@@ -223,7 +414,11 @@ async function generateGoogleAccessToken(
   }
 
   const data = await response.json() as { access_token: string; expires_in?: number };
+  if (!data?.access_token) {
+    throw new Error("Google token exchange returned empty access_token");
+  }
   cachedAccessToken = data.access_token;
+  cachedCredentialKey = credentialKey;
   cachedExpiry = Date.now() + (data.expires_in ?? 3600) * 1000;
 
   return cachedAccessToken;
@@ -242,8 +437,9 @@ export async function handleRegisterFcmToken(
     }
 
     const { fcmToken } = await c.req.json<FcmTokenPayload>();
+    const cleanToken = typeof fcmToken === "string" ? fcmToken.trim() : "";
 
-    if (!fcmToken || typeof fcmToken !== "string") {
+    if (!cleanToken) {
       c.status(400);
       return c.json({ error: "fcmToken is required" });
     }
@@ -251,7 +447,7 @@ export async function handleRegisterFcmToken(
     await c.env.DB.prepare(
       "UPDATE users SET fcm_token = ? WHERE id = ?",
     )
-      .bind(fcmToken, userId)
+      .bind(cleanToken, userId)
       .run();
 
     return c.json({ success: true, message: "FCM token registered" });
@@ -276,6 +472,7 @@ export interface TradeFillNotificationPayload {
   estimatedPnl?: number;
   positionSize?: number;
   strategy?: string;
+  timeframe?: string;
   actionType?: "TRADE_SUBMITTED" | "TRADE_FILLED";
   timestamp?: string;
 }
@@ -285,15 +482,17 @@ export async function sendTradeFillNotification(
   userId: string,
   fillDetails: TradeFillNotificationPayload,
   sink?: BackendDiagnosticSink,
-): Promise<void> {
+  timeoutMs: number = FILL_FCM_MAX_TIMEOUT_MS,
+  externalSignal?: AbortSignal,
+): Promise<FcmDispatchResult> {
   const startMs = Date.now();
-  const user = await env.DB.prepare(
-    "SELECT fcm_token FROM users WHERE id = ?",
-  )
-    .bind(userId)
-    .first<{ fcm_token: string | null }>();
-
-  const fcmToken = user?.fcm_token;
+  const effectiveTimeoutMs = Math.max(
+    50,
+    Math.min(
+      typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? timeoutMs : FILL_FCM_MAX_TIMEOUT_MS,
+      FILL_FCM_MAX_TIMEOUT_MS,
+    ),
+  );
   const alertId = fillDetails.alertId;
   const orderId = fillDetails.orderId || "";
   const isSubmitted = fillDetails.actionType === "TRADE_SUBMITTED";
@@ -326,6 +525,54 @@ export async function sendTradeFillNotification(
     });
   };
 
+  let fcmToken: string | null = null;
+  try {
+    const user = await env.DB.prepare(
+      "SELECT fcm_token FROM users WHERE id = ?",
+    )
+      .bind(userId)
+      .first<{ fcm_token: string | null }>();
+    fcmToken = user?.fcm_token?.trim() || null;
+  } catch (dbErr: unknown) {
+    const durationMs = Date.now() - startMs;
+    const safeMsg = formatSafeErrorMessage(dbErr);
+    console.error(`[FCM] Fill notification DB token lookup failed: ${safeMsg}`);
+    sink?.emit({
+      userId,
+      category: "NOTIFICATION",
+      component: "notifications",
+      eventName: "FCM_DISPATCH_RESULT",
+      severity: "ERROR",
+      correlationId: alertId,
+      symbol: fillDetails.symbol,
+      strategyId: fillDetails.strategy,
+      durationMs,
+      payload: {
+        alertId,
+        orderId,
+        success: false,
+        transport: "none",
+        httpStatus: 0,
+        errorCode: "DB_ERROR",
+      },
+    });
+    emitFillStage8({
+      transport: "none",
+      httpStatus: 0,
+      success: false,
+      errorCode: "DB_ERROR",
+      errorMessage: safeMsg,
+      durationMs,
+    });
+    return {
+      success: false,
+      outcome: "PRE_DISPATCH_FAILURE",
+      httpStatus: 0,
+      errorCode: "DB_ERROR",
+      error: safeMsg,
+    };
+  }
+
   if (!fcmToken) {
     sink?.emit({
       userId,
@@ -344,7 +591,7 @@ export async function sendTradeFillNotification(
         transport: "fcm_v1",
         httpStatus: 0,
         errorCode: "MISSING_FCM_TOKEN",
-      }
+      },
     });
     emitFillStage8({
       transport: 'none',
@@ -354,7 +601,13 @@ export async function sendTradeFillNotification(
       errorMessage: 'User has no registered FCM token',
       durationMs: 0,
     });
-    return;
+    return {
+      success: false,
+      outcome: 'PRE_DISPATCH_FAILURE',
+      httpStatus: 0,
+      errorCode: 'MISSING_FCM_TOKEN',
+      error: 'User has no registered FCM token',
+    };
   }
 
   const title = isSubmitted
@@ -367,6 +620,8 @@ export async function sendTradeFillNotification(
   const dataPayload: Record<string, string> = {
     type: eventType,
     alertType: eventType,
+    title,
+    body,
     id: alertId,
     alertId: alertId,
     orderId: orderId,
@@ -381,9 +636,15 @@ export async function sendTradeFillNotification(
     entryPrice: fillDetails.entryPrice.toString(),
     stopLoss: (fillDetails.stopLoss || 0).toString(),
     takeProfit: (fillDetails.takeProfit || 0).toString(),
-    estimatedPnl: (fillDetails.estimatedPnl || 3.0).toString(),
     serverTimestamp: (fillDetails.timestamp ? new Date(fillDetails.timestamp).getTime() : Date.now()).toString(),
   };
+
+  if (fillDetails.estimatedPnl != null && Number.isFinite(fillDetails.estimatedPnl)) {
+    dataPayload.estimatedPnl = fillDetails.estimatedPnl.toString();
+  }
+  if (fillDetails.timeframe) {
+    dataPayload.timeframe = fillDetails.timeframe;
+  }
 
   if (fillDetails.targetEntryPrice != null) {
     dataPayload.targetEntryPrice = fillDetails.targetEntryPrice.toString();
@@ -395,42 +656,51 @@ export async function sendTradeFillNotification(
     dataPayload.positionSize = fillDetails.positionSize.toString();
   }
 
-  // 1. Try FCM v1 HTTP API if keys are provided
-  if (env.FCM_PROJECT_ID && env.FCM_CLIENT_EMAIL && env.FCM_PRIVATE_KEY) {
+  // 1. Try FCM v1 HTTP API if keys are provided (data-only payload + high priority + strict <=5s shared deadline)
+  const fcmProjectId = env.FCM_PROJECT_ID?.trim();
+  const fcmClientEmail = env.FCM_CLIENT_EMAIL?.trim();
+  const fcmPrivateKey = env.FCM_PRIVATE_KEY?.trim();
+
+  if (fcmProjectId && fcmClientEmail && fcmPrivateKey) {
+    let endpointContacted = false;
     try {
-      const accessToken = await generateGoogleAccessToken(env.FCM_CLIENT_EMAIL, env.FCM_PRIVATE_KEY);
+      const response = await withHardDeadline(async (signal) => {
+        const accessToken = await generateGoogleAccessToken(fcmClientEmail, fcmPrivateKey, signal);
 
-      const payload = {
-        message: {
-          token: fcmToken,
-          notification: {
-            title,
-            body,
-          },
-          data: dataPayload,
-          android: {
-            notification: {
-              sound: "default",
-              channel_id: "trading_bot_channel_v2",
+        // Data-only payload ensures Android FcmService.onMessageReceived() executes in foreground, background, and terminated states
+        const payload = {
+          message: {
+            token: fcmToken,
+            data: dataPayload,
+            android: {
+              priority: "high",
             },
-            priority: "normal",
           },
-        },
-      };
+        };
 
-      const response = await fetch(`https://fcm.googleapis.com/v1/projects/${env.FCM_PROJECT_ID}/messages:send`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
+        endpointContacted = true;
+        return await fetch(`https://fcm.googleapis.com/v1/projects/${fcmProjectId}/messages:send`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal,
+        });
+      }, effectiveTimeoutMs, externalSignal);
 
       const durationMs = Date.now() - startMs;
       if (!response.ok) {
         const errorText = await response.text();
-        console.error(`FCM v1 fill notification send failed: ${response.status} ${errorText}`);
+        const parsedErr = parseFcmV1Error(response.status, errorText);
+        const safeErrText = formatSafeErrorMessage(errorText);
+        console.error(`FCM v1 fill notification send failed (${parsedErr.errorCode}): HTTP ${response.status} ${safeErrText}`);
+
+        if (parsedErr.isUnregistered) {
+          await clearUnregisteredFcmToken(env, userId, fcmToken);
+        }
+
         sink?.emit({
           userId,
           category: "NOTIFICATION",
@@ -447,51 +717,75 @@ export async function sendTradeFillNotification(
             success: false,
             transport: "fcm_v1",
             httpStatus: response.status,
-            errorCode: "HTTP_ERROR"
-          }
+            errorCode: parsedErr.errorCode,
+          },
         });
         emitFillStage8({
           transport: 'fcm_v1',
           httpStatus: response.status,
           success: false,
-          errorCode: `HTTP_${response.status}`,
-          errorMessage: errorText,
+          errorCode: parsedErr.errorCode,
+          errorMessage: safeErrText,
           durationMs,
         });
-      } else {
-        const fcmMessageId = await extractFcmMessageId(response);
-        console.log(`FCM v1 fill notification sent successfully to user ${userId}`);
-        sink?.emit({
-          userId,
-          category: "NOTIFICATION",
-          component: "notifications",
-          eventName: "FCM_DISPATCH_RESULT",
-          severity: "INFO",
-          correlationId: alertId,
-          symbol: fillDetails.symbol,
-          strategyId: fillDetails.strategy,
-          durationMs,
-          payload: {
-            alertId,
-            orderId,
-            success: true,
-            transport: "fcm_v1",
-            httpStatus: response.status,
-            errorCode: null
-          }
-        });
-        emitFillStage8({
-          transport: 'fcm_v1',
+
+        const outcome: DispatchOutcome =
+          response.status >= 400 && response.status < 500 ? 'EXPLICIT_REJECTION' : 'AMBIGUOUS';
+        return {
+          success: false,
+          outcome,
           httpStatus: response.status,
-          success: true,
-          fcmMessageId,
-          errorCode: null,
-          durationMs,
-        });
+          errorCode: parsedErr.errorCode,
+          error: safeErrText,
+        };
       }
-    } catch (err) {
+
+      const fcmMessageId = await extractFcmMessageId(response);
+      console.log(`FCM v1 fill notification accepted by Firebase for user ${userId} (messageId=${fcmMessageId || 'unknown'})`);
+      sink?.emit({
+        userId,
+        category: "NOTIFICATION",
+        component: "notifications",
+        eventName: "FCM_DISPATCH_RESULT",
+        severity: "INFO",
+        correlationId: alertId,
+        symbol: fillDetails.symbol,
+        strategyId: fillDetails.strategy,
+        durationMs,
+        payload: {
+          alertId,
+          orderId,
+          success: true,
+          transport: "fcm_v1",
+          httpStatus: response.status,
+          errorCode: null,
+        },
+      });
+      emitFillStage8({
+        transport: 'fcm_v1',
+        httpStatus: response.status,
+        success: true,
+        fcmMessageId,
+        errorCode: null,
+        durationMs,
+      });
+      return {
+        success: true,
+        outcome: 'SUCCESS',
+        httpStatus: response.status,
+        errorCode: null,
+        ...(fcmMessageId ? { messageId: fcmMessageId } : {}),
+      };
+    } catch (err: unknown) {
       const durationMs = Date.now() - startMs;
-      console.error("FCM v1 fill notification failed:", err);
+      const safeMsg = formatSafeErrorMessage(err);
+      const isTimeout = isAbortOrTimeoutError(err);
+      const errorCode = !endpointContacted
+        ? (isTimeout ? "DISPATCH_TIMEOUT_EXCEEDED" : "OAUTH_TOKEN_ERROR")
+        : (isTimeout ? "DISPATCH_TIMEOUT_EXCEEDED" : "NETWORK_TIMEOUT_OR_RESET");
+      const outcome: DispatchOutcome = endpointContacted ? "AMBIGUOUS" : "PRE_DISPATCH_FAILURE";
+
+      console.error(`FCM v1 fill notification failed (${errorCode}, endpointContacted=${endpointContacted}): ${safeMsg}`);
       sink?.emit({
         userId,
         category: "NOTIFICATION",
@@ -508,46 +802,56 @@ export async function sendTradeFillNotification(
           success: false,
           transport: "fcm_v1",
           httpStatus: 0,
-          errorCode: "NETWORK_ERROR"
-        }
+          errorCode,
+        },
       });
       emitFillStage8({
         transport: 'fcm_v1',
         httpStatus: 0,
         success: false,
-        errorCode: 'NETWORK_ERROR',
-        errorMessage: err instanceof Error ? err.message : String(err),
+        errorCode,
+        errorMessage: safeMsg,
         durationMs,
       });
+      return {
+        success: false,
+        outcome,
+        httpStatus: 0,
+        errorCode,
+        error: safeMsg,
+      };
     }
-    return;
   }
 
-  // 2. Fallback to legacy FCM if legacy keys are configured
+  // 2. Fallback to legacy FCM if legacy keys are configured (under the same strict <=5s deadline)
   if (env.FCM_SERVER_KEY) {
     try {
-      const response = await fetch("https://fcm.googleapis.com/fcm/send", {
-        method: "POST",
-        headers: {
-          Authorization: `key=${env.FCM_SERVER_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          to: fcmToken,
-          notification: {
-            title,
-            body,
-            sound: "default",
-            priority: "normal",
+      const response = await withHardDeadline(async (signal) => {
+        return await fetch("https://fcm.googleapis.com/fcm/send", {
+          method: "POST",
+          headers: {
+            Authorization: `key=${env.FCM_SERVER_KEY}`,
+            "Content-Type": "application/json",
           },
-          data: dataPayload,
-        }),
-      });
+          body: JSON.stringify({
+            to: fcmToken,
+            notification: {
+              title,
+              body,
+              sound: "default",
+              priority: "normal",
+            },
+            data: dataPayload,
+          }),
+          signal,
+        });
+      }, effectiveTimeoutMs, externalSignal);
 
       const durationMs = Date.now() - startMs;
       if (!response.ok) {
         const errorText = await response.text();
-        console.error(`FCM Legacy fill notification send failed: ${response.status} ${errorText}`);
+        const safeErrText = formatSafeErrorMessage(errorText);
+        console.error(`FCM Legacy fill notification send failed: ${response.status} ${safeErrText}`);
         sink?.emit({
           userId,
           category: "NOTIFICATION",
@@ -564,48 +868,63 @@ export async function sendTradeFillNotification(
             success: false,
             transport: "fcm_legacy",
             httpStatus: response.status,
-            errorCode: "HTTP_ERROR"
-          }
+            errorCode: "HTTP_ERROR",
+          },
         });
         emitFillStage8({
           transport: 'fcm_legacy',
           httpStatus: response.status,
           success: false,
           errorCode: `HTTP_${response.status}`,
-          errorMessage: errorText,
+          errorMessage: safeErrText,
           durationMs,
         });
-      } else {
-        sink?.emit({
-          userId,
-          category: "NOTIFICATION",
-          component: "notifications",
-          eventName: "FCM_DISPATCH_RESULT",
-          severity: "INFO",
-          correlationId: alertId,
-          symbol: fillDetails.symbol,
-          strategyId: fillDetails.strategy,
-          durationMs,
-          payload: {
-            alertId,
-            orderId,
-            success: true,
-            transport: "fcm_legacy",
-            httpStatus: response.status,
-            errorCode: null
-          }
-        });
-        emitFillStage8({
-          transport: 'fcm_legacy',
+        return {
+          success: false,
+          outcome: response.status >= 400 && response.status < 500 ? 'EXPLICIT_REJECTION' : 'AMBIGUOUS',
           httpStatus: response.status,
-          success: true,
-          errorCode: null,
-          durationMs,
-        });
+          errorCode: `HTTP_${response.status}`,
+          error: safeErrText,
+        };
       }
-    } catch (error) {
+
+      sink?.emit({
+        userId,
+        category: "NOTIFICATION",
+        component: "notifications",
+        eventName: "FCM_DISPATCH_RESULT",
+        severity: "INFO",
+        correlationId: alertId,
+        symbol: fillDetails.symbol,
+        strategyId: fillDetails.strategy,
+        durationMs,
+        payload: {
+          alertId,
+          orderId,
+          success: true,
+          transport: "fcm_legacy",
+          httpStatus: response.status,
+          errorCode: null,
+        },
+      });
+      emitFillStage8({
+        transport: 'fcm_legacy',
+        httpStatus: response.status,
+        success: true,
+        errorCode: null,
+        durationMs,
+      });
+      return {
+        success: true,
+        outcome: 'SUCCESS',
+        httpStatus: response.status,
+        errorCode: null,
+      };
+    } catch (error: unknown) {
       const durationMs = Date.now() - startMs;
-      console.error("FCM Legacy fill notification failed:", error);
+      const safeMsg = formatSafeErrorMessage(error);
+      const errorCode = isAbortOrTimeoutError(error) ? "DISPATCH_TIMEOUT_EXCEEDED" : "NETWORK_TIMEOUT_OR_RESET";
+      console.error(`FCM Legacy fill notification failed (${errorCode}): ${safeMsg}`);
       sink?.emit({
         userId,
         category: "NOTIFICATION",
@@ -622,21 +941,28 @@ export async function sendTradeFillNotification(
           success: false,
           transport: "fcm_legacy",
           httpStatus: 0,
-          errorCode: "NETWORK_ERROR"
-        }
+          errorCode,
+        },
       });
       emitFillStage8({
         transport: 'fcm_legacy',
         httpStatus: 0,
         success: false,
-        errorCode: 'NETWORK_ERROR',
-        errorMessage: error instanceof Error ? error.message : String(error),
+        errorCode,
+        errorMessage: safeMsg,
         durationMs,
       });
+      return {
+        success: false,
+        outcome: 'AMBIGUOUS',
+        httpStatus: 0,
+        errorCode,
+        error: safeMsg,
+      };
     }
-    return;
   }
 
+  const noCredDurationMs = Date.now() - startMs;
   console.warn("FCM fill notification skipped: neither FCM v1 nor FCM Legacy credentials configured.");
   sink?.emit({
     userId,
@@ -654,8 +980,8 @@ export async function sendTradeFillNotification(
       success: false,
       transport: "none",
       httpStatus: 0,
-      errorCode: "NO_FCM_CREDENTIALS"
-    }
+      errorCode: "NO_FCM_CREDENTIALS",
+    },
   });
   emitFillStage8({
     transport: 'none',
@@ -663,8 +989,15 @@ export async function sendTradeFillNotification(
     success: false,
     errorCode: 'NO_FCM_CREDENTIALS',
     errorMessage: 'Neither FCM v1 nor FCM Legacy credentials configured',
-    durationMs: Date.now() - startMs,
+    durationMs: noCredDurationMs,
   });
+  return {
+    success: false,
+    outcome: 'PRE_DISPATCH_FAILURE',
+    httpStatus: 0,
+    errorCode: 'NO_FCM_CREDENTIALS',
+    error: 'Neither FCM v1 nor FCM Legacy credentials configured',
+  };
 }
 
 export async function sendTradeNotification(
@@ -806,6 +1139,8 @@ export async function sendTradeNotification(
     const dataPayload: Record<string, string> = {
       type: "TRADE_ALERT",
       alertType: "TRADE_ALERT",
+      title,
+      body,
       id: alertId,
       alertId: alertId,
       extra_alert: "true",
@@ -885,85 +1220,49 @@ export async function sendTradeNotification(
 
     const ttlString = remainingTtlSec != null && remainingTtlSec > 0 ? `${remainingTtlSec}s` : undefined;
 
-    // 1. Try FCM v1 HTTP API if keys are provided
-    if (env.FCM_PROJECT_ID && env.FCM_CLIENT_EMAIL && env.FCM_PRIVATE_KEY) {
-      let accessToken: string;
+    // 1. Try FCM v1 HTTP API if keys are provided (data-only payload + high priority + shared hard deadline)
+    const fcmProjectId = env.FCM_PROJECT_ID?.trim();
+    const fcmClientEmail = env.FCM_CLIENT_EMAIL?.trim();
+    const fcmPrivateKey = env.FCM_PRIVATE_KEY?.trim();
+
+    if (fcmProjectId && fcmClientEmail && fcmPrivateKey) {
+      let response: Response;
       try {
-        accessToken = await generateGoogleAccessToken(env.FCM_CLIENT_EMAIL, env.FCM_PRIVATE_KEY, dispatchController.signal);
-      } catch (tokenErr: any) {
+        response = await withHardDeadline(async (signal) => {
+          const accessToken = await generateGoogleAccessToken(fcmClientEmail, fcmPrivateKey, signal);
+
+          // Data-only payload ensures Android FcmService.onMessageReceived() runs in foreground, background, and terminated states
+          const payload = {
+            message: {
+              token: fcmToken,
+              data: dataPayload,
+              android: {
+                priority: "high",
+                ...(ttlString ? { ttl: ttlString } : {}),
+              },
+            },
+          };
+
+          endpointContacted = true;
+          return await fetch(`https://fcm.googleapis.com/v1/projects/${fcmProjectId}/messages:send`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+            signal,
+          });
+        }, ALERT_FCM_MAX_TIMEOUT_MS, dispatchController.signal);
+      } catch (dispatchErr: unknown) {
         clearTimeout(timeoutHandle);
         const durationMs = Date.now() - startMs;
-        console.error("FCM v1 OAuth token generation failed:", tokenErr);
-        sink?.emit({
-          userId,
-          category: "NOTIFICATION",
-          component: "notifications",
-          eventName: "FCM_DISPATCH_RESULT",
-          severity: "ERROR",
-          correlationId: alertId,
-          symbol: opportunity.symbol,
-          strategyId: opportunity.strategy,
-          durationMs,
-          payload: {
-            alertId,
-            success: false,
-            transport: "fcm_v1",
-            httpStatus: 0,
-            errorCode: "OAUTH_TOKEN_ERROR",
-          }
-        });
-        emitAlertStage8({
-          transport: 'fcm_v1',
-          httpStatus: 0,
-          success: false,
-          errorCode: 'OAUTH_TOKEN_ERROR',
-          errorMessage: tokenErr?.message || 'OAuth token exchange failed',
-          durationMs,
-        });
-        return {
-          success: false,
-          outcome: 'PRE_DISPATCH_FAILURE',
-          httpStatus: 0,
-          errorCode: 'OAUTH_TOKEN_ERROR',
-          error: tokenErr?.message || 'OAuth token exchange failed',
-        };
-      }
+        const safeMsg = formatSafeErrorMessage(dispatchErr);
+        const isTimeout = isAbortOrTimeoutError(dispatchErr, dispatchController.signal);
 
-      const payload = {
-        message: {
-          token: fcmToken,
-          notification: {
-            title,
-            body,
-          },
-          data: dataPayload,
-          android: {
-            notification: {
-              sound: "default",
-              channel_id: "trading_bot_channel_v2",
-            },
-            priority: "high",
-            ...(ttlString ? { ttl: ttlString } : {}),
-          },
-        },
-      };
-
-      try {
-        endpointContacted = true;
-        const response = await fetch(`https://fcm.googleapis.com/v1/projects/${env.FCM_PROJECT_ID}/messages:send`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(payload),
-          signal: dispatchController.signal,
-        });
-
-        const durationMs = Date.now() - startMs;
-        if (!response.ok) {
-          const errorText = await response.text();
-          console.error(`FCM v1 trade notification send failed: ${response.status} ${errorText}`);
+        if (!endpointContacted) {
+          const errorCode = isTimeout ? "DISPATCH_TIMEOUT_EXCEEDED" : "OAUTH_TOKEN_ERROR";
+          console.error(`FCM v1 OAuth token generation failed (${errorCode}): ${safeMsg}`);
           sink?.emit({
             userId,
             category: "NOTIFICATION",
@@ -978,76 +1277,29 @@ export async function sendTradeNotification(
               alertId,
               success: false,
               transport: "fcm_v1",
-              httpStatus: response.status,
-              errorCode: "HTTP_ERROR",
+              httpStatus: 0,
+              errorCode,
             }
           });
           emitAlertStage8({
             transport: 'fcm_v1',
-            httpStatus: response.status,
+            httpStatus: 0,
             success: false,
-            errorCode: `HTTP_${response.status}`,
-            errorMessage: errorText,
-            durationMs,
-          });
-
-          if (response.status >= 400 && response.status < 500) {
-            return {
-              success: false,
-              outcome: 'EXPLICIT_REJECTION',
-              httpStatus: response.status,
-              errorCode: `HTTP_${response.status}`,
-              error: errorText,
-            };
-          } else {
-            return {
-              success: false,
-              outcome: 'AMBIGUOUS',
-              httpStatus: response.status,
-              errorCode: `HTTP_${response.status}`,
-              error: errorText,
-            };
-          }
-        } else {
-          const fcmMessageId = await extractFcmMessageId(response);
-          console.log(`FCM v1 trade notification sent successfully to user ${userId}`);
-          sink?.emit({
-            userId,
-            category: "NOTIFICATION",
-            component: "notifications",
-            eventName: "FCM_DISPATCH_RESULT",
-            severity: "INFO",
-            correlationId: alertId,
-            symbol: opportunity.symbol,
-            strategyId: opportunity.strategy,
-            durationMs,
-            payload: {
-              alertId,
-              success: true,
-              transport: "fcm_v1",
-              httpStatus: response.status,
-              errorCode: null,
-            }
-          });
-          emitAlertStage8({
-            transport: 'fcm_v1',
-            httpStatus: response.status,
-            success: true,
-            fcmMessageId,
-            errorCode: null,
+            errorCode,
+            errorMessage: safeMsg,
             durationMs,
           });
           return {
-            success: true,
-            outcome: 'SUCCESS',
-            httpStatus: response.status,
-            errorCode: null,
-            ...(fcmMessageId ? { messageId: fcmMessageId } : {}),
+            success: false,
+            outcome: 'PRE_DISPATCH_FAILURE',
+            httpStatus: 0,
+            errorCode,
+            error: safeMsg,
           };
         }
-      } catch (fetchErr: any) {
-        const durationMs = Date.now() - startMs;
-        console.error("FCM v1 trade notification failed in flight:", fetchErr);
+
+        const errorCode = isTimeout ? "DISPATCH_TIMEOUT_EXCEEDED" : "NETWORK_TIMEOUT_OR_RESET";
+        console.error(`FCM v1 trade notification failed in flight (${errorCode}): ${safeMsg}`);
         sink?.emit({
           userId,
           category: "NOTIFICATION",
@@ -1063,25 +1315,118 @@ export async function sendTradeNotification(
             success: false,
             transport: "fcm_v1",
             httpStatus: 0,
-            errorCode: "NETWORK_ERROR",
+            errorCode,
           }
         });
         emitAlertStage8({
           transport: 'fcm_v1',
           httpStatus: 0,
           success: false,
-          errorCode: 'NETWORK_TIMEOUT_OR_RESET',
-          errorMessage: fetchErr?.message || 'Network error during FCM fetch',
+          errorCode,
+          errorMessage: safeMsg,
           durationMs,
         });
         return {
           success: false,
           outcome: 'AMBIGUOUS',
           httpStatus: 0,
-          errorCode: 'NETWORK_TIMEOUT_OR_RESET',
-          error: fetchErr?.message || 'Network error during FCM fetch',
+          errorCode,
+          error: safeMsg,
         };
       }
+
+      const durationMs = Date.now() - startMs;
+      if (!response.ok) {
+        const errorText = await response.text();
+        const parsedErr = parseFcmV1Error(response.status, errorText);
+        const safeErrText = formatSafeErrorMessage(errorText);
+        console.error(`FCM v1 trade notification send failed (${parsedErr.errorCode}): HTTP ${response.status} ${safeErrText}`);
+
+        if (parsedErr.isUnregistered) {
+          await clearUnregisteredFcmToken(env, userId, fcmToken);
+        }
+
+        sink?.emit({
+          userId,
+          category: "NOTIFICATION",
+          component: "notifications",
+          eventName: "FCM_DISPATCH_RESULT",
+          severity: "ERROR",
+          correlationId: alertId,
+          symbol: opportunity.symbol,
+          strategyId: opportunity.strategy,
+          durationMs,
+          payload: {
+            alertId,
+            success: false,
+            transport: "fcm_v1",
+            httpStatus: response.status,
+            errorCode: parsedErr.errorCode,
+          }
+        });
+        emitAlertStage8({
+          transport: 'fcm_v1',
+          httpStatus: response.status,
+          success: false,
+          errorCode: parsedErr.errorCode,
+          errorMessage: safeErrText,
+          durationMs,
+        });
+
+        if (response.status >= 400 && response.status < 500) {
+          return {
+            success: false,
+            outcome: 'EXPLICIT_REJECTION',
+            httpStatus: response.status,
+            errorCode: parsedErr.errorCode,
+            error: safeErrText,
+          };
+        } else {
+          return {
+            success: false,
+            outcome: 'AMBIGUOUS',
+            httpStatus: response.status,
+            errorCode: parsedErr.errorCode,
+            error: safeErrText,
+          };
+        }
+      }
+
+      const fcmMessageId = await extractFcmMessageId(response);
+      console.log(`FCM v1 trade notification accepted by Firebase for user ${userId} (messageId=${fcmMessageId || 'unknown'})`);
+      sink?.emit({
+        userId,
+        category: "NOTIFICATION",
+        component: "notifications",
+        eventName: "FCM_DISPATCH_RESULT",
+        severity: "INFO",
+        correlationId: alertId,
+        symbol: opportunity.symbol,
+        strategyId: opportunity.strategy,
+        durationMs,
+        payload: {
+          alertId,
+          success: true,
+          transport: "fcm_v1",
+          httpStatus: response.status,
+          errorCode: null,
+        }
+      });
+      emitAlertStage8({
+        transport: 'fcm_v1',
+        httpStatus: response.status,
+        success: true,
+        fcmMessageId,
+        errorCode: null,
+        durationMs,
+      });
+      return {
+        success: true,
+        outcome: 'SUCCESS',
+        httpStatus: response.status,
+        errorCode: null,
+        ...(fcmMessageId ? { messageId: fcmMessageId } : {}),
+      };
     }
 
     // 2. Fallback to legacy FCM if legacy keys are configured

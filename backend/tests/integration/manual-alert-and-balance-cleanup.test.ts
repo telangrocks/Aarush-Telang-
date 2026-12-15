@@ -109,7 +109,8 @@ describe('Manual-Alert Removal & Zero-Wallet-Fallback Cleanup', () => {
             if (sql.includes('FROM users')) {
               return {
                 exchange_name: 'bybit',
-                exchange_environment: 'mainnet',
+                exchange_environment: 'demo',
+                exchange_connection_status: 'CONNECTED',
                 exchange_region: 'global',
                 exchange_api_key_iv: 'iv',
                 exchange_api_key_encrypted: 'enc',
@@ -183,7 +184,7 @@ describe('Manual-Alert Removal & Zero-Wallet-Fallback Cleanup', () => {
     } as any);
 
     mockEnv = {
-      ENVIRONMENT: 'test',
+      ENVIRONMENT: 'demo',
       JWT_SECRET: jwtSecret,
       ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
       COOKIE_ENCRYPTION_KEY: 'test-cookie-key',
@@ -260,7 +261,7 @@ describe('Manual-Alert Removal & Zero-Wallet-Fallback Cleanup', () => {
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'mainnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:mainnet',
       orderType: 'ALL',
       approvedAt: Date.now(),
@@ -315,11 +316,28 @@ describe('Manual-Alert Removal & Zero-Wallet-Fallback Cleanup', () => {
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'mainnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:mainnet',
       orderType: 'MARKET',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId,
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:mainnet',
+      orderType: 'MARKET',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -413,11 +431,28 @@ describe('Manual-Alert Removal & Zero-Wallet-Fallback Cleanup', () => {
       approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
       approvalState: 'FINAL_APPROVED',
       exchangeName: 'bybit',
-      environment: 'mainnet',
+      environment: 'demo',
       accountFingerprint: 'bybit:mainnet',
       orderType: 'MARKET',
       approvedAt: Date.now(),
       expiresAt: Date.now() + 600_000,
+      symbolMetadataSnapshot: {}
+    });
+    mockStorage.set('activeSessionAuthorization', {
+      state: 'ACTIVE_SESSION_AUTHORIZED',
+      approvalGeneration: 1,
+      alarmGeneration: 1,
+      userId,
+      budgetUsdt: 100,
+      approvedSymbols: ['BTC', 'BTCUSDT', 'BTC/USDT'],
+      monitoredSymbols: ['BTC/USDT'],
+      exchangeName: 'bybit',
+      environment: 'demo',
+      accountFingerprint: 'bybit:mainnet',
+      orderType: 'MARKET',
+      approvedAt: Date.now(),
+      activatedAt: Date.now(),
+      authorizedAt: Date.now(),
       symbolMetadataSnapshot: {}
     });
 
@@ -489,3 +524,4 @@ describe('Manual-Alert Removal & Zero-Wallet-Fallback Cleanup', () => {
     expect(Number(orderReq.amount ?? orderReq.quantity)).toBe(0.002);
   });
 });
+

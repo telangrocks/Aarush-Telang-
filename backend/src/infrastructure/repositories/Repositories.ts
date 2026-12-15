@@ -28,7 +28,7 @@ export class ExchangeRepository implements IExchangeRepository {
     return {
       userId,
       exchangeName: row.exchange_name,
-      environment: row.exchange_environment || 'mainnet',
+      environment: row.exchange_environment || 'realnet',
       apiKey: row.exchange_api_key,
       encryptedSecret: row.exchange_api_secret_encrypted || '',
       secretIv: row.exchange_api_secret_iv || '',

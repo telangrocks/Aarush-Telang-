@@ -26,7 +26,7 @@ export interface ISecretProvider {
 export class SecretManager {
   private credentials = new Map<string, CredentialRecord>();
 
-  private getMapKey(userId: string, exchangeId: string, environment: string = 'mainnet'): string {
+  private getMapKey(userId: string, exchangeId: string, environment: string = 'realnet'): string {
     return `${userId}:${exchangeId}:${environment}`;
   }
 
@@ -36,7 +36,7 @@ export class SecretManager {
     apiKey: string,
     encryptedSecret: string,
     secretIv: string,
-    environment: string = 'mainnet',
+    environment: string = 'realnet',
     encryptedPassphrase?: string,
     passphraseIv?: string,
     ttlMs?: number
@@ -70,7 +70,7 @@ export class SecretManager {
     return ok(record);
   }
 
-  public getActiveCredential(userId: string, exchangeId: string, environment: string = 'mainnet'): Result<CredentialRecord> {
+  public getActiveCredential(userId: string, exchangeId: string, environment: string = 'realnet'): Result<CredentialRecord> {
     const mapKey = this.getMapKey(userId, exchangeId, environment);
     const record = this.credentials.get(mapKey);
 
@@ -97,7 +97,7 @@ export class SecretManager {
     newApiKey: string,
     newEncryptedSecret: string,
     newSecretIv: string,
-    environment: string = 'mainnet',
+    environment: string = 'realnet',
     newEncryptedPassphrase?: string,
     newPassphraseIv?: string
   ): Result<CredentialRecord> {
@@ -126,7 +126,7 @@ export class SecretManager {
     return ok(newRecord);
   }
 
-  public revokeCredential(userId: string, exchangeId: string, environment: string = 'mainnet'): Result<void> {
+  public revokeCredential(userId: string, exchangeId: string, environment: string = 'realnet'): Result<void> {
     const mapKey = this.getMapKey(userId, exchangeId, environment);
     const record = this.credentials.get(mapKey);
     if (!record) {
