@@ -25,6 +25,10 @@ export async function observeHoldingPositions(env: any, activePositions: any[]):
       exitIntentId: null,
       clientOrderId: null,
       stale: false,
+      symbol: pos.symbol ?? null,
+      side: pos.side ?? null,
+      category: pos.category ?? null,
+      positionIdx: pos.positionIdx ?? null,
     });
   }
 }

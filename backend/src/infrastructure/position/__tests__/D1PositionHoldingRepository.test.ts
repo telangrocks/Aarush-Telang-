@@ -21,6 +21,7 @@ class FakeD1 {
                 session_aware: args[6], exit_intent_id: args[7], exit_priority: args[8],
                 exit_reason: args[9], status: args[10], filled_qty: args[11],
                 remaining_qty: args[12], stale: args[13], last_checked_at: args[14],
+                composite_identity: args[15], category: args[16], position_idx: args[17],
               };
               if (idx >= 0) self.state[idx] = { ...self.state[idx], ...row }; else self.state.push(row);
               return { meta: { changes: 1 } };
@@ -144,6 +145,19 @@ describe("D1PositionHoldingRepository", () => {
     db.shouldFail = true;
     const repo = new D1PositionHoldingRepository(db);
     await expect(repo.upsertState({ id: "p1", strategyId: "s", entryTimeframe: null, openedAt: null, filledQty: 0, remainingQty: 0, status: "HOLDING", exitPriority: null, exitReason: null, exitIntentId: null, clientOrderId: null, stale: false } as any)).rejects.toThrow();
+  });
+  it("persists two open positions as two rows with distinct composite_identity values", async () => {
+    const db = new FakeD1() as any;
+    const repo = new D1PositionHoldingRepository(db);
+    const base = { strategyId: "s", entryTimeframe: null, openedAt: null, filledQty: 1, remainingQty: 1, status: "HOLDING" as const, exitPriority: null, exitReason: null, exitIntentId: null, clientOrderId: null, stale: false };
+    await repo.upsertState({ ...base, id: "pos-btc", symbol: "BTC/USDT", side: "long", category: "linear", positionIdx: 0 } as any);
+    await repo.upsertState({ ...base, id: "pos-eth", symbol: "ETH/USDT", side: "short", category: "linear", positionIdx: 0 } as any);
+    expect(db.state.length).toBe(2);
+    const composites = db.state.map((r: any) => r.composite_identity);
+    expect(new Set(composites).size).toBe(2);
+    expect(composites).toContain("linear|BTC/USDT|long|0");
+    expect(composites).toContain("linear|ETH/USDT|short|0");
+    expect(db.state.map((r: any) => r.position_id).sort()).toEqual(["pos-btc", "pos-eth"]);
   });
 });
 

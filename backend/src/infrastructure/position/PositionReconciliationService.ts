@@ -43,6 +43,10 @@ export async function reconcileHoldingPositions(input: ReconcileInput): Promise<
           exitIntentId: null,
           clientOrderId: null,
           stale: true,
+          symbol: m.symbol ?? null,
+          side: m.side ?? null,
+          category: m.category ?? null,
+          positionIdx: m.positionIdx ?? null,
         });
       }
       console.warn(`[HoldingRecon] ambiguous/missing match for ${key} (${candidates.length} candidates)`);
@@ -73,6 +77,10 @@ export async function reconcileHoldingPositions(input: ReconcileInput): Promise<
         exitIntentId: null,
         clientOrderId: null,
         stale: ratio < 1,
+        symbol: m.symbol ?? null,
+        side: m.side ?? null,
+        category: m.category ?? null,
+        positionIdx: m.positionIdx ?? null,
       });
     }
     if (ratio < 1) {

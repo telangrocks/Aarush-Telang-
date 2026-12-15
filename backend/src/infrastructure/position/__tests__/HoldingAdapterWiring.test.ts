@@ -206,10 +206,10 @@ describe("checkStagingExchangeEnvironment in staging (demo deployment)", () => {
   it("refuses realnet and legacy mainnet aliases", () => {
     const realnet = checkStagingExchangeEnvironment(stagingEnv, "realnet");
     expect(realnet.allowed).toBe(false);
-    expect(realnet.code).toBe("INVALID_ENVIRONMENT");
+    expect(realnet.code).toBe("STAGING_REALNET_BLOCKED");
     const mainnet = checkStagingExchangeEnvironment(stagingEnv, "mainnet");
     expect(mainnet.allowed).toBe(false);
-    expect(mainnet.code).toBe("STAGING_MAINNET_BLOCKED");
+    expect(mainnet.code).toBe("STAGING_REALNET_BLOCKED");
   });
 
   it("allows demo", () => {

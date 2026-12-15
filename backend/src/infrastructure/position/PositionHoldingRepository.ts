@@ -1,4 +1,5 @@
 import type { PositionRecord, PositionStatus } from "./PositionHoldingManager";
+import { buildCompositeIdentity } from "./PositionHoldingManager";
 
 export interface PositionHoldingRepository {
   upsertState(record: PositionRecord): Promise<void>;
@@ -31,8 +32,8 @@ export class D1PositionHoldingRepository implements PositionHoldingRepository {
     await this.db
       .prepare(
         `INSERT INTO position_holding_state
-         (position_id, strategy_id, entry_timeframe, opened_at, min_hold_ms, max_hold_ms, session_aware, exit_intent_id, exit_priority, exit_reason, status, filled_qty, remaining_qty, stale, last_checked_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         (position_id, strategy_id, entry_timeframe, opened_at, min_hold_ms, max_hold_ms, session_aware, exit_intent_id, exit_priority, exit_reason, status, filled_qty, remaining_qty, stale, last_checked_at, composite_identity, category, position_idx)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(position_id) DO UPDATE SET
            strategy_id=excluded.strategy_id, entry_timeframe=excluded.entry_timeframe,
            opened_at=excluded.opened_at, min_hold_ms=excluded.min_hold_ms,
@@ -40,12 +41,15 @@ export class D1PositionHoldingRepository implements PositionHoldingRepository {
            exit_intent_id=excluded.exit_intent_id, exit_priority=excluded.exit_priority,
            exit_reason=excluded.exit_reason, status=excluded.status,
            filled_qty=excluded.filled_qty, remaining_qty=excluded.remaining_qty,
-           stale=excluded.stale, last_checked_at=excluded.last_checked_at`,
+           stale=excluded.stale, last_checked_at=excluded.last_checked_at,
+           composite_identity=excluded.composite_identity, category=excluded.category,
+           position_idx=excluded.position_idx`,
       )
       .bind(
         record.id, record.strategyId, record.entryTimeframe, record.openedAt,
         null, null, 0, record.exitIntentId, record.exitPriority, record.exitReason,
         record.status, record.filledQty, record.remainingQty, record.stale ? 1 : 0, Date.now(),
+        record.compositeIdentity ?? buildCompositeIdentity(record), record.category ?? null, record.positionIdx ?? null,
       )
       .run();
   }
@@ -129,9 +133,9 @@ export class D1PositionHoldingRepository implements PositionHoldingRepository {
   async insertOrphan(positionId: string, strategyId: string): Promise<void> {
     await this.db
       .prepare(
-        `INSERT OR IGNORE INTO position_holding_state (position_id, strategy_id, opened_at, status) VALUES (?,?,?, 'ORPHAN_OPEN')`,
+        `INSERT OR IGNORE INTO position_holding_state (position_id, strategy_id, opened_at, status, composite_identity) VALUES (?,?,?, 'ORPHAN_OPEN', ?)`,
       )
-      .bind(positionId, strategyId, Date.now())
+      .bind(positionId, strategyId, Date.now(), positionId)
       .run();
   }
 

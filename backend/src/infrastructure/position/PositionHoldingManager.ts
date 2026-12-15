@@ -57,6 +57,20 @@ export interface PositionRecord {
   exitIntentId: string | null;
   clientOrderId: string | null;
   stale: boolean;
+  symbol?: string | null;
+  side?: string | null;
+  category?: string | null;
+  positionIdx?: number | null;
+  compositeIdentity?: string | null;
+}
+
+export function buildCompositeIdentity(input: {
+  category?: string | null;
+  symbol?: string | null;
+  side?: string | null;
+  positionIdx?: number | null;
+}): string {
+  return `${input.category || "linear"}|${input.symbol}|${input.side}|${input.positionIdx ?? ""}`;
 }
 
 export interface ExitClaimResult {
