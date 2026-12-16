@@ -117,6 +117,55 @@ describe('BackendDiagnosticSink', () => {
     expect(filtered.reason).toBeUndefined();
   });
 
+  it('Test 4b — regime metric fields survive MARKET_REGIME_INFO and FINAL_DISPATCH_GATE filtering', () => {
+    const sink = new BackendDiagnosticSink({ db: null });
+
+    const regimeFiltered = sink.filterAndSanitizePayload('MARKET_REGIME_INFO', {
+      regime: 'TRENDING',
+      score: 77,
+      regimeScore: 77,
+      adx: 31,
+      emaSlopePct: 1.2,
+      atrExpansionRatio: 0.95,
+      currentAtr: 1.9,
+      baselineAtr: 2.0,
+      allowed: false,
+      reason: 'regime score: 77, ADX: 31',
+      balance: 10000,
+      apiKey: 'prohibited-key'
+    });
+    expect(regimeFiltered.regimeScore).toBe(77);
+    expect(regimeFiltered.adx).toBe(31);
+    expect(regimeFiltered.emaSlopePct).toBe(1.2);
+    expect(regimeFiltered.atrExpansionRatio).toBe(0.95);
+    expect(regimeFiltered.currentAtr).toBe(1.9);
+    expect(regimeFiltered.baselineAtr).toBe(2.0);
+    expect(regimeFiltered.balance).toBeUndefined();
+    expect(regimeFiltered.apiKey).toBeUndefined();
+
+    const gateFiltered = sink.filterAndSanitizePayload('FINAL_DISPATCH_GATE', {
+      passed: false,
+      gate: 'REGIME_PROHIBITED',
+      regime: 'TRENDING',
+      regimeScore: 77,
+      score: 77,
+      adx: 31,
+      emaSlopePct: 1.2,
+      atrExpansionRatio: 0.95,
+      currentAtr: 1.9,
+      baselineAtr: 2.0,
+      balance: 10000
+    });
+    expect(gateFiltered.gate).toBe('REGIME_PROHIBITED');
+    expect(gateFiltered.regimeScore).toBe(77);
+    expect(gateFiltered.adx).toBe(31);
+    expect(gateFiltered.emaSlopePct).toBe(1.2);
+    expect(gateFiltered.atrExpansionRatio).toBe(0.95);
+    expect(gateFiltered.currentAtr).toBe(1.9);
+    expect(gateFiltered.baselineAtr).toBe(2.0);
+    expect(gateFiltered.balance).toBeUndefined();
+  });
+
   it('Test 5 — controlled error codes: arbitrary exception strings are dropped', () => {
     const sink = new BackendDiagnosticSink({ db: null });
 

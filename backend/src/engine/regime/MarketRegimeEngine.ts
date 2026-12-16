@@ -3,9 +3,19 @@ import { StrategyRegistry } from '../strategies/StrategyRegistry';
 
 export interface MarketRegime {
   regime: "TRENDING" | "RANGING" | "VOLATILE";
-  score: number;          // 0-100
+  score: number;          // composite regime score 0-100 (NOT the ADX)
   allowTrendStrategies: boolean;
   allowMeanReversion: boolean;
+  adx?: number;
+  emaSlopePct?: number;
+  atrExpansionRatio?: number;
+  currentAtr?: number;
+  baselineAtr?: number;
+}
+
+export function formatRegimeMetrics(regime: MarketRegime): string {
+  const fmt = (v: number | undefined, digits = 2) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) : "n/a");
+  return `ADX: ${fmt(regime.adx, 0)}, EMA slope: ${fmt(regime.emaSlopePct)}%, ATR ratio: ${fmt(regime.atrExpansionRatio)}, ATR: ${fmt(regime.currentAtr)}/${fmt(regime.baselineAtr)}`;
 }
 
 export class MarketRegimeEngine {
@@ -118,7 +128,12 @@ export class MarketRegimeEngine {
       regime,
       score,
       allowTrendStrategies,
-      allowMeanReversion
+      allowMeanReversion,
+      adx,
+      emaSlopePct: emaSlope,
+      atrExpansionRatio,
+      currentAtr,
+      baselineAtr: longTermAtr
     };
   }
 
@@ -130,15 +145,15 @@ export class MarketRegimeEngine {
 
     if (normalized === 'Breakout' || normalized === 'Momentum') {
       if (!regime.allowTrendStrategies) {
-        return { allowed: false, reason: `Strategy '${strategy}' requires TRENDING market (current regime: ${regime.regime}, ADX score: ${regime.score})` };
+        return { allowed: false, reason: `Strategy '${strategy}' requires TRENDING market (current regime: ${regime.regime}, regime score: ${regime.score}, ${formatRegimeMetrics(regime)})` };
       }
     } else if (normalized === 'MeanReversion') {
       if (!regime.allowMeanReversion) {
-        return { allowed: false, reason: `Strategy '${strategy}' requires RANGING market (current regime: ${regime.regime}, ADX score: ${regime.score})` };
+        return { allowed: false, reason: `Strategy '${strategy}' requires RANGING market (current regime: ${regime.regime}, regime score: ${regime.score}, ${formatRegimeMetrics(regime)})` };
       }
     } else if (normalized === 'ScalperV2') {
       if (!regime.allowTrendStrategies) {
-        return { allowed: false, reason: `Strategy '${strategy}' requires TRENDING market (current regime: ${regime.regime}, ADX score: ${regime.score})` };
+        return { allowed: false, reason: `Strategy '${strategy}' requires TRENDING market (current regime: ${regime.regime}, regime score: ${regime.score}, ${formatRegimeMetrics(regime)})` };
       }
       if (regime.score < 60) {
         return { allowed: false, reason: `Scalping requires market regime score > 60 (current score: ${regime.score})` };

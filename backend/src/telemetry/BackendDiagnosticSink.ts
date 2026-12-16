@@ -54,7 +54,7 @@ export interface BackendDiagnosticSinkOptions {
 export const EVENT_PAYLOAD_ALLOWLIST: Record<string, readonly string[]> = {
   CYCLE_HEARTBEAT: ['isActive', 'monitoredSymbolsCount', 'pendingAlertsCount', 'strategy'],
   STRATEGY_EVALUATION: ['hasSignal', 'signalType', 'confidenceScore', 'targetTimeframe', 'errorCode'],
-  MARKET_REGIME_INFO: ['regime', 'score', 'allowed', 'reason'],
+  MARKET_REGIME_INFO: ['regime', 'score', 'regimeScore', 'adx', 'emaSlopePct', 'atrExpansionRatio', 'currentAtr', 'baselineAtr', 'allowed', 'reason'],
   FINAL_DISPATCH_GATE: [
     'passed',
     'gate',
@@ -66,6 +66,13 @@ export const EVENT_PAYLOAD_ALLOWLIST: Record<string, readonly string[]> = {
     'existingStatus',
     'side',
     'regime',
+    'regimeScore',
+    'score',
+    'adx',
+    'emaSlopePct',
+    'atrExpansionRatio',
+    'currentAtr',
+    'baselineAtr',
     'timeframe',
     'riskClassification',
     'signalType',

@@ -393,7 +393,7 @@ describe('Technical Analysis & Alert Lifecycle Remediation (WS-1 & WS-2: BUG-01.
         {
           confidenceScore: 78,
           signalType: 'SELL',
-          detail: "Strategy 'MeanReversion' requires RANGING market (current regime: TRENDING, ADX score: 77)",
+          detail: "Strategy 'MeanReversion' requires RANGING market (current regime: TRENDING, regime score: 77, ADX: 31, EMA slope: 1.20%, ATR ratio: 0.95, ATR: 1.90/2.00)",
         }
       );
 

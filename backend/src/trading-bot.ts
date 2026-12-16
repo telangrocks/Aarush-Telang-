@@ -10177,6 +10177,12 @@ export class TradingBot {
                             payload: {
                               regime: symbolMarketRegime.regime,
                               score: symbolMarketRegime.score,
+                              regimeScore: symbolMarketRegime.score,
+                              adx: symbolMarketRegime.adx,
+                              emaSlopePct: symbolMarketRegime.emaSlopePct,
+                              atrExpansionRatio: symbolMarketRegime.atrExpansionRatio,
+                              currentAtr: symbolMarketRegime.currentAtr,
+                              baselineAtr: symbolMarketRegime.baselineAtr,
                               allowed: regimeAllowed.allowed,
                               reason: regimeAllowed.reason
                             }
@@ -10218,7 +10224,17 @@ export class TradingBot {
                               gate: arbitration.gate,
                               reason: arbitration.reasoning,
                               side: sig.type,
-                              timeframe: targetTimeframe
+                              timeframe: targetTimeframe,
+                              ...(arbitration.gate === 'REGIME_PROHIBITED' && symbolMarketRegime ? {
+                                regime: symbolMarketRegime.regime,
+                                regimeScore: symbolMarketRegime.score,
+                                score: symbolMarketRegime.score,
+                                adx: symbolMarketRegime.adx,
+                                emaSlopePct: symbolMarketRegime.emaSlopePct,
+                                atrExpansionRatio: symbolMarketRegime.atrExpansionRatio,
+                                currentAtr: symbolMarketRegime.currentAtr,
+                                baselineAtr: symbolMarketRegime.baselineAtr
+                              } : {})
                             }
                           });
                           await this.logAuditEvent(userId, 'ALERT_SKIPPED_ARBITRATION', {
