@@ -81,6 +81,36 @@ describe("emitHoldingTelemetry", () => {
     expect(tick.outputSummary.snapshotComplete).toBe(false);
   });
 
+  it("counts distinct positions when the working list contains a duplicate id", async () => {
+    const deps = makeDeps();
+    const duplicate = { id: "pos-btc", symbol: "BTC/USDT", side: "SELL", quantity: 0.001, remainingQty: 0.001, entryPrice: 0 };
+    await emitHoldingTelemetry({
+      deps,
+      activePositions: [POSITIONS[0], duplicate],
+      bybitPositions: [{ symbol: "BTC/USDT", side: "short", size: bn(0.001), entryPrice: bn(45384.5), stopLoss: bn(45970.8), takeProfit: bn(43932.6) }],
+      paginationComplete: true,
+      nowMs: 1_000_000,
+    });
+    const observed = deps.emitted.filter((e) => e.eventType === "HOLDING_OBSERVED");
+    const tick = deps.emitted.find((e) => e.eventType === "POSITION_MONITOR_TICK");
+    expect(observed.length).toBe(1);
+    expect(tick.outputSummary).toMatchObject({ openCount: 1, duplicateEntries: 1, exchangeConfirmedCount: 1, unmatchedCount: 0 });
+  });
+
+  it("falls back to a positive exchange entry price when internal entryPrice is 0", async () => {
+    const deps = makeDeps();
+    await emitHoldingTelemetry({
+      deps,
+      activePositions: [{ id: "pos-btc", symbol: "BTC/USDT", side: "SELL", quantity: 0.001, remainingQty: 0.001, entryPrice: 0 }],
+      bybitPositions: [{ symbol: "BTC/USDT", side: "short", size: bn(0.001), entryPrice: bn(45384.5), stopLoss: bn(45970.8), takeProfit: bn(43932.6) }],
+      paginationComplete: true,
+      nowMs: 1_000_000,
+    });
+    const observed = deps.emitted.find((e) => e.eventType === "HOLDING_OBSERVED");
+    expect(observed.outputSummary.entryPrice).toBe(45384.5);
+    expect(observed.outputSummary.side).toBe("short");
+  });
+
   it("emits tick with zero open positions and performs no exchange calls (read-only inputs only)", async () => {
     const deps = makeDeps();
     await emitHoldingTelemetry({ deps, activePositions: [], bybitPositions: [], paginationComplete: true, nowMs: 1_000_000 });

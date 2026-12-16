@@ -25,6 +25,17 @@ function toNumberOrNull(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function positiveNumberOrNull(...values: unknown[]): number | null {
+  let firstFinite: number | null = null;
+  for (const value of values) {
+    const parsed = toNumberOrNull(value);
+    if (parsed === null) continue;
+    if (firstFinite === null) firstFinite = parsed;
+    if (parsed > 0) return parsed;
+  }
+  return firstFinite;
+}
+
 function normalizeSide(side: unknown): string {
   const normalized = String(side ?? "").trim().toUpperCase();
   if (normalized === "BUY" || normalized === "LONG") return "long";
@@ -61,13 +72,24 @@ export async function emitHoldingTelemetry(input: {
 
   let missingSlTpCount = 0;
   let unmatchedCount = 0;
+  let exchangeConfirmedCount = 0;
 
+  const distinctById = new Map<string, any>();
+  let entriesWithId = 0;
   for (const pos of activePositions) {
     if (!pos?.id) continue;
+    entriesWithId += 1;
+    distinctById.set(String(pos.id), pos);
+  }
+  const distinctPositions = [...distinctById.values()];
+  const duplicateEntries = entriesWithId - distinctPositions.length;
+
+  for (const pos of distinctPositions) {
     const symbol = String(pos.symbol ?? "");
     const side = normalizeSide(pos.side);
     const exchangePos = bybitByKey.get(matchKey(symbol, pos.side));
     if (!exchangePos) unmatchedCount += 1;
+    else exchangeConfirmedCount += 1;
 
     const exchangeStopLoss = exchangePos ? toNumberOrNull(exchangePos.stopLoss ?? exchangePos.stop_loss) : null;
     const exchangeTakeProfit = exchangePos ? toNumberOrNull(exchangePos.takeProfit ?? exchangePos.take_profit) : null;
@@ -77,9 +99,14 @@ export async function emitHoldingTelemetry(input: {
     if (missingProtection) missingSlTpCount += 1;
 
     const qty = toNumberOrNull(pos.remainingQty ?? pos.quantity) ?? toNumberOrNull(pos.filledQty);
-    const entryPrice =
-      toNumberOrNull(pos.entryPrice ?? pos.avgEntryPrice ?? pos.price) ??
-      (exchangePos ? toNumberOrNull(exchangePos.entryPrice ?? exchangePos.avgPrice) : null);
+    const entryPrice = positiveNumberOrNull(
+      pos.entryPrice,
+      pos.avgEntryPrice,
+      pos.averageFillPrice,
+      pos.price,
+      exchangePos?.entryPrice,
+      exchangePos?.avgPrice,
+    );
 
     if (await shouldEmit(deps, `holding:observed:${pos.id}`, nowMs)) {
       await deps.emit({
@@ -131,7 +158,9 @@ export async function emitHoldingTelemetry(input: {
       status: missingSlTpCount > 0 ? "WARN" : "PASS",
       message: "Position monitor tick",
       outputSummary: {
-        openCount: activePositions.filter((p: any) => p?.id).length,
+        openCount: distinctPositions.length,
+        duplicateEntries,
+        exchangeConfirmedCount,
         missingSlTpCount,
         unmatchedCount,
         snapshotComplete: paginationComplete,

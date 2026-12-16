@@ -2,9 +2,11 @@ import { describe, it, expect, vi } from "vitest";
 import {
   resolveHoldingAdapter,
   createCycleCredentialLoader,
+  dedupeActivePositions,
   shouldFetchHoldingPositions,
   HOLDING_FETCH_MIN_INTERVAL_MS,
 } from "../HoldingAdapterResolver";
+import { reconcileHoldingPositions } from "../PositionReconciliationService";
 import { recoverHoldingState } from "../HoldingRestartRecovery";
 import { checkStagingExchangeEnvironment } from "../../monitoring/PipelineTelemetry";
 
@@ -13,14 +15,19 @@ const CREDS = { exchangeName: "bybit", apiKey: "k", secret: "s", environment: "d
 
 function makeFakeDb() {
   const statements: string[] = [];
+  const binds: any[][] = [];
   const stmt: any = {
     run: async () => ({ meta: { changes: 1 } }),
     all: async () => ({ results: [] }),
     first: async () => null,
   };
-  stmt.bind = () => stmt;
+  stmt.bind = (...args: any[]) => {
+    binds.push(args);
+    return stmt;
+  };
   return {
     statements,
+    binds,
     prepare(sql: string) {
       statements.push(sql);
       return stmt;
@@ -197,6 +204,45 @@ describe("shouldFetchHoldingPositions throttle", () => {
     expect(shouldFetchHoldingPositions(now - (HOLDING_FETCH_MIN_INTERVAL_MS - 1), now)).toBe(false);
     expect(shouldFetchHoldingPositions(now - HOLDING_FETCH_MIN_INTERVAL_MS, now)).toBe(true);
     expect(shouldFetchHoldingPositions(now - 120_000, now)).toBe(true);
+  });
+});
+
+describe("dedupeActivePositions (records-only duplicate fix)", () => {
+  it("keeps exactly one entry per id (last wins) and preserves id-less entries", () => {
+    const first = { id: "btc-1", entryPrice: 0 };
+    const last = { id: "btc-1", entryPrice: 45384.5 };
+    const other = { id: "eth-1", entryPrice: 2300 };
+    const noId = { entryPrice: 1 };
+    expect(dedupeActivePositions([first, other, last, noId])).toEqual([other, last, noId]);
+    expect(dedupeActivePositions([])).toEqual([]);
+  });
+});
+
+describe("reconcileHoldingPositions side normalization (SELL/BUY vs short/long)", () => {
+  it("matches internal SELL to exchange short and inserts no orphan", async () => {
+    const db = makeFakeDb();
+    await reconcileHoldingPositions({
+      env: { ENABLE_HOLDING_MANAGER: "true", DB: db },
+      activePositions: [
+        { id: "7eaf65bb-4c67-4982-abf2-45c1b0fb3cbf", symbol: "BTC/USDT", side: "SELL", quantity: 0.001, remainingQty: 0.001, strategy: "Momentum_NEW" },
+      ],
+      bybitPositions: [{ symbol: "BTC/USDT", side: "short", category: "linear", size: { toNumber: () => 0.001 } }],
+      paginationComplete: true,
+    });
+    expect(db.statements.some((s) => s.includes("INSERT OR IGNORE"))).toBe(false);
+    expect(db.binds.some((args) => args[10] === "HOLDING")).toBe(true);
+  });
+
+  it("matches internal BUY to exchange long", async () => {
+    const db = makeFakeDb();
+    await reconcileHoldingPositions({
+      env: { ENABLE_HOLDING_MANAGER: "true", DB: db },
+      activePositions: [{ id: "pos-1", symbol: "ETH/USDT", side: "BUY", quantity: 2, remainingQty: 2, strategy: "s1" }],
+      bybitPositions: [{ symbol: "ETH/USDT", side: "long", category: "linear", size: { toNumber: () => 2 } }],
+      paginationComplete: true,
+    });
+    expect(db.statements.some((s) => s.includes("INSERT OR IGNORE"))).toBe(false);
+    expect(db.binds.some((args) => args[10] === "HOLDING")).toBe(true);
   });
 });
 

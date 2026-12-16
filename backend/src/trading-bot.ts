@@ -22,7 +22,7 @@ import { StructuredLogger } from './infrastructure/telemetry/Telemetry';
 import { UnifiedError } from './exchanges/models/UnifiedError';
 import { resolveCanonicalRoutingRegion } from './utils/region';
 import { ReconciliationEngine } from './engine/reconciliation/ReconciliationEngine';
-import { createCycleCredentialLoader, resolveHoldingAdapter, shouldFetchHoldingPositions } from './infrastructure/position/HoldingAdapterResolver';
+import { createCycleCredentialLoader, dedupeActivePositions, resolveHoldingAdapter, shouldFetchHoldingPositions } from './infrastructure/position/HoldingAdapterResolver';
 import { FinalDispatchSafetyGate } from './engine/safety/FinalDispatchSafetyGate';
 import { ExecutionPriceValidator } from './engine/safety/ExecutionPriceValidator';
 import { BybitAdapter } from './infrastructure/exchange/adapters/BybitAdapter';
@@ -1062,7 +1062,7 @@ export class TradingBot {
         this.runtimeState.monitoredSymbols = [];
       }
 
-      this.runtimeState.activePositions = (await getVal('activePositions')) || [];
+      this.runtimeState.activePositions = dedupeActivePositions((await getVal('activePositions')) || []);
       const storedAlerts: TradeAlert[] = (await getVal('alerts')) || [];
       const { alerts: normalizedAlerts, modified: alertsModified } = this.normalizeAlertsRecovery(storedAlerts);
       this.runtimeState.alerts = normalizedAlerts;
@@ -3153,7 +3153,7 @@ export class TradingBot {
                     userId,
                     symbol: dbPos?.symbol || intentObj.symbol,
                     side: dbPos?.side || intentObj.side,
-                    entryPrice: dbPos?.entry_price || (intentObj.price ? parseFloat(intentObj.price) : 0),
+                    entryPrice: dbPos?.entry_price || dbPos?.average_fill_price || (intentObj.price ? parseFloat(intentObj.price) : 0),
                     targetEntryPrice: dbPos?.target_entry_price || dbPos?.entry_price || (intentObj.price ? parseFloat(intentObj.price) : 0),
                     averageFillPrice: avgPrice > 0 ? avgPrice : (dbPos?.average_fill_price || null),
                     quantity: dbPos?.quantity || (intentObj.qty ? parseFloat(intentObj.qty) : 0),
@@ -5997,8 +5997,8 @@ export class TradingBot {
 
               // Note: trade_execution_audit insert omitted per design conformance (zero permanent trade-history retention)
 
-              // Synchronize activePositions in DO runtime state and storage
-              const updatedActivePositions = this.runtimeState.activePositions || [];
+              // Synchronize activePositions in DO runtime state and storage (dedupe by id: never list the same position twice)
+              const updatedActivePositions = (this.runtimeState.activePositions || []).filter((p: any) => p && p.id !== positionData.id);
               updatedActivePositions.push({
                 id: positionData.id,
                 alertId: positionData.id,

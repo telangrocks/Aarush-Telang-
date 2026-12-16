@@ -76,6 +76,26 @@ export function createCycleCredentialLoader<T>(
   };
 }
 
+export function dedupeActivePositions<T extends { id?: unknown }>(positions: T[]): T[] {
+  const byId = new Map<string, T>();
+  const result: T[] = [];
+  for (const pos of positions || []) {
+    const id = (pos as any)?.id;
+    if (id === null || id === undefined || id === "") {
+      result.push(pos);
+      continue;
+    }
+    const key = String(id);
+    if (byId.has(key)) {
+      const prevIndex = result.indexOf(byId.get(key) as T);
+      if (prevIndex >= 0) result.splice(prevIndex, 1);
+    }
+    byId.set(key, pos);
+    result.push(pos);
+  }
+  return result;
+}
+
 export const HOLDING_FETCH_MIN_INTERVAL_MS = 60_000;
 
 export function shouldFetchHoldingPositions(

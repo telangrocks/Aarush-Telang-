@@ -7,6 +7,17 @@ export interface ReconcileInput {
   paginationComplete: boolean;
 }
 
+export function normalizeSideKey(side: unknown): string {
+  const normalized = String(side ?? "").trim().toUpperCase();
+  if (normalized === "BUY" || normalized === "LONG") return "long";
+  if (normalized === "SELL" || normalized === "SHORT") return "short";
+  return normalized.toLowerCase();
+}
+
+function holdingMatchKey(category: unknown, symbol: unknown, side: unknown, positionIdx: unknown): string {
+  return `${category || "linear"}|${symbol}|${normalizeSideKey(side)}|${positionIdx ?? ""}`;
+}
+
 export async function reconcileHoldingPositions(input: ReconcileInput): Promise<void> {
   const { env, activePositions, bybitPositions, paginationComplete } = input;
   if (env?.ENABLE_HOLDING_MANAGER !== "true") return;
@@ -19,14 +30,14 @@ export async function reconcileHoldingPositions(input: ReconcileInput): Promise<
   // Group internal by composite key
   const groups = new Map<string, any[]>();
   for (const p of activePositions || []) {
-    const key = `${p.category || "linear"}|${p.symbol}|${p.side}|${p.positionIdx ?? ""}`;
+    const key = holdingMatchKey(p.category, p.symbol, p.side, p.positionIdx);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(p);
   }
 
   for (const [key, members] of groups) {
     const candidates = (bybitPositions || []).filter(
-      (b) => `${b.category || "linear"}|${b.symbol}|${b.side}|${b.positionIdx ?? ""}` === key,
+      (b) => holdingMatchKey(b.category, b.symbol, b.side, b.positionIdx) === key,
     );
     if (candidates.length !== 1) {
       for (const m of members) {
@@ -90,7 +101,7 @@ export async function reconcileHoldingPositions(input: ReconcileInput): Promise<
 
   // Orphan detection
   for (const b of bybitPositions || []) {
-    const key = `${b.category || "linear"}|${b.symbol}|${b.side}|${b.positionIdx ?? ""}`;
+    const key = holdingMatchKey(b.category, b.symbol, b.side, b.positionIdx);
     const hasInternal = [...groups.keys()].includes(key);
     if (!hasInternal) {
       await repo.insertOrphan(String(b.symbol) + "|" + String(b.side), "unknown");
