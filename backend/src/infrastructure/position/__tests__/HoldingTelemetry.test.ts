@@ -1,0 +1,103 @@
+import { describe, it, expect, vi } from "vitest";
+import { emitHoldingTelemetry, emitHoldingError, HOLDING_TELEMETRY_THROTTLE_MS } from "../HoldingTelemetry";
+
+function makeDeps() {
+  const emitted: any[] = [];
+  const store = new Map<string, number>();
+  return {
+    emitted,
+    store,
+    emit(input: any) {
+      emitted.push(input);
+    },
+    async getLastEmittedAt(key: string) {
+      return store.get(key) ?? null;
+    },
+    async putEmittedAt(key: string, ts: number) {
+      store.set(key, ts);
+    },
+  };
+}
+
+const bn = (v: number) => ({ toNumber: () => v });
+
+const POSITIONS = [
+  { id: "pos-btc", symbol: "BTC/USDT", side: "BUY", quantity: 0.001, remainingQty: 0.001, entryPrice: 45000 },
+  { id: "pos-eth", symbol: "ETH/USDT", side: "SELL", quantity: 2, remainingQty: 2, entryPrice: 2300 },
+];
+
+const BYBIT_OK = [
+  { symbol: "BTC/USDT", side: "long", size: bn(0.001), entryPrice: bn(45010), stopLoss: bn(45500), takeProfit: bn(44000) },
+  { symbol: "ETH/USDT", side: "short", size: bn(2), entryPrice: bn(2301), stopLoss: bn(2350) },
+];
+
+describe("emitHoldingTelemetry", () => {
+  it("emits HOLDING_OBSERVED per position with exchange SL/TP and one POSITION_MONITOR_TICK", async () => {
+    const deps = makeDeps();
+    await emitHoldingTelemetry({ deps, activePositions: POSITIONS, bybitPositions: BYBIT_OK, paginationComplete: true, nowMs: 1_000_000 });
+    const observed = deps.emitted.filter((e) => e.eventType === "HOLDING_OBSERVED");
+    const ticks = deps.emitted.filter((e) => e.eventType === "POSITION_MONITOR_TICK");
+    expect(observed.length).toBe(2);
+    expect(observed[0].outputSummary).toMatchObject({
+      positionId: "pos-btc",
+      symbol: "BTC/USDT",
+      side: "long",
+      exchangeStopLoss: 45500,
+      exchangeTakeProfit: 44000,
+      exchangeMatched: true,
+    });
+    expect(ticks.length).toBe(1);
+    expect(ticks[0].outputSummary.openCount).toBe(2);
+  });
+
+  it("emits PROTECTION_MISSING at ERROR when exchange TP is absent, and counts it in the tick", async () => {
+    const deps = makeDeps();
+    await emitHoldingTelemetry({ deps, activePositions: POSITIONS, bybitPositions: BYBIT_OK, paginationComplete: true, nowMs: 1_000_000 });
+    const missing = deps.emitted.filter((e) => e.eventType === "PROTECTION_MISSING");
+    const tick = deps.emitted.find((e) => e.eventType === "POSITION_MONITOR_TICK");
+    expect(missing.length).toBe(1);
+    expect(missing[0].severity).toBe("ERROR");
+    expect(missing[0].outputSummary).toMatchObject({ positionId: "pos-eth", missingTakeProfit: true, missingStopLoss: false });
+    expect(tick.outputSummary.missingSlTpCount).toBe(1);
+    expect(tick.status).toBe("WARN");
+  });
+
+  it("throttles to once per 60s per position and tick, then re-emits after the window", async () => {
+    const deps = makeDeps();
+    const t0 = 1_000_000;
+    await emitHoldingTelemetry({ deps, activePositions: POSITIONS, bybitPositions: BYBIT_OK, paginationComplete: true, nowMs: t0 });
+    const firstCount = deps.emitted.length;
+    await emitHoldingTelemetry({ deps, activePositions: POSITIONS, bybitPositions: BYBIT_OK, paginationComplete: true, nowMs: t0 + 30_000 });
+    expect(deps.emitted.length).toBe(firstCount);
+    await emitHoldingTelemetry({ deps, activePositions: POSITIONS, bybitPositions: BYBIT_OK, paginationComplete: true, nowMs: t0 + HOLDING_TELEMETRY_THROTTLE_MS });
+    expect(deps.emitted.length).toBeGreaterThan(firstCount);
+  });
+
+  it("does not raise PROTECTION_MISSING on an incomplete snapshot", async () => {
+    const deps = makeDeps();
+    await emitHoldingTelemetry({ deps, activePositions: POSITIONS, bybitPositions: BYBIT_OK, paginationComplete: false, nowMs: 1_000_000 });
+    expect(deps.emitted.some((e) => e.eventType === "PROTECTION_MISSING")).toBe(false);
+    const tick = deps.emitted.find((e) => e.eventType === "POSITION_MONITOR_TICK");
+    expect(tick.outputSummary.snapshotComplete).toBe(false);
+  });
+
+  it("emits tick with zero open positions and performs no exchange calls (read-only inputs only)", async () => {
+    const deps = makeDeps();
+    await emitHoldingTelemetry({ deps, activePositions: [], bybitPositions: [], paginationComplete: true, nowMs: 1_000_000 });
+    expect(deps.emitted.length).toBe(1);
+    expect(deps.emitted[0].eventType).toBe("POSITION_MONITOR_TICK");
+    expect(deps.emitted[0].outputSummary.openCount).toBe(0);
+  });
+});
+
+describe("emitHoldingError", () => {
+  it("emits HOLDING_ERROR at ERROR level, throttled to once per minute", async () => {
+    const deps = makeDeps();
+    const emitSpy = vi.spyOn(deps, "emit");
+    await emitHoldingError(deps, new Error("db exploded"), 1_000_000);
+    await emitHoldingError(deps, new Error("db exploded again"), 1_010_000);
+    expect(emitSpy).toHaveBeenCalledTimes(1);
+    expect(deps.emitted[0]).toMatchObject({ eventType: "HOLDING_ERROR", severity: "ERROR", status: "FAIL" });
+    expect(deps.emitted[0].outputSummary.error).toContain("db exploded");
+  });
+});

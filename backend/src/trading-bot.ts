@@ -8617,6 +8617,11 @@ export class TradingBot {
         // Runs only after WAL pending-position sync. Exchange reads throttled to at most one
         // fetchPositions per 60s per user; the single snapshot is shared with recovery/reconcile.
         if ((this.env as any).ENABLE_HOLDING_MANAGER === 'true') {
+          const holdingTelemetryDeps = {
+            emit: (input: any) => emitStageSpan({ stage: 8, tier: 'TIER_1', component: 'position-holding', ...input }),
+            getLastEmittedAt: async (key: string) => (await this.state.storage.get<number>(key)) ?? null,
+            putEmittedAt: async (key: string, ts: number) => { await this.state.storage.put(key, ts); },
+          };
           try {
             const holdingUserId = (this.runtimeState.userId as string) || (await this.state.storage.get<string>('userId'));
             const holdingCreds = holdingUserId ? await getCycleCredentials(holdingUserId) : null;
@@ -8650,8 +8655,21 @@ export class TradingBot {
             }
             await recoverHoldingState(this.env, holdingAdapter, this.runtimeState.activePositions || [], holdingSnapshot);
             await observeHoldingPositions(this.env, this.runtimeState.activePositions || []);
+            if (holdingSnapshot && holdingSnapshot.paginationComplete) {
+              const { emitHoldingTelemetry } = await import('./infrastructure/position/HoldingTelemetry');
+              await emitHoldingTelemetry({
+                deps: holdingTelemetryDeps,
+                activePositions: this.runtimeState.activePositions || [],
+                bybitPositions: holdingSnapshot.bybitPositions,
+                paginationComplete: true,
+              });
+            }
           } catch (e) {
             console.warn('[PositionHoldingManager] holding pipeline failed (non-fatal):', e);
+            try {
+              const { emitHoldingError } = await import('./infrastructure/position/HoldingTelemetry');
+              await emitHoldingError(holdingTelemetryDeps, e);
+            } catch { /* telemetry failure must never affect the trading cycle */ }
           }
         }
 
