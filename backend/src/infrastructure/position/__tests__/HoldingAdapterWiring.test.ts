@@ -7,6 +7,7 @@ import {
   HOLDING_FETCH_MIN_INTERVAL_MS,
 } from "../HoldingAdapterResolver";
 import { reconcileHoldingPositions } from "../PositionReconciliationService";
+import { observeHoldingPositions } from "../HoldingObservationHook";
 import { recoverHoldingState } from "../HoldingRestartRecovery";
 import { checkStagingExchangeEnvironment } from "../../monitoring/PipelineTelemetry";
 
@@ -243,6 +244,30 @@ describe("reconcileHoldingPositions side normalization (SELL/BUY vs short/long)"
     });
     expect(db.statements.some((s) => s.includes("INSERT OR IGNORE"))).toBe(false);
     expect(db.binds.some((args) => args[10] === "HOLDING")).toBe(true);
+  });
+});
+
+describe("observeHoldingPositions field mapping (Phase 0 fix)", () => {
+  it("reads timeframe/enteredAt from working-list entries (not entryTimeframe/openedAt)", async () => {
+    const db = makeFakeDb();
+    const openedMs = Date.parse("2026-12-16T02:00:00.000Z");
+    await observeHoldingPositions(
+      { ENABLE_HOLDING_MANAGER: "true", DB: db },
+      [{ id: "pos-1", symbol: "BTC/USDT", side: "SELL", quantity: 0.001, remainingQty: 0.001, strategy: "Momentum_NEW", timeframe: "5m", enteredAt: openedMs }]
+    );
+    const upsertBind = db.binds[0];
+    expect(upsertBind[2]).toBe("5m");
+    expect(upsertBind[3]).toBe(openedMs);
+  });
+
+  it("accepts ISO-string enteredAt and falls back to legacy field names", async () => {
+    const db = makeFakeDb();
+    await observeHoldingPositions(
+      { ENABLE_HOLDING_MANAGER: "true", DB: db },
+      [{ id: "pos-2", symbol: "ETH/USDT", side: "BUY", quantity: 1, strategy: "Breakout", entryTimeframe: "15m", openedAt: "2026-12-16T01:00:00.000Z" }]
+    );
+    expect(db.binds[0][2]).toBe("15m");
+    expect(db.binds[0][3]).toBe(Date.parse("2026-12-16T01:00:00.000Z"));
   });
 });
 

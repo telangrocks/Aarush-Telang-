@@ -1449,6 +1449,7 @@ export class BybitAdapter extends BaseExchangeAdapter {
       orderPrice: parseFloat(item.orderPrice || '0'),
       orderType: item.orderType,
       execType: item.execType,
+      stopOrderType: item.stopOrderType,
       closedPnl: parseFloat(item.closedPnl || '0'),
       avgEntryPrice: parseFloat(item.avgEntryPrice || '0'),
       avgExitPrice: parseFloat(item.avgExitPrice || '0'),

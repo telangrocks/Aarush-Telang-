@@ -45,8 +45,8 @@ export async function reconcileHoldingPositions(input: ReconcileInput): Promise<
         await repo.upsertState({
           id: String(m.id),
           strategyId: String(m.strategy || "unknown"),
-          entryTimeframe: m.entryTimeframe ?? null,
-          openedAt: typeof m.openedAt === "number" ? m.openedAt : null,
+          entryTimeframe: m.timeframe ?? m.entryTimeframe ?? null,
+          openedAt: typeof m.enteredAt === "number" && Number.isFinite(m.enteredAt) ? m.enteredAt : typeof m.enteredAt === "string" && m.enteredAt.trim() !== "" && !Number.isNaN(Date.parse(m.enteredAt)) ? Date.parse(m.enteredAt) : typeof m.openedAt === "number" && Number.isFinite(m.openedAt) ? m.openedAt : typeof m.openedAt === "string" && m.openedAt.trim() !== "" && !Number.isNaN(Date.parse(m.openedAt)) ? Date.parse(m.openedAt) : null,
           filledQty: Number(m.quantity || 0),
           remainingQty: Number(m.remainingQty ?? m.quantity ?? 0),
           status: "RECONCILING",

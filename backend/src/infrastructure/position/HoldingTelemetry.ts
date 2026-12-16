@@ -36,7 +36,7 @@ function positiveNumberOrNull(...values: unknown[]): number | null {
   return firstFinite;
 }
 
-function normalizeSide(side: unknown): string {
+export function normalizeSide(side: unknown): string {
   const normalized = String(side ?? "").trim().toUpperCase();
   if (normalized === "BUY" || normalized === "LONG") return "long";
   if (normalized === "SELL" || normalized === "SHORT") return "short";
@@ -60,6 +60,7 @@ export async function emitHoldingTelemetry(input: {
   bybitPositions: any[];
   paginationComplete: boolean;
   nowMs?: number;
+  forceTick?: boolean;
 }): Promise<void> {
   const { deps, paginationComplete } = input;
   const nowMs = input.nowMs ?? Date.now();
@@ -151,7 +152,8 @@ export async function emitHoldingTelemetry(input: {
     }
   }
 
-  if (await shouldEmit(deps, "holding:tick", nowMs)) {
+  const tickAllowed = input.forceTick ? (await deps.putEmittedAt("holding:tick", nowMs), true) : await shouldEmit(deps, "holding:tick", nowMs);
+  if (tickAllowed) {
     await deps.emit({
       eventType: "POSITION_MONITOR_TICK",
       severity: "INFO",
@@ -179,5 +181,61 @@ export async function emitHoldingError(deps: HoldingTelemetryDeps, error: unknow
     status: "FAIL",
     message: "Holding pipeline failure (non-fatal)",
     outputSummary: { error: message.slice(0, 500) },
+  });
+}
+
+export interface TimeLimitEventFields {
+  positionId: string;
+  symbol: string | null;
+  side: string;
+  strategyId: string;
+  timeframe: string | null;
+  heldMinutes: number | null;
+  nowMs: number;
+}
+
+export async function emitTimeLimitReached(
+  deps: HoldingTelemetryDeps,
+  fields: TimeLimitEventFields & { maxHoldMinutes: number }
+): Promise<void> {
+  if (!(await shouldEmit(deps, `holding:timelimit:${fields.positionId}`, fields.nowMs))) return;
+  await deps.emit({
+    eventType: "TIME_LIMIT_REACHED",
+    severity: "WARNING",
+    status: "WARN",
+    symbol: fields.symbol ?? undefined,
+    message: "Position held beyond its max hold time (warn-only)",
+    outputSummary: {
+      positionId: fields.positionId,
+      symbol: fields.symbol,
+      side: fields.side,
+      strategyId: fields.strategyId,
+      timeframe: fields.timeframe,
+      heldMinutes: fields.heldMinutes,
+      maxHoldMinutes: fields.maxHoldMinutes,
+    },
+  });
+}
+
+export async function emitEodLimitReached(
+  deps: HoldingTelemetryDeps,
+  fields: TimeLimitEventFields & { eodTimeIst: string }
+): Promise<void> {
+  if (!(await shouldEmit(deps, `holding:eod:${fields.positionId}`, fields.nowMs))) return;
+  await deps.emit({
+    eventType: "EOD_LIMIT_REACHED",
+    severity: "WARNING",
+    status: "WARN",
+    symbol: fields.symbol ?? undefined,
+    message: "End-of-day time reached with position still open (warn-only)",
+    outputSummary: {
+      positionId: fields.positionId,
+      symbol: fields.symbol,
+      side: fields.side,
+      strategyId: fields.strategyId,
+      timeframe: fields.timeframe,
+      heldMinutes: fields.heldMinutes,
+      eodTimeIst: fields.eodTimeIst,
+    },
   });
 }

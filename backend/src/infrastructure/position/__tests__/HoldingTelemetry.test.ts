@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { emitHoldingTelemetry, emitHoldingError, HOLDING_TELEMETRY_THROTTLE_MS } from "../HoldingTelemetry";
+import { emitHoldingTelemetry, emitHoldingError, emitTimeLimitReached, emitEodLimitReached, HOLDING_TELEMETRY_THROTTLE_MS } from "../HoldingTelemetry";
 
 function makeDeps() {
   const emitted: any[] = [];
@@ -117,6 +117,39 @@ describe("emitHoldingTelemetry", () => {
     expect(deps.emitted.length).toBe(1);
     expect(deps.emitted[0].eventType).toBe("POSITION_MONITOR_TICK");
     expect(deps.emitted[0].outputSummary.openCount).toBe(0);
+  });
+
+  it("forceTick emits the final openCount=0 tick even inside the throttle window", async () => {
+    const deps = makeDeps();
+    await emitHoldingTelemetry({ deps, activePositions: [], bybitPositions: [], paginationComplete: true, nowMs: 1_000_000 });
+    await emitHoldingTelemetry({ deps, activePositions: [], bybitPositions: [], paginationComplete: false, nowMs: 1_010_000 });
+    await emitHoldingTelemetry({ deps, activePositions: [], bybitPositions: [], paginationComplete: false, nowMs: 1_020_000, forceTick: true });
+    const ticks = deps.emitted.filter((e) => e.eventType === "POSITION_MONITOR_TICK");
+    expect(ticks.length).toBe(2);
+    expect(ticks[1].outputSummary).toMatchObject({ openCount: 0, snapshotComplete: false });
+  });
+});
+
+describe("emitTimeLimitReached / emitEodLimitReached (warn-only)", () => {
+  it("emits TIME_LIMIT_REACHED throttled per position", async () => {
+    const deps = makeDeps();
+    const fields = { positionId: "pos-1", symbol: "BTC/USDT", side: "short", strategyId: "ScalperV2", timeframe: "5m", heldMinutes: 20, maxHoldMinutes: 15, nowMs: 1_000_000 };
+    await emitTimeLimitReached(deps, fields);
+    await emitTimeLimitReached(deps, { ...fields, nowMs: 1_010_000 });
+    await emitTimeLimitReached(deps, { ...fields, positionId: "pos-2", nowMs: 1_010_000 });
+    expect(deps.emitted.length).toBe(2);
+    expect(deps.emitted[0]).toMatchObject({ eventType: "TIME_LIMIT_REACHED", severity: "WARNING", status: "WARN" });
+    expect(deps.emitted[0].outputSummary).toMatchObject({ heldMinutes: 20, maxHoldMinutes: 15, strategyId: "ScalperV2" });
+  });
+
+  it("emits EOD_LIMIT_REACHED throttled per position", async () => {
+    const deps = makeDeps();
+    const fields = { positionId: "pos-1", symbol: "ETH/USDT", side: "long", strategyId: "Momentum", timeframe: "5m", heldMinutes: 200, eodTimeIst: "23:30", nowMs: 2_000_000 };
+    await emitEodLimitReached(deps, fields);
+    await emitEodLimitReached(deps, { ...fields, nowMs: 2_010_000 });
+    expect(deps.emitted.length).toBe(1);
+    expect(deps.emitted[0].eventType).toBe("EOD_LIMIT_REACHED");
+    expect(deps.emitted[0].outputSummary.eodTimeIst).toBe("23:30");
   });
 });
 

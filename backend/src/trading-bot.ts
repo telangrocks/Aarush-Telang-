@@ -23,6 +23,7 @@ import { UnifiedError } from './exchanges/models/UnifiedError';
 import { resolveCanonicalRoutingRegion } from './utils/region';
 import { ReconciliationEngine } from './engine/reconciliation/ReconciliationEngine';
 import { createCycleCredentialLoader, dedupeActivePositions, resolveHoldingAdapter, shouldFetchHoldingPositions } from './infrastructure/position/HoldingAdapterResolver';
+import { deriveCloseReason, evaluateHoldingTimeLimits, getEodEntryBlock, getEodTimeIst, markHoldingPositionClosed, normalizeHoldingStrategyId, parseTimeToMs } from './infrastructure/position/HoldingLifecycle';
 import { FinalDispatchSafetyGate } from './engine/safety/FinalDispatchSafetyGate';
 import { ExecutionPriceValidator } from './engine/safety/ExecutionPriceValidator';
 import { BybitAdapter } from './infrastructure/exchange/adapters/BybitAdapter';
@@ -4393,6 +4394,28 @@ export class TradingBot {
               }), { status: 409 }); // 409 Conflict
             }
 
+            // Phase 1 Safety Gate: End-of-Day Entry Block (HOLDING_TIME_LIMIT_MODE warn/close)
+            const eodExecBlock = getEodEntryBlock(this.env, String((target as any).strategy || ''), Date.now());
+            if (eodExecBlock.blocked) {
+              const eodExecDetail = eodExecBlock.scope === 'AFTER_EOD'
+                ? `Execution blocked at/after EOD ${getEodTimeIst(this.env)} IST`
+                : `Execution blocked: max hold would pass EOD ${getEodTimeIst(this.env)} IST`;
+              console.error(`[SAFETY_GATE: LEVEL_2] Rejected trade execution for ${orderSymbol}: ${eodExecDetail}`);
+              await this.logAuditEvent(userId, 'TRADE_REJECTED_EOD_ENTRY_BLOCK', {
+                symbol: orderSymbol,
+                strategy: (target as any).strategy || null,
+                scope: eodExecBlock.scope,
+                maxHoldMs: eodExecBlock.maxHoldMs,
+                reason: eodExecDetail
+              });
+              await releasePreReservation('EOD_ENTRY_BLOCKED');
+              return new Response(JSON.stringify({
+                success: false,
+                error: 'EOD_ENTRY_BLOCKED',
+                message: 'Execution blocked by the end-of-day holding rule (23:30 IST).'
+              }), { status: 409 });
+            }
+
             // Phase 1 Safety Gate: Validate Alert Position Size (Fail Closed on Missing/Invalid)
             const proposedNotional = Number(target.positionSize);
             if (!target.positionSize || typeof proposedNotional !== 'number' || isNaN(proposedNotional) || proposedNotional <= 0) {
@@ -8080,7 +8103,9 @@ export class TradingBot {
                 qty: fillQty,
                 exitPrice: exitP,
                 realizedPnl: pnl,
-                timestamp: m.updatedTime
+                timestamp: m.updatedTime,
+                stopOrderType: m.stopOrderType,
+                execType: m.execType,
               });
             }
           }
@@ -8133,6 +8158,7 @@ export class TradingBot {
       }
     }
 
+    const derivedCloseReason = deriveCloseReason(fillsList, position);
     const closureMetadata = {
       positionId,
       symbol: position.symbol,
@@ -8142,7 +8168,7 @@ export class TradingBot {
       closePrice: closePriceVal,
       closedQty: closedQtyVal,
       fills: fillsList,
-      closeReason: evidenceStatus === 'VERIFIED_EXCHANGE_RECORD' ? 'exchange_closed_pnl' : 'exchange_position_flat',
+      closeReason: derivedCloseReason,
       closedAt: nowIso
     };
 
@@ -8215,6 +8241,60 @@ export class TradingBot {
     const updatedActive = (this.runtimeState.activePositions || []).filter((p: any) => p && p.id !== positionId);
     this.runtimeState.activePositions = updatedActive;
     await this.persistState('activePositions', updatedActive);
+
+    // 7b. Holding records + close observability (records-only; failure never blocks finalization above)
+    try {
+      await markHoldingPositionClosed(this.env.DB, {
+        positionId,
+        closeReason: derivedCloseReason,
+        realizedPnl: realizedPnlVal,
+        filledCount: fillsList.length,
+        closedAtIso: nowIso,
+      });
+    } catch (holdingCloseErr) {
+      console.warn(`[HOLDING_CLOSE_ERR] Failed to mark holding position closed for ${positionId}:`, holdingCloseErr);
+    }
+    try {
+      const entryMsForClose = parseTimeToMs(position.created_at ?? position.entry_at ?? position.enteredAt);
+      const closeMsForClose = parseTimeToMs(nowIso);
+      emitStageSpan({
+        stage: 8,
+        tier: 'TIER_1',
+        component: 'position-holding',
+        sourceFile: 'backend/src/trading-bot.ts',
+        eventType: 'POSITION_CLOSED',
+        status: 'PASS',
+        severity: 'INFO',
+        symbol: position.symbol,
+        strategyId: position.strategy ? normalizeHoldingStrategyId(position.strategy) : undefined,
+        message: `Position closed (${derivedCloseReason})`,
+        outputSummary: {
+          positionId,
+          symbol: position.symbol ?? null,
+          side: String(position.side || '').toUpperCase() === 'SELL' ? 'short' : String(position.side || '').toUpperCase() === 'BUY' ? 'long' : String(position.side || '').toLowerCase(),
+          closeReason: derivedCloseReason,
+          closePrice: closePriceVal,
+          realizedPnl: realizedPnlVal,
+          closedQty: closedQtyVal,
+          heldMinutes: entryMsForClose !== null && closeMsForClose !== null ? Math.round((closeMsForClose - entryMsForClose) / 60_000) : null,
+          evidenceStatus,
+        },
+      } as any);
+      const { emitHoldingTelemetry: emitFinalTick } = await import('./infrastructure/position/HoldingTelemetry');
+      await emitFinalTick({
+        deps: {
+          emit: (span: any) => { emitStageSpan({ stage: 8, tier: 'TIER_1', component: 'position-holding', sourceFile: 'backend/src/trading-bot.ts', ...span } as any); },
+          getLastEmittedAt: async (key: string) => (await this.state.storage.get<number>(key)) ?? null,
+          putEmittedAt: async (key: string, ts: number) => { await this.state.storage.put(key, ts); },
+        },
+        activePositions: updatedActive,
+        bybitPositions: [],
+        paginationComplete: false,
+        forceTick: true,
+      });
+    } catch (closeTelemetryErr) {
+      console.warn(`[POSITION_CLOSED_TELEMETRY_ERR]`, closeTelemetryErr);
+    }
 
     // 8. Deferred Closed-PnL Backfill Queue:
     // If Bybit's closed-pnl ledger had not yet indexed a sub-second-old SL/TP exit, enqueue bounded
@@ -8294,6 +8374,8 @@ export class TradingBot {
                   exitPrice: exitP,
                   realizedPnl: pnl,
                   timestamp: m.updatedTime,
+                  stopOrderType: m.stopOrderType,
+                  execType: m.execType,
                 });
               }
             }
@@ -8314,7 +8396,7 @@ export class TradingBot {
                 closePrice: sumWeightedPrice / sumClosedSize,
                 closedQty: sumClosedSize,
                 fills: candidateFills,
-                closeReason: 'exchange_closed_pnl',
+                closeReason: deriveCloseReason(candidateFills, {}),
                 closedAt: closedAtIso,
               };
               await this.env.DB.prepare(
@@ -8670,6 +8752,15 @@ export class TradingBot {
                 bybitPositions: holdingSnapshot.bybitPositions,
                 paginationComplete: true,
               });
+            }
+            try {
+              await evaluateHoldingTimeLimits({
+                env: this.env,
+                deps: holdingTelemetryDeps,
+                activePositions: this.runtimeState.activePositions || [],
+              });
+            } catch (timeLimitErr) {
+              console.warn('[HoldingTimeLimits] time-limit evaluation failed (non-fatal):', timeLimitErr);
             }
           } catch (e) {
             console.warn('[PositionHoldingManager] holding pipeline failed (non-fatal):', e);
@@ -10136,6 +10227,45 @@ export class TradingBot {
                             gate: arbitration.gate,
                             reason: arbitration.reasoning
                           });
+                          continue; // Candidate-specific failure -> falls back to next registered strategy
+                        }
+
+                        // GATE 4.6: End-of-Day Entry Block (blocks after HOLDING_EOD_TIME_IST and entries whose max hold would pass it)
+                        const eodEntryBlock = getEodEntryBlock(this.env, result.strategyId, Date.now());
+                        if (eodEntryBlock.blocked) {
+                          const eodDetail = eodEntryBlock.scope === 'AFTER_EOD'
+                            ? `Entries blocked at/after EOD ${getEodTimeIst(this.env)} IST`
+                            : `Entry blocked: max hold would pass EOD ${getEodTimeIst(this.env)} IST`;
+                          legacySuppressionInfo = { isLegacySuppressedByGate: true, suppressionGate: 'EOD_ENTRY_BLOCKED' };
+                          recordStrategyStatus(result.strategyId, 'BLOCKED_BY_EXISTING_GATE', 'EOD_ENTRY_BLOCKED', { timeframe: targetTimeframe, signalType: sig.type, gateDetail: eodDetail });
+                          await this.recordStrategyGateRejection(
+                            currentNorm,
+                            result.strategyId,
+                            targetTimeframe,
+                            candidateCandleTs,
+                            'EOD_ENTRY_BLOCKED',
+                            Date.now(),
+                            { confidenceScore: Math.round(result.confidenceScore || 0), signalType: sig.type, detail: `${eodDetail} (scope=${eodEntryBlock.scope}, maxHoldMs=${eodEntryBlock.maxHoldMs})` }
+                          );
+                          console.warn(`[SAFETY_GATE: LEVEL_1] Suppressed TradeAlert for ${currentSymbol} (${result.strategyId}): ${eodDetail}`);
+                          this.telemetrySink.emit({
+                            userId,
+                            category: 'SAFETY',
+                            component: 'TradingBot',
+                            eventName: 'FINAL_DISPATCH_GATE',
+                            severity: 'WARN',
+                            cycleId,
+                            symbol: currentSymbol,
+                            strategyId: result.strategyId,
+                            payload: { passed: false, gate: 'EOD_ENTRY_BLOCKED', reason: eodDetail, side: sig.type, timeframe: targetTimeframe, scope: eodEntryBlock.scope }
+                          });
+                          emitStageSpan({
+                            stage: 6, tier: 'TIER_2', component: 'TradingBot', sourceFile: 'backend/src/trading-bot.ts',
+                            eventType: 'EOD_ENTRY_BLOCKED', status: 'WARN', severity: 'WARNING',
+                            symbol: currentSymbol, strategyId: result.strategyId, timeframe: targetTimeframe,
+                            message: eodDetail,
+                            outputSummary: { strategyId: result.strategyId, timeframe: targetTimeframe, scope: eodEntryBlock.scope, maxHoldMs: eodEntryBlock.maxHoldMs, eodTimeIst: getEodTimeIst(this.env) },
+                          } as any);
                           continue; // Candidate-specific failure -> falls back to next registered strategy
                         }
 

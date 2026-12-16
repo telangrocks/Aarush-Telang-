@@ -11,11 +11,17 @@ export async function observeHoldingPositions(env: any, activePositions: any[]):
   const repo = new D1PositionHoldingRepository(env.DB);
   for (const pos of activePositions || []) {
     if (!pos || !pos.id) continue;
-    const openedAt = typeof pos.openedAt === "number" ? pos.openedAt : null;
+    const openedRaw = (pos as any).enteredAt ?? (pos as any).openedAt ?? (pos as any).entry_at ?? (pos as any).entryAt;
+    const openedAt =
+      typeof openedRaw === "number" && Number.isFinite(openedRaw)
+        ? openedRaw
+        : typeof openedRaw === "string" && openedRaw.trim() !== "" && !Number.isNaN(Date.parse(openedRaw))
+          ? Date.parse(openedRaw)
+          : null;
     await repo.upsertState({
       id: String(pos.id),
       strategyId: String(pos.strategy || "unknown"),
-      entryTimeframe: pos.entryTimeframe ?? null,
+      entryTimeframe: (pos as any).timeframe ?? (pos as any).entryTimeframe ?? null,
       openedAt: openedAt as any,
       filledQty: Number(pos.quantity || 0),
       remainingQty: Number(pos.remainingQty ?? pos.quantity ?? 0),
