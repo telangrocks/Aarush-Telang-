@@ -8,9 +8,9 @@ export const SCALPER_V2_MANIFEST = {
   supportedMarkets: ['CRYPTO'],
   baseTimeframe: '1m',
   macroTimeframes: ['3m', '5m', '15m'],
-  supportedTimeframes: ['1m', '3m', '5m', '15m', '1h', '4h'],
+  supportedTimeframes: ['1m', '3m', '5m', '15m'],
   entryTimeframes: ['1m'],
-  dataTimeframes: ['1m', '3m', '5m', '15m', '1h', '4h'],
+  dataTimeframes: ['1m', '3m', '5m', '15m'],
   shadowTimeframes: ['1m'],
   minimumCandles: 200,
 };

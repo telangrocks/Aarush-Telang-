@@ -5,9 +5,9 @@ export const MEAN_REVERSION_STRATEGY_MANIFEST = {
   version: '1.0.0',
   classification: 'Mean Reversion',
   riskProfile: 'Medium',
-  supportedTimeframes: ['5m', '15m', '1h', '4h'],
+  supportedTimeframes: ['1m', '5m', '15m'],
   entryTimeframes: ['5m'],
-  dataTimeframes: ['1m', '5m', '15m', '1h', '4h'],
+  dataTimeframes: ['1m', '5m', '15m'],
   shadowTimeframes: ['5m'],
   minimumCandles: 51,
   author: 'System'

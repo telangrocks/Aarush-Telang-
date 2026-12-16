@@ -223,9 +223,9 @@ export class ScalperV2Strategy implements IStrategy {
     };
     const riskAssessment = this.riskEngine.evaluate(riskContext);
 
-    // 5. Signal: 1m identifies short-term entry opportunities; 3m/5m/15m/1h/4h confirm broader market direction
-    const MACRO_CONFIRMATION_TIMEFRAMES: Timeframe[] = ['3m', '5m', '15m', '1h', '4h'];
-    const isEntryTimeframe = targetTimeframe === '1m';
+    // 5. Signal: 1m identifies short-term entry opportunities; 3m/5m/15m confirm broader market direction
+    const MACRO_CONFIRMATION_TIMEFRAMES: Timeframe[] = SCALPER_V2_MANIFEST.macroTimeframes as Timeframe[];
+    const isEntryTimeframe = targetTimeframe === SCALPER_V2_MANIFEST.entryTimeframes[0];
 
     let activeSignal: TradingSignal | null = null;
     const reasoning: string[] = [];
@@ -236,7 +236,7 @@ export class ScalperV2Strategy implements IStrategy {
     const neutralTimeframes: Timeframe[] = [];
 
     if (!isEntryTimeframe) {
-      reasoning.push(`[MTF ROLE] Timeframe ${targetTimeframe} is a macro confirmation timeframe; entry signals are restricted to 5m and 15m`);
+      reasoning.push(`[MTF ROLE] Timeframe ${targetTimeframe} is a macro confirmation timeframe; entry signals are restricted to ${SCALPER_V2_MANIFEST.entryTimeframes.join(' and ')}`);
     } else {
       const signalContext: SignalContext = {
         symbol: context.marketSnapshot.symbol,
@@ -257,7 +257,7 @@ export class ScalperV2Strategy implements IStrategy {
         reasoning.push(...tradingSignal.reasoning);
         const candidateType = tradingSignal.type;
 
-        // Evaluate Higher-Timeframe Confirmation (1h and 4h) using existing strategy calculations
+        // Evaluate Higher-Timeframe Confirmation using manifest macroTimeframes
         for (const mtf of MACRO_CONFIRMATION_TIMEFRAMES) {
           const tfCond = conditionResult.timeframes[mtf];
           if (!tfCond) {
