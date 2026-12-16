@@ -62,6 +62,7 @@ GRAFANA_OTLP_PROTOCOL = "http/protobuf"
 TELEMETRY_DEPLOYMENT_ENVIRONMENT = "production"
 TELEMETRY_FALLBACK_ON_ERROR = "false"
 TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR = "true"
+ENABLE_HOLDING_MANAGER = "true"
 
 # Built-in Grafana OTLP telemetry pipeline with durable Cloudflare Queue fallback.
 # Direct OTLP/HTTP protobuf delivery is primary; failed batches fall back to
