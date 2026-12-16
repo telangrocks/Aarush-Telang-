@@ -15,7 +15,8 @@ export function normalizeSideKey(side: unknown): string {
 }
 
 function holdingMatchKey(category: unknown, symbol: unknown, side: unknown, positionIdx: unknown): string {
-  return `${category || "linear"}|${symbol}|${normalizeSideKey(side)}|${positionIdx ?? ""}`;
+  const idx = positionIdx === undefined || positionIdx === null || positionIdx === "" || Number(positionIdx) === 0 ? "" : String(positionIdx);
+  return `${category || "linear"}|${symbol}|${normalizeSideKey(side)}|${idx}`;
 }
 
 export async function reconcileHoldingPositions(input: ReconcileInput): Promise<void> {

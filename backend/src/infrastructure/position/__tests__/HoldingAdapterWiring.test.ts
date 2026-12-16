@@ -226,7 +226,7 @@ describe("reconcileHoldingPositions side normalization (SELL/BUY vs short/long)"
       activePositions: [
         { id: "7eaf65bb-4c67-4982-abf2-45c1b0fb3cbf", symbol: "BTC/USDT", side: "SELL", quantity: 0.001, remainingQty: 0.001, strategy: "Momentum_NEW" },
       ],
-      bybitPositions: [{ symbol: "BTC/USDT", side: "short", category: "linear", size: { toNumber: () => 0.001 } }],
+      bybitPositions: [{ symbol: "BTC/USDT", side: "short", category: "linear", positionIdx: 0, size: { toNumber: () => 0.001 } }],
       paginationComplete: true,
     });
     expect(db.statements.some((s) => s.includes("INSERT OR IGNORE"))).toBe(false);
