@@ -1683,7 +1683,14 @@ export class TradingBot {
 
   public calculateAggregateExposure(positions: any[]): number {
     let totalExposure = 0;
+    const seenPositionIds = new Set<string>();
     for (const pos of positions) {
+      const posId = (pos as any)?.id;
+      if (posId !== null && posId !== undefined && posId !== '') {
+        const key = String(posId);
+        if (seenPositionIds.has(key)) continue;
+        seenPositionIds.add(key);
+      }
       totalExposure += this.getPositionNotional(pos);
     }
     for (const val of this.runtimeState.activeIntents.values()) {

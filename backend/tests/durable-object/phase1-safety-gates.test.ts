@@ -1037,5 +1037,15 @@ describe("Phase 1 Safety Gates: Portfolio Exposure & Same-Symbol Conflict Protec
     expect(bot.normalizeSymbol("btc_usdt")).toBe("BTCUSDT");
     expect(bot.normalizeSymbol("  SOL/USDT  ")).toBe("SOLUSDT");
   });
+
+  it("calculateAggregateExposure counts a duplicated position id only once", () => {
+    const bot = new TradingBot(mockState, mockEnv);
+    const btc = { id: "pos-btc-dup", symbol: "BTC/USDT", side: "SELL", quantity: 0.001, averageFillPrice: 45384.5 };
+    const eth = { id: "pos-eth", symbol: "ETH/USDT", quantity: 2, averageFillPrice: 2300 };
+    expect(bot.calculateAggregateExposure([btc, { ...btc }, eth])).toBeCloseTo(0.001 * 45384.5 + 2 * 2300);
+    expect(bot.calculateAggregateExposure([btc, { ...btc }])).toBeCloseTo(45.3845);
+    // entries without an id cannot be deduped and are still counted individually
+    expect(bot.calculateAggregateExposure([{ quantity: 1, entryPrice: 100 }, { quantity: 1, entryPrice: 100 }])).toBe(200);
+  });
 });
 
