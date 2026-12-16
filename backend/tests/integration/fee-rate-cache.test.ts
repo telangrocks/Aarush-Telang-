@@ -43,8 +43,8 @@ function createMinimalEnv(): any {
   };
 }
 
-function createBot(): any {
-  const { state } = createMockDurableObjectState();
+function createBot(sharedState?: any): any {
+  const { state } = sharedState ? { state: sharedState } : createMockDurableObjectState();
   return new TradingBot(state, createMinimalEnv());
 }
 
@@ -137,8 +137,29 @@ describe('Fee-rate resolution — 24h per-account cache, silent fallback (prod 1
     await bot.resolveEstimatedRoundTripFeeRate(adapter, 'BTC/USDT', 'linear', 0.0011);
     expect(fetchFeeRate).toHaveBeenCalledTimes(1);
     bot.invalidateCredentialsCache();
+    await new Promise((r) => setTimeout(r, 0)); // flush fire-and-forget storage cleanup
     await bot.resolveEstimatedRoundTripFeeRate(adapter, 'ETH/USDT', 'linear', 0.0011);
     expect(fetchFeeRate).toHaveBeenCalledTimes(2);
+  });
+
+  it('cache persists in DO storage across instances (hibernation): no per-cycle reprobe, no second WARN within 24h', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-16T05:00:00Z'));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { state } = createMockDurableObjectState();
+    const fetchFeeRate = vi.fn().mockResolvedValue(null);
+    const adapter = { fetchFeeRate };
+
+    const bot1 = createBot(state);
+    expect(await bot1.resolveEstimatedRoundTripFeeRate(adapter, 'BTC/USDT', 'linear', 0.0011)).toBeCloseTo(0.0011, 10);
+    expect(fetchFeeRate).toHaveBeenCalledTimes(1);
+
+    // Simulate DO hibernation/recycle: brand-new instance, same storage.
+    const bot2 = createBot(state);
+    expect(await bot2.resolveEstimatedRoundTripFeeRate(adapter, 'ETH/USDT', 'linear', 0.0011)).toBeCloseTo(0.0011, 10);
+    expect(await bot2.resolveEstimatedRoundTripFeeRate(adapter, 'SOL/USDT', 'linear', 0.0011)).toBeCloseTo(0.0011, 10);
+    expect(fetchFeeRate).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls.filter((c) => String(c[0]).includes('Fee-rate lookup failed'))).toHaveLength(1);
   });
 });
 

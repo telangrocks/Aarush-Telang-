@@ -779,9 +779,7 @@ export class TradingBot {
   } | null = null;
 
   private readonly marketMetadataCache = new LruTtlCache<string, any>(100, 5 * 60 * 1000);
-  private readonly feeRateAccountCache = new Map<string, { takerFeeRate: number; fetchedAt: number }>();
-  private readonly feeRateFailureCache = new Map<string, { failedAt: number }>();
-  private readonly feeRateLastWarnAtByCategory = new Map<string, number>();
+  private readonly feeRateMemCache = new Map<string, { takerFeeRate: number | null; at: number; lastWarnAt: number }>();
   private shadowTfAutoDisabled = false;
 
   public invalidateCredentialsCache(): void {
@@ -789,16 +787,26 @@ export class TradingBot {
     this.lastAccountBalance = null;
     this.lastBalanceFetchedAt = 0;
     this.marketMetadataCache.clear();
-    this.feeRateAccountCache.clear();
-    this.feeRateFailureCache.clear();
-    this.feeRateLastWarnAtByCategory.clear();
+    this.feeRateMemCache.clear();
+    try {
+      void this.state.storage
+        .list({ prefix: 'feeRateAccountCache:' })
+        .then(async (keys: any) => {
+          for (const k of keys.keys()) await this.state.storage.delete(k);
+        })
+        .catch(() => {});
+    } catch {
+      // Storage cleanup is best-effort; the 24h TTL bounds any stale entry.
+    }
   }
 
   /**
    * Phase 1C: Resolves the estimated round-trip fee rate for a symbol.
    * Uses the account-specific Bybit taker fee rate (x2 for open+close) fetched at most once
    * per 24h per account/category (account-level cache; /v5/account/fee-rate is rate-limited
-   * to 5 req/s and must never be called per symbol per cycle). Failures are negative-cached
+   * to 5 req/s and must never be called per symbol per cycle). The cache record is persisted
+   * in Durable Object storage so it survives DO hibernation/recycling between alarm cycles.
+   * Failures are negative-cached
    * for 24h and fall back silently to the configurable estimate (default 0.24% = 0.0024;
    * shadow passes 0.11% = Bybit VIP0 taker 0.055% x2) with at most one WARN per 24h.
    * Note: the Bybit demo environment rejects /v5/account/fee-rate for derivatives with
@@ -821,33 +829,56 @@ export class TradingBot {
         : RISK_LIMITS.DEFAULT_ESTIMATED_FALLBACK_ROUND_TRIP_FEE_RATE;
 
     const FEE_RATE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-    const accountCacheKey = `${String(category || 'linear').trim().toLowerCase()}:account`;
+    const categoryKey = String(category || 'linear').trim().toLowerCase() || 'linear';
+    const storageKey = `feeRateAccountCache:${categoryKey}`;
     const now = Date.now();
 
-    const cached = this.feeRateAccountCache.get(accountCacheKey);
-    if (cached && Number.isFinite(cached.takerFeeRate) && cached.takerFeeRate >= 0 && now - cached.fetchedAt < FEE_RATE_CACHE_TTL_MS) {
-      return Math.min(RISK_LIMITS.ESTIMATED_RATE_MAX, cached.takerFeeRate * 2);
+    type FeeRateRecord = { takerFeeRate: number | null; at: number; lastWarnAt: number };
+    let record: FeeRateRecord | undefined = this.feeRateMemCache.get(categoryKey);
+    if (!record) {
+      try {
+        const stored: any = await this.state.storage.get(storageKey);
+        if (stored && typeof stored.at === 'number' && Number.isFinite(stored.at)) {
+          record = {
+            takerFeeRate: typeof stored.takerFeeRate === 'number' && Number.isFinite(stored.takerFeeRate) ? stored.takerFeeRate : null,
+            at: stored.at,
+            lastWarnAt: typeof stored.lastWarnAt === 'number' && Number.isFinite(stored.lastWarnAt) ? stored.lastWarnAt : 0,
+          };
+          this.feeRateMemCache.set(categoryKey, record);
+        }
+      } catch {
+        // Storage read failure falls through to a live probe; TTL still bounds call frequency in-process.
+      }
     }
 
-    const failed = this.feeRateFailureCache.get(accountCacheKey);
-    if (failed && now - failed.failedAt < FEE_RATE_CACHE_TTL_MS) {
-      return safeFallback;
+    if (record && now - record.at < FEE_RATE_CACHE_TTL_MS) {
+      return record.takerFeeRate !== null
+        ? Math.min(RISK_LIMITS.ESTIMATED_RATE_MAX, record.takerFeeRate * 2)
+        : safeFallback;
     }
+
+    const lastWarnAt = record?.lastWarnAt ?? 0;
+    const persistFeeRateRecord = async (rec: FeeRateRecord) => {
+      this.feeRateMemCache.set(categoryKey, rec);
+      try {
+        await this.state.storage.put(storageKey, rec);
+      } catch {
+        // Persistence failure degrades to in-memory caching for this DO wake only.
+      }
+    };
 
     if (adapter && typeof adapter.fetchFeeRate === 'function') {
       try {
         const res = await adapter.fetchFeeRate(symbol, category);
         if (res && typeof res.takerFeeRate === 'number' && Number.isFinite(res.takerFeeRate) && res.takerFeeRate >= 0) {
-          this.feeRateAccountCache.set(accountCacheKey, { takerFeeRate: res.takerFeeRate, fetchedAt: now });
-          this.feeRateFailureCache.delete(accountCacheKey);
+          await persistFeeRateRecord({ takerFeeRate: res.takerFeeRate, at: now, lastWarnAt });
           return Math.min(RISK_LIMITS.ESTIMATED_RATE_MAX, res.takerFeeRate * 2);
         }
         throw new Error('Fee rate unavailable (empty Bybit response)');
       } catch (feeErr: any) {
-        this.feeRateFailureCache.set(accountCacheKey, { failedAt: now });
-        const lastWarnAt = this.feeRateLastWarnAtByCategory.get(accountCacheKey) ?? 0;
-        if (now - lastWarnAt >= FEE_RATE_CACHE_TTL_MS) {
-          this.feeRateLastWarnAtByCategory.set(accountCacheKey, now);
+        const shouldWarn = now - lastWarnAt >= FEE_RATE_CACHE_TTL_MS;
+        await persistFeeRateRecord({ takerFeeRate: null, at: now, lastWarnAt: shouldWarn ? now : lastWarnAt });
+        if (shouldWarn) {
           console.warn(`[trading-bot] Fee-rate lookup failed for ${symbol}; using estimated RT fallback (${(safeFallback * 100).toFixed(3)}%) silently for 24h:`, feeErr?.message || feeErr);
         }
         return safeFallback;
