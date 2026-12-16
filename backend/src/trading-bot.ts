@@ -779,7 +779,9 @@ export class TradingBot {
   } | null = null;
 
   private readonly marketMetadataCache = new LruTtlCache<string, any>(100, 5 * 60 * 1000);
-  private readonly feeRateCache = new LruTtlCache<string, { takerFeeRate: number; makerFeeRate: number }>(100, 15 * 60 * 1000);
+  private readonly feeRateAccountCache = new Map<string, { takerFeeRate: number; fetchedAt: number }>();
+  private readonly feeRateFailureCache = new Map<string, { failedAt: number }>();
+  private readonly feeRateLastWarnAtByCategory = new Map<string, number>();
   private shadowTfAutoDisabled = false;
 
   public invalidateCredentialsCache(): void {
@@ -787,13 +789,21 @@ export class TradingBot {
     this.lastAccountBalance = null;
     this.lastBalanceFetchedAt = 0;
     this.marketMetadataCache.clear();
-    this.feeRateCache.clear();
+    this.feeRateAccountCache.clear();
+    this.feeRateFailureCache.clear();
+    this.feeRateLastWarnAtByCategory.clear();
   }
 
   /**
    * Phase 1C: Resolves the estimated round-trip fee rate for a symbol.
-   * Uses account-specific Bybit taker fee rate (x2 for open+close) cached per DO for 15 minutes,
-   * falling back safely to the configurable conservative round-trip estimate (default 0.24% = 0.0024).
+   * Uses the account-specific Bybit taker fee rate (x2 for open+close) fetched at most once
+   * per 24h per account/category (account-level cache; /v5/account/fee-rate is rate-limited
+   * to 5 req/s and must never be called per symbol per cycle). Failures are negative-cached
+   * for 24h and fall back silently to the configurable estimate (default 0.24% = 0.0024;
+   * shadow passes 0.11% = Bybit VIP0 taker 0.055% x2) with at most one WARN per 24h.
+   * Note: the Bybit demo environment rejects /v5/account/fee-rate for derivatives with
+   * retCode 10001 regardless of (correct) params, so on demo this always takes the
+   * silent-fallback path after a single probe per day.
    * Clearly distinguishes estimated fees from actual exchange execution fees.
    */
   private async resolveEstimatedRoundTripFeeRate(
@@ -810,25 +820,37 @@ export class TradingBot {
         ? fallbackRoundTripRate
         : RISK_LIMITS.DEFAULT_ESTIMATED_FALLBACK_ROUND_TRIP_FEE_RATE;
 
-    const normSym = this.normalizeSymbol(symbol);
-    const cacheKey = `${category}:${normSym}`;
-    const cached = this.feeRateCache.get(cacheKey);
-    if (cached && Number.isFinite(cached.takerFeeRate) && cached.takerFeeRate >= 0) {
+    const FEE_RATE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+    const accountCacheKey = `${String(category || 'linear').trim().toLowerCase()}:account`;
+    const now = Date.now();
+
+    const cached = this.feeRateAccountCache.get(accountCacheKey);
+    if (cached && Number.isFinite(cached.takerFeeRate) && cached.takerFeeRate >= 0 && now - cached.fetchedAt < FEE_RATE_CACHE_TTL_MS) {
       return Math.min(RISK_LIMITS.ESTIMATED_RATE_MAX, cached.takerFeeRate * 2);
+    }
+
+    const failed = this.feeRateFailureCache.get(accountCacheKey);
+    if (failed && now - failed.failedAt < FEE_RATE_CACHE_TTL_MS) {
+      return safeFallback;
     }
 
     if (adapter && typeof adapter.fetchFeeRate === 'function') {
       try {
         const res = await adapter.fetchFeeRate(symbol, category);
         if (res && typeof res.takerFeeRate === 'number' && Number.isFinite(res.takerFeeRate) && res.takerFeeRate >= 0) {
-          this.feeRateCache.set(cacheKey, {
-            takerFeeRate: res.takerFeeRate,
-            makerFeeRate: Number.isFinite(res.makerFeeRate) ? res.makerFeeRate : res.takerFeeRate,
-          });
+          this.feeRateAccountCache.set(accountCacheKey, { takerFeeRate: res.takerFeeRate, fetchedAt: now });
+          this.feeRateFailureCache.delete(accountCacheKey);
           return Math.min(RISK_LIMITS.ESTIMATED_RATE_MAX, res.takerFeeRate * 2);
         }
+        throw new Error('Fee rate unavailable (empty Bybit response)');
       } catch (feeErr: any) {
-        console.warn(`[trading-bot] Fee-rate lookup failed for ${symbol}; using configurable estimated RT fallback (${(safeFallback * 100).toFixed(3)}%):`, feeErr?.message || feeErr);
+        this.feeRateFailureCache.set(accountCacheKey, { failedAt: now });
+        const lastWarnAt = this.feeRateLastWarnAtByCategory.get(accountCacheKey) ?? 0;
+        if (now - lastWarnAt >= FEE_RATE_CACHE_TTL_MS) {
+          this.feeRateLastWarnAtByCategory.set(accountCacheKey, now);
+          console.warn(`[trading-bot] Fee-rate lookup failed for ${symbol}; using estimated RT fallback (${(safeFallback * 100).toFixed(3)}%) silently for 24h:`, feeErr?.message || feeErr);
+        }
+        return safeFallback;
       }
     }
 

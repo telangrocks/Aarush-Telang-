@@ -359,31 +359,36 @@ export class BybitAdapter extends BaseExchangeAdapter {
           return this.makeRequest(method, path, params, isPrivate, true);
         }
 
-        emitStageSpan({
-          stage: 1,
-          tier: 'TIER_1',
-          environment: (this.config as any)?.environment,
-          eventType: 'BYBIT_HTTP_ERROR',
-          status: 'FAIL',
-          severity: status === 429 ? 'CRITICAL' : 'ERROR',
-          component: 'BybitAdapter',
-          sourceFile: 'backend/src/infrastructure/exchange/adapters/BybitAdapter.ts',
-          durationMs: latencyMs,
-          symbol: params.symbol,
-          timeframe: params.interval,
-          errorCode: classified.code || `HTTP_${status}`,
-          attemptNumber: isRetry ? 2 : 1,
-          message: parsed.retMsg ? `Bybit [${retCode}]: ${parsed.retMsg}` : `Bybit HTTP ${status} on ${path}`,
-          inputSummary: { endpoint: path, channel: healthChannel },
-          outputSummary: { httpStatus: status, retCode, latencyMs, retryCount: isRetry ? 1 : 0, rateLimitRemaining: rlRemaining, rateLimitLimit: rlLimit, rateLimitResetMs: rlResetMs },
-        });
+        const isFeeRateLookupHttp = path === '/v5/account/fee-rate';
+        if (!isFeeRateLookupHttp) {
+          emitStageSpan({
+            stage: 1,
+            tier: 'TIER_1',
+            environment: (this.config as any)?.environment,
+            eventType: 'BYBIT_HTTP_ERROR',
+            status: 'FAIL',
+            severity: status === 429 ? 'CRITICAL' : 'ERROR',
+            component: 'BybitAdapter',
+            sourceFile: 'backend/src/infrastructure/exchange/adapters/BybitAdapter.ts',
+            durationMs: latencyMs,
+            symbol: params.symbol,
+            timeframe: params.interval,
+            errorCode: classified.code || `HTTP_${status}`,
+            attemptNumber: isRetry ? 2 : 1,
+            message: parsed.retMsg ? `Bybit [${retCode}]: ${parsed.retMsg}` : `Bybit HTTP ${status} on ${path}`,
+            inputSummary: { endpoint: path, channel: healthChannel },
+            outputSummary: { httpStatus: status, retCode, latencyMs, retryCount: isRetry ? 1 : 0, rateLimitRemaining: rlRemaining, rateLimitLimit: rlLimit, rateLimitResetMs: rlResetMs },
+          });
+        }
         const headerObj: Record<string, string> = {};
         if (res.headers && typeof (res.headers as any).forEach === 'function') {
           (res.headers as any).forEach((v: string, k: string) => { headerObj[k] = v; });
         }
         
-        console.error(`[BybitAdapter] API Error (${status}) Endpoint: ${path}. Raw response: ${errText.substring(0, 500)}`);
-        
+        if (path !== '/v5/account/fee-rate') {
+          console.error(`[BybitAdapter] API Error (${status}) Endpoint: ${path}. Raw response: ${errText.substring(0, 500)}`);
+        }
+
         const actualMsg = parsed.retMsg ? `Bybit [${parsed.retCode ?? status}]: ${parsed.retMsg}` : classified.friendlyMessage;
         const err = new UnifiedError(actualMsg, classified.code, parsed.retCode ?? status, parsed.retMsg ?? errText, status);
         (err as any).rawResponseBody = errText;
@@ -473,30 +478,35 @@ export class BybitAdapter extends BaseExchangeAdapter {
         }
 
         const classified = ExchangeErrorClassifier.getInstance().classifyResponse('bybit', status, res.headers, errText);
-        emitStageSpan({
-          stage: 1,
-          tier: 'TIER_1',
-          environment: (this.config as any)?.environment,
-          eventType: 'BYBIT_API_ERROR',
-          status: 'FAIL',
-          severity: 'ERROR',
-          component: 'BybitAdapter',
-          sourceFile: 'backend/src/infrastructure/exchange/adapters/BybitAdapter.ts',
-          durationMs: latencyMs,
-          symbol: params.symbol,
-          timeframe: params.interval,
-          errorCode: String(codeVal ?? classified.code),
-          attemptNumber: isRetry ? 2 : 1,
-          message: msgVal ? `Bybit [${codeVal}]: ${msgVal}` : `Bybit error on ${path}`,
-          inputSummary: { endpoint: path, channel: healthChannel },
-          outputSummary: { httpStatus: status, retCode: codeVal, latencyMs, retryCount: isRetry ? 1 : 0, rateLimitRemaining: rlRemaining, rateLimitLimit: rlLimit, rateLimitResetMs: rlResetMs },
-        });
+        const isFeeRateLookup = path === '/v5/account/fee-rate';
+        if (!isFeeRateLookup) {
+          emitStageSpan({
+            stage: 1,
+            tier: 'TIER_1',
+            environment: (this.config as any)?.environment,
+            eventType: 'BYBIT_API_ERROR',
+            status: 'FAIL',
+            severity: 'ERROR',
+            component: 'BybitAdapter',
+            sourceFile: 'backend/src/infrastructure/exchange/adapters/BybitAdapter.ts',
+            durationMs: latencyMs,
+            symbol: params.symbol,
+            timeframe: params.interval,
+            errorCode: String(codeVal ?? classified.code),
+            attemptNumber: isRetry ? 2 : 1,
+            message: msgVal ? `Bybit [${codeVal}]: ${msgVal}` : `Bybit error on ${path}`,
+            inputSummary: { endpoint: path, channel: healthChannel },
+            outputSummary: { httpStatus: status, retCode: codeVal, latencyMs, retryCount: isRetry ? 1 : 0, rateLimitRemaining: rlRemaining, rateLimitLimit: rlLimit, rateLimitResetMs: rlResetMs },
+          });
+        }
         const headerObj: Record<string, string> = {};
         if (res.headers && typeof (res.headers as any).forEach === 'function') {
           (res.headers as any).forEach((v: string, k: string) => { headerObj[k] = v; });
         }
 
-        console.error(`[BybitAdapter] API Error (${status}) Endpoint: ${path}. Raw response: ${errText.substring(0, 500)}`);
+        if (path !== '/v5/account/fee-rate') {
+          console.error(`[BybitAdapter] API Error (${status}) Endpoint: ${path}. Raw response: ${errText.substring(0, 500)}`);
+        }
 
         const actualMsg = msgVal ? `Bybit [${codeVal}]: ${msgVal}` : (classified.friendlyMessage || 'Exchange returned error');
         const err = new UnifiedError(actualMsg, classified.code, codeVal, msgVal, status);
@@ -1462,21 +1472,30 @@ export class BybitAdapter extends BaseExchangeAdapter {
 
   /**
    * Fetches account-specific maker/taker fee rates for a symbol from Bybit /v5/account/fee-rate.
-   * Returns null on empty/malformed responses so callers can fall back conservatively.
+   * Per Bybit v5 docs: GET ?category=linear&symbol=BTCUSDT (symbol uppercase, no separator).
+   * Returns null on empty/malformed/failed responses so callers can fall back conservatively.
+   * Note: the Bybit DEMO environment (api-demo.bybit.com) rejects this endpoint for derivatives
+   * with retCode 10001 regardless of params; that expected failure is swallowed here (no error
+   * telemetry) and the caller owns the once-per-24h warning + fallback caching.
    */
   public async fetchFeeRate(
     symbol: string,
     category?: string
   ): Promise<{ symbol: string; takerFeeRate: number; makerFeeRate: number } | null> {
     const { canonicalSymbol } = this.normalizeSymbol(symbol);
-    const rawSymbol = canonicalSymbol.replace('/', '').toUpperCase();
-    const reqCategory = category || this.getDefaultCategory();
-    const result = await this.makeRequest(
-      'GET',
-      '/v5/account/fee-rate',
-      { category: reqCategory, symbol: rawSymbol },
-      true
-    );
+    const rawSymbol = canonicalSymbol.replace(/\//g, '').replace(/:.*$/, '').toUpperCase();
+    const reqCategory = String(category || this.getDefaultCategory()).trim().toLowerCase() || 'linear';
+    let result: any;
+    try {
+      result = await this.makeRequest(
+        'GET',
+        '/v5/account/fee-rate',
+        { category: reqCategory, symbol: rawSymbol },
+        true
+      );
+    } catch {
+      return null;
+    }
     const item = result?.list?.[0];
     if (!item) return null;
     const takerFeeRate = Number(item.takerFeeRate);
