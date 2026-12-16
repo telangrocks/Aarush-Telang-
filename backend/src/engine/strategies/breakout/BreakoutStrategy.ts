@@ -72,6 +72,9 @@ export class BreakoutStrategy implements IStrategy {
     riskProfile: BREAKOUT_STRATEGY_MANIFEST.riskProfile,
     supportedMarkets: ["CRYPTO"],
     supportedTimeframes: BREAKOUT_STRATEGY_MANIFEST.supportedTimeframes as Timeframe[],
+    entryTimeframes: (BREAKOUT_STRATEGY_MANIFEST as any).entryTimeframes as Timeframe[],
+    dataTimeframes: (BREAKOUT_STRATEGY_MANIFEST as any).dataTimeframes as Timeframe[],
+    shadowTimeframes: (BREAKOUT_STRATEGY_MANIFEST as any).shadowTimeframes as Timeframe[],
     minimumCandles: BREAKOUT_STRATEGY_MANIFEST.minimumCandles || 35,
     defaultConfiguration: DEFAULT_BREAKOUT_CONFIG,
     supportsLong: true,
@@ -164,7 +167,7 @@ export class BreakoutStrategy implements IStrategy {
     const MIN_CLOSED_CANDLES = 35; // Derived from MACD(12, 26, 9) signal line lookback requirement
 
     // 0. Fail-Closed Validation: Ensure targetTimeframe is supported and context timestamp/symbol are valid
-    if (!this.manifest.supportedTimeframes.includes(targetTimeframe)) {
+    if (!this.manifest.supportedTimeframes.includes(targetTimeframe) && !(this.manifest.shadowTimeframes || []).includes(targetTimeframe)) {
       return this.buildRejectedEvaluation(
         context?.timestamp,
         targetTimeframe,

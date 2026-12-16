@@ -55,6 +55,9 @@ export const EVENT_PAYLOAD_ALLOWLIST: Record<string, readonly string[]> = {
   CYCLE_HEARTBEAT: ['isActive', 'monitoredSymbolsCount', 'pendingAlertsCount', 'strategy'],
   STRATEGY_EVALUATION: ['hasSignal', 'signalType', 'confidenceScore', 'targetTimeframe', 'errorCode'],
   MARKET_REGIME_INFO: ['regime', 'score', 'regimeScore', 'adx', 'emaSlopePct', 'atrExpansionRatio', 'currentAtr', 'baselineAtr', 'allowed', 'reason'],
+  SHADOW_TF_SIGNAL: ['shadowOnly', 'discarded', 'strategy', 'primaryTimeframe', 'secondaryTimeframes', 'side', 'confidence', 'entry', 'stopLoss', 'takeProfit', 'tpDistancePct', 'roundTripFeePct', 'netExpectedTpPct', 'takerFeeRatePerSide', 'regimeAllowed', 'regimeReason', 'arbitrationPassed', 'arbitrationGate', 'arbitrationReasoning'],
+  SHADOW_TF_API_CALLS: ['bybitProviderCallCount', 'shadowFetchCalls', 'shadowOnlyTimeframes', 'autoDisabled', 'signalsLogged', 'evaluated', 'errors'],
+  SHADOW_TF_DISABLED: ['reason', 'symbol', 'error'],
   FINAL_DISPATCH_GATE: [
     'passed',
     'gate',

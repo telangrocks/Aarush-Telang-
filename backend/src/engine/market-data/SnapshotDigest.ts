@@ -1,7 +1,7 @@
 import { NormalizedCandle, MarketSnapshot } from './MarketSnapshot';
 import { WebCryptoSigner } from '../../infrastructure/crypto/WebCryptoSigner';
 
-export const CANONICAL_SCANNER_TIMEFRAMES = ['5m', '15m', '1h', '4h'] as const;
+export const CANONICAL_SCANNER_TIMEFRAMES = ['1m', '3m', '5m', '15m', '1h', '4h'] as const;
 export type CanonicalScannerTimeframe = typeof CANONICAL_SCANNER_TIMEFRAMES[number];
 
 /**

@@ -664,13 +664,15 @@ describe('VWAPStrategy', () => {
         volume: 1000
       }));
 
-      // 5a. Unsupported timeframe 5m
+      // 5a. Phase 2: 5m is VWAP's SHADOW primary (allowed for shadow evaluation only).
+      // Live loops still iterate supportedTimeframes (15m/1h/4h) and never pass 5m live.
       const context5m = createTestContext({ '5m': validCandles, '15m': validCandles }, 101);
       const result5m = strategy.evaluate(context5m, '5m' as any);
+      expect(strategy.manifest.supportedTimeframes).not.toContain('5m');
+      expect(strategy.manifest.shadowTimeframes).toContain('5m');
       expect(result5m.hasSignal).toBe(false);
       expect(result5m.confidenceScore).toBe(0);
-      expect(result5m.metadata.confidenceScore).toBeNull();
-      expect(result5m.metadata.reasoning).toContain('Unsupported timeframe 5m for VWAP');
+      expect(result5m.metadata.reasoning).not.toContain('Unsupported timeframe 5m for VWAP');
 
       // 5b. Missing candle data
       const contextNoCandles = createTestContext({ '15m': [] }, 101);

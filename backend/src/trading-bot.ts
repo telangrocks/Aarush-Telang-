@@ -18,6 +18,7 @@ import { validateRiskParametersOverride, RISK_LIMITS } from './engine/risk/RiskC
 import { OrderSizing } from './engine/risk/OrderSizing';
 import { MarketRegimeEngine, MarketRegime } from './engine/regime/MarketRegimeEngine';
 import { DirectionalMtfArbitrator } from './engine/arbitration/DirectionalMtfArbitrator';
+import { buildShadowSnapshot, evaluateShadowTimeframes, fetchShadowOnlyCandles, isBybitRateLimitOrWafError, isShadowTfEnabled, resolveShadowOnlyTimeframes, BYBIT_TAKER_FEE_RATE_PER_SIDE } from './engine/shadow/ShadowTfEvaluator';
 import { StructuredLogger } from './infrastructure/telemetry/Telemetry';
 import { UnifiedError } from './exchanges/models/UnifiedError';
 import { resolveCanonicalRoutingRegion } from './utils/region';
@@ -779,6 +780,7 @@ export class TradingBot {
 
   private readonly marketMetadataCache = new LruTtlCache<string, any>(100, 5 * 60 * 1000);
   private readonly feeRateCache = new LruTtlCache<string, { takerFeeRate: number; makerFeeRate: number }>(100, 15 * 60 * 1000);
+  private shadowTfAutoDisabled = false;
 
   public invalidateCredentialsCache(): void {
     this.cachedCredentials = null;
@@ -831,6 +833,27 @@ export class TradingBot {
     }
 
     return safeFallback;
+  }
+
+  private tripShadowTfAutoDisable(userId: string, cycleId: string | undefined, symbol: string | undefined, error: unknown): void {
+    if (this.shadowTfAutoDisabled) return;
+    this.shadowTfAutoDisabled = true;
+    const errorText = (error instanceof Error ? error.message : String(error ?? 'unknown')).slice(0, 300);
+    console.error(`[SHADOW_TF_DISABLED] Shadow timeframe fetching auto-disabled after Bybit 403/WAF/rate-limit error for ${symbol ?? 'unknown symbol'}: ${errorText}. In-memory latch stays on until this Durable Object recycles; live trading is unaffected.`);
+    try {
+      this.telemetrySink.emit({
+        userId,
+        category: 'SAFETY',
+        component: 'TradingBot',
+        eventName: 'SHADOW_TF_DISABLED',
+        severity: 'ERROR',
+        cycleId,
+        symbol,
+        payload: { reason: 'RATE_LIMIT_OR_WAF', symbol: symbol ?? null, error: errorText }
+      });
+    } catch {
+      // Telemetry failure must never affect the latch or live path.
+    }
   }
 
   public getSignalLifecycleManager(): SignalLifecycleManager {
@@ -9213,7 +9236,28 @@ export class TradingBot {
               });
 
               const provider = new AdapterCandleProvider(adapter);
-              const dataEngine = new MarketDataEngine(provider);
+              const bybitCallCounter = { count: 0 };
+              const countedProvider = {
+                fetchCandles: async (sym: string, tf: Timeframe, limit?: number) => {
+                  bybitCallCounter.count++;
+                  try {
+                    return await provider.fetchCandles(sym, tf, limit);
+                  } catch (e) {
+                    if (isBybitRateLimitOrWafError(e)) this.tripShadowTfAutoDisable(userId, cycleId, sym, e);
+                    throw e;
+                  }
+                },
+                fetchTicker: async (sym: string) => {
+                  bybitCallCounter.count++;
+                  try {
+                    return await provider.fetchTicker(sym);
+                  } catch (e) {
+                    if (isBybitRateLimitOrWafError(e)) this.tripShadowTfAutoDisable(userId, cycleId, sym, e);
+                    throw e;
+                  }
+                },
+              };
+              const dataEngine = new MarketDataEngine(countedProvider as any);
               this.orchestrator.setMarketDataEngine(dataEngine);
 
               const strategyConfig = this.runtimeState.strategyConfig as Record<string, any> | undefined;
@@ -9739,7 +9783,45 @@ export class TradingBot {
                     const currentAtr = calculateAtr(highs, lows, closes, 14);
                     symbolMarketRegime = MarketRegimeEngine.evaluate(highs, lows, closes, currentAtr);
                   }
-                  const committedStratRaw = this.runtimeState.strategy;
+                    // Phase 2 SHADOW_TF (shadow-only): evaluate each strategy on its NEW primary timeframe,
+                    // log SHADOW_TF_SIGNAL and DISCARD. Runs on a COPY of the live snapshot plus separately
+                    // fetched shadow-only candles (dataTimeframes minus entryTimeframes, i.e. 1m/3m); the
+                    // live snapshot, results, alerts, FCM and orders are never touched by this block.
+                    if (isShadowTfEnabled(this.env) && !this.shadowTfAutoDisabled) {
+                      try {
+                        const shadowOnlyTfs = resolveShadowOnlyTimeframes(manifests);
+                        let shadowFetchCalls = 0;
+                        let shadowSummary = { evaluated: 0, signalsLogged: 0, errors: 0 };
+                        if (shadowOnlyTfs.length > 0) {
+                          const fetched = await fetchShadowOnlyCandles(countedProvider, currentSymbol, shadowOnlyTfs, cycleCandleLimit);
+                          shadowFetchCalls = fetched.callsMade;
+                          if (fetched.rateLimitOrWafSeen) {
+                            this.tripShadowTfAutoDisable(userId, cycleId, currentSymbol, fetched.errors.join('; ') || 'rate-limit/WAF');
+                          } else {
+                            const shadowSnapshot = buildShadowSnapshot(snapshot, fetched.candles);
+                            const roundTripRate = await this.resolveEstimatedRoundTripFeeRate(adapter, currentSymbol, 'linear', BYBIT_TAKER_FEE_RATE_PER_SIDE * 2);
+                            shadowSummary = evaluateShadowTimeframes({
+                              registry,
+                              snapshot: shadowSnapshot,
+                              strategyConfig,
+                              accountBalance,
+                              regime: symbolMarketRegime,
+                              takerFeeRatePerSide: roundTripRate / 2,
+                              emit: (stratId, payload) => {
+                                console.log(`[SHADOW_TF_SIGNAL] ${currentSymbol} ${stratId} primary=${payload.primaryTimeframe} side=${payload.side} conf=${payload.confidence} entry=${payload.entry} sl=${payload.stopLoss} tp=${payload.takeProfit} tpDistPct=${payload.tpDistancePct} rtFeePct=${payload.roundTripFeePct} netTpPct=${payload.netExpectedTpPct} regimeAllowed=${payload.regimeAllowed} arb=${payload.arbitrationGate} (SHADOW ONLY - DISCARDED)`);
+                                this.telemetrySink.emit({ userId, category: 'STRATEGY', component: 'ShadowTfEvaluator', eventName: 'SHADOW_TF_SIGNAL', severity: 'INFO', cycleId, symbol: currentSymbol, strategyId: stratId, payload });
+                              },
+                              onError: (stratId, err) => console.warn(`[SHADOW_TF] evaluator error for ${stratId} on ${currentSymbol}: ${err instanceof Error ? err.message : String(err)}`),
+                            });
+                          }
+                        }
+                        console.log(`[SHADOW_TF_API_CALLS] cycle=${cycleId} symbol=${currentSymbol} bybitProviderCalls=${bybitCallCounter.count} shadowFetchCalls=${shadowFetchCalls} shadowOnlyTfs=${shadowOnlyTfs.join(',')} autoDisabled=${this.shadowTfAutoDisabled} signalsLogged=${shadowSummary.signalsLogged}`);
+                        this.telemetrySink.emit({ userId, category: 'STRATEGY', component: 'TradingBot', eventName: 'SHADOW_TF_API_CALLS', severity: 'INFO', cycleId, symbol: currentSymbol, payload: { bybitProviderCallCount: bybitCallCounter.count, shadowFetchCalls, shadowOnlyTimeframes: shadowOnlyTfs.join(','), autoDisabled: this.shadowTfAutoDisabled, signalsLogged: shadowSummary.signalsLogged, evaluated: shadowSummary.evaluated, errors: shadowSummary.errors } });
+                      } catch (shadowErr) {
+                        console.warn(`[SHADOW_TF] shadow block failed for ${currentSymbol} (live path unaffected): ${shadowErr instanceof Error ? shadowErr.message : String(shadowErr)}`);
+                      }
+                    }
+                    const committedStratRaw = this.runtimeState.strategy;
                   const displayResult = TradingBot.resolveDisplayResult(results, committedStratRaw, manifest.id, registry);
                   const displayManifest = registry.getManifest(displayResult.strategyId) || manifest;
                   const normalizedCommittedStrat = committedStratRaw ? registry.normalizeStrategyId(committedStratRaw) : null;

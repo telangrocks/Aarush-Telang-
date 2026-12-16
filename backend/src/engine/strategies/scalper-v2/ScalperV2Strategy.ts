@@ -49,6 +49,9 @@ export class ScalperV2Strategy implements IStrategy {
     riskProfile: 'High',
     supportedMarkets: ['CRYPTO'],
     supportedTimeframes: ['5m', '15m', '1h', '4h'],
+    entryTimeframes: ['5m', '15m', '1h', '4h'],
+    dataTimeframes: ['1m', '3m', '5m', '15m', '1h', '4h'],
+    shadowTimeframes: ['1m'],
     minimumCandles: 200,
     defaultConfiguration: DEFAULT_SCALPER_CONFIG,
     supportsLong: true,
@@ -81,7 +84,7 @@ export class ScalperV2Strategy implements IStrategy {
     const MIN_CLOSED_CANDLES = 35;
 
     // 0. Fail-Closed Validation: Ensure targetTimeframe is supported by manifest
-    if (!this.manifest.supportedTimeframes.includes(targetTimeframe)) {
+    if (!this.manifest.supportedTimeframes.includes(targetTimeframe) && !(this.manifest.shadowTimeframes || []).includes(targetTimeframe)) {
       return {
         strategyId: this.manifest.id,
         timestamp: context.timestamp,

@@ -71,6 +71,9 @@ export class MeanReversionStrategy implements IStrategy {
     riskProfile: MEAN_REVERSION_STRATEGY_MANIFEST.riskProfile,
     supportedMarkets: ["CRYPTO"],
     supportedTimeframes: MEAN_REVERSION_STRATEGY_MANIFEST.supportedTimeframes as Timeframe[],
+    entryTimeframes: (MEAN_REVERSION_STRATEGY_MANIFEST as any).entryTimeframes as Timeframe[],
+    dataTimeframes: (MEAN_REVERSION_STRATEGY_MANIFEST as any).dataTimeframes as Timeframe[],
+    shadowTimeframes: (MEAN_REVERSION_STRATEGY_MANIFEST as any).shadowTimeframes as Timeframe[],
     minimumCandles: MEAN_REVERSION_STRATEGY_MANIFEST.minimumCandles || 51,
     defaultConfiguration: DEFAULT_MEAN_REVERSION_CONFIG,
     supportsLong: true,
@@ -106,7 +109,7 @@ export class MeanReversionStrategy implements IStrategy {
     const MIN_CLOSED_CANDLES = 51;
 
     // 0. Fail-Closed Validation: Ensure targetTimeframe is supported and context timestamp/symbol are valid
-    if (!this.manifest.supportedTimeframes.includes(targetTimeframe)) {
+    if (!this.manifest.supportedTimeframes.includes(targetTimeframe) && !(this.manifest.shadowTimeframes || []).includes(targetTimeframe)) {
       return this.createNoSignalResult(context, [`Unsupported timeframe ${targetTimeframe} for ${this.manifest.id}`], targetTimeframe);
     }
 

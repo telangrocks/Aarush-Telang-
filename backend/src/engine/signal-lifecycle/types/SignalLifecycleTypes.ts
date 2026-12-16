@@ -2,7 +2,7 @@ export type LifecycleState = 'FORMING' | 'ACTIVE' | 'SUPERSEDED' | 'EXPIRED';
 
 export type MarketRegime = 'TRENDING' | 'RANGING' | 'VOLATILE' | 'UNKNOWN';
 
-export const VALID_LIFECYCLE_TIMEFRAMES = ['5m', '15m', '1h', '4h'] as const;
+export const VALID_LIFECYCLE_TIMEFRAMES = ['1m', '3m', '5m', '15m', '1h', '4h'] as const;
 export type LifecycleTimeframe = typeof VALID_LIFECYCLE_TIMEFRAMES[number];
 
 export interface NormalizedObservation {

@@ -12,6 +12,9 @@ export interface StrategyManifest {
   riskProfile: string;
   supportedMarkets: string[];
   supportedTimeframes: Timeframe[];
+  entryTimeframes?: Timeframe[];
+  dataTimeframes?: Timeframe[];
+  shadowTimeframes?: Timeframe[];
   minimumCandles: number;
   defaultConfiguration: Record<string, any>;
   supportsLong: boolean;

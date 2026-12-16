@@ -27,6 +27,9 @@ export class MomentumStrategy implements IStrategy {
     riskProfile: MOMENTUM_STRATEGY_MANIFEST.riskProfile,
     supportedMarkets: ['CRYPTO'],
     supportedTimeframes: MOMENTUM_STRATEGY_MANIFEST.supportedTimeframes as any,
+    entryTimeframes: (MOMENTUM_STRATEGY_MANIFEST as any).entryTimeframes as any,
+    dataTimeframes: (MOMENTUM_STRATEGY_MANIFEST as any).dataTimeframes as any,
+    shadowTimeframes: (MOMENTUM_STRATEGY_MANIFEST as any).shadowTimeframes as any,
     minimumCandles: 201,
     defaultConfiguration: DEFAULT_MOMENTUM_CONFIG,
     supportsLong: true,
@@ -126,7 +129,7 @@ export class MomentumStrategy implements IStrategy {
     };
 
     // 0. Fail-Closed Validation: Ensure targetTimeframe is supported by manifest
-    if (!this.manifest.supportedTimeframes.includes(targetTimeframe)) {
+    if (!this.manifest.supportedTimeframes.includes(targetTimeframe) && !(this.manifest.shadowTimeframes || []).includes(targetTimeframe)) {
       return {
         strategyId: this.manifest.id,
         timestamp: context.timestamp,

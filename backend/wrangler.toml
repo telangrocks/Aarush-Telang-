@@ -64,6 +64,7 @@ TELEMETRY_FALLBACK_ON_ERROR = "false"
 TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR = "true"
 ENABLE_HOLDING_MANAGER = "true"
 HOLDING_TIME_LIMIT_MODE = "warn"
+SHADOW_TF_ENABLED = "true"
 
 # Built-in Grafana OTLP telemetry pipeline with durable Cloudflare Queue fallback.
 # Direct OTLP/HTTP protobuf delivery is primary; failed batches fall back to
@@ -119,6 +120,7 @@ crons = []
 ENVIRONMENT = "demo"
 ENABLE_HOLDING_MANAGER = "true"
 HOLDING_TIME_LIMIT_MODE = "warn"
+SHADOW_TF_ENABLED = "true"
 SIGNAL_MANAGER_MODE = "SHADOW"
 STAGING_ISOLATION_MODE = "demo"
 TELEMETRY_SINK_MODE = "grafana"

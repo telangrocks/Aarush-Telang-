@@ -6,5 +6,8 @@ export const VWAP_STRATEGY_MANIFEST = {
   classification: 'VWAP',
   riskProfile: 'Medium',
   supportedTimeframes: ['15m', '1h', '4h'],
+  entryTimeframes: ['15m', '1h', '4h'],
+  dataTimeframes: ['1m', '5m', '15m', '1h', '4h'],
+  shadowTimeframes: ['5m'],
   author: 'System'
 };

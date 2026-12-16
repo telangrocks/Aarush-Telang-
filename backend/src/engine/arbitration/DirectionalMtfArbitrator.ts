@@ -14,7 +14,7 @@ export interface ArbitrationResult {
   reasoning: string;
 }
 
-const MOMENTUM_SUPPORTED_TIMEFRAMES = new Set(['5m', '15m', '1h', '4h']);
+const MOMENTUM_SUPPORTED_TIMEFRAMES = new Set(['1m', '3m', '5m', '15m', '1h', '4h']);
 
 export class DirectionalMtfArbitrator {
   private static getCandleCloseTime(c: NormalizedCandle | undefined, tf: string): number {
@@ -284,7 +284,7 @@ export class DirectionalMtfArbitrator {
     // -------------------------------------------------------------------------
     // HIGHER-TIMEFRAME DIRECTIONAL ARBITRATION
     // -------------------------------------------------------------------------
-    let momentumEntryTf: '5m' | '15m' | '1h' | '4h' | null = null;
+    let momentumEntryTf: '1m' | '3m' | '5m' | '15m' | '1h' | '4h' | null = null;
     let momentumEntryAdx = NaN;
     let htf1h: HtfDirection;
     let htf4h: HtfDirection;
@@ -327,7 +327,7 @@ export class DirectionalMtfArbitrator {
           reasoning: `Momentum ${side} rejected: Unsupported entry timeframe '${String(resolvedTf)}'.`
         };
       }
-      momentumEntryTf = resolvedTf as '5m' | '15m' | '1h' | '4h';
+      momentumEntryTf = resolvedTf as '1m' | '3m' | '5m' | '15m' | '1h' | '4h';
 
       const evalRefTs = snapshot?.timestamp;
       if (typeof evalRefTs !== 'number' || !Number.isFinite(evalRefTs)) {

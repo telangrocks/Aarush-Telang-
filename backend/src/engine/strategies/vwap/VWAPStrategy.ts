@@ -71,6 +71,9 @@ export class VWAPStrategy implements IStrategy {
     riskProfile: VWAP_STRATEGY_MANIFEST.riskProfile,
     supportedMarkets: ['CRYPTO'],
     supportedTimeframes: VWAP_STRATEGY_MANIFEST.supportedTimeframes as Timeframe[],
+    entryTimeframes: (VWAP_STRATEGY_MANIFEST as any).entryTimeframes as Timeframe[],
+    dataTimeframes: (VWAP_STRATEGY_MANIFEST as any).dataTimeframes as Timeframe[],
+    shadowTimeframes: (VWAP_STRATEGY_MANIFEST as any).shadowTimeframes as Timeframe[],
     // Note: SMA 200 is configured in indicatorConfig as an optional macro reference,
     // but strategy evaluation relies strictly on closed-candle VWAP, EMA 50, ATR 14, and Volume 20.
     minimumCandles: 200,
@@ -115,7 +118,7 @@ export class VWAPStrategy implements IStrategy {
     }
 
     // 0. Fail-Closed Validation: Ensure targetTimeframe is supported by manifest (e.g. 15m, 1h, 4h; fail 5m)
-    if (!this.manifest.supportedTimeframes.includes(targetTimeframe)) {
+    if (!this.manifest.supportedTimeframes.includes(targetTimeframe) && !(this.manifest.shadowTimeframes || []).includes(targetTimeframe)) {
       return this.createNoSignalResult(context, [`Unsupported timeframe ${targetTimeframe} for ${this.manifest.id}`], targetTimeframe);
     }
 
