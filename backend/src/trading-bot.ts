@@ -610,28 +610,29 @@ export interface ProtectionIntent {
 }
 
 export interface EmergencyCloseIntent {
-  closeIntentId: string;
-  positionId: string;
-  alertId: string;
-  userId: string;
-  exchangeName: string;
-  environment: string;
-  symbol: string;
-  category: string;
-  side: 'BUY' | 'SELL';
-  positionSide: 'long' | 'short';
-  positionIdx: number;
-  qty: string;
-  orderLinkId: string;
-  exchangeOrderId?: string;
-  status: 'INTENT_PERSISTED' | 'DISPATCHED' | 'UNKNOWN' | 'RECONCILIATION_PENDING' | 'FILLED';
-  dispatchedAt?: number;
-  attemptCount: number;
-  nextRetryAt: number;
-  lastError?: string;
-  createdAt: number;
-  updatedAt: number;
-}
+    closeIntentId: string;
+    positionId: string;
+    alertId: string;
+    userId: string;
+    exchangeName: string;
+    environment: string;
+    symbol: string;
+    category: string;
+    side: 'BUY' | 'SELL';
+    positionSide: 'long' | 'short';
+    positionIdx: number;
+    qty: string;
+    orderLinkId: string;
+    exchangeOrderId?: string;
+    status: 'INTENT_PERSISTED' | 'DISPATCHED' | 'UNKNOWN' | 'RECONCILIATION_PENDING' | 'FILLED';
+    dispatchedAt?: number;
+    attemptCount: number;
+    nextRetryAt: number;
+    lastError?: string;
+    createdAt: number;
+    updatedAt: number;
+    reason: string;
+  }
 
 export interface UnprotectedExposureLock {
   positionId: string;
@@ -7692,6 +7693,7 @@ export class TradingBot {
       nextRetryAt: nowMs,
       createdAt: nowMs,
       updatedAt: nowMs,
+      reason: mismatchReason,
     };
     await this.persistCloseIntent(closeIntent);
 
@@ -8902,10 +8904,51 @@ export class TradingBot {
         // Runs only after WAL pending-position sync. Exchange reads throttled to at most one
         // fetchPositions per 60s per user; the single snapshot is shared with recovery/reconcile.
         if ((this.env as any).ENABLE_HOLDING_MANAGER === 'true') {
-          const holdingTelemetryDeps = {
+          const self = this;
+          const holdingTelemetryDeps: any = {
             emit: (input: any) => emitStageSpan({ stage: 8, tier: 'TIER_1', component: 'position-holding', ...input }),
-            getLastEmittedAt: async (key: string) => (await this.state.storage.get<number>(key)) ?? null,
-            putEmittedAt: async (key: string, ts: number) => { await this.state.storage.put(key, ts); },
+            getLastEmittedAt: async (key: string) => (await self.state.storage.get<number>(key)) ?? null,
+            putEmittedAt: async (key: string, ts: number) => { await self.state.storage.put(key, ts); },
+            closePosition: async (params: { positionId: string; reason: string; symbol: string; side: 'long' | 'short' }) => {
+              try {
+                const holdingUserId = (self.runtimeState.userId as string) || (await self.state.storage.get<string>('userId'));
+                const holdingCreds = holdingUserId ? await self.getOrLoadExchangeCredentials(holdingUserId) : null;
+                const holdingEnv = normalizeEnvironment(holdingCreds?.environment);
+                const adapter = await ExchangeManager.getProvider('bybit', {
+                  environment: holdingEnv || 'realnet',
+                  apiKey: holdingCreds?.apiKey,
+                  secret: holdingCreds?.secret,
+                  password: holdingCreds?.password,
+                  region: resolveCanonicalRoutingRegion(holdingCreds?.region),
+                });
+                const closeSide: 'BUY' | 'SELL' = params.side === 'long' ? 'SELL' : 'BUY';
+                const closeIntentId = `close_${params.positionId}`;
+                const emergencyCloseIntent: EmergencyCloseIntent = {
+                  closeIntentId,
+                  positionId: params.positionId,
+                  alertId: params.positionId,
+                  userId: holdingUserId || '',
+                  exchangeName: 'bybit',
+                  environment: holdingEnv || 'realnet',
+                  symbol: params.symbol,
+                  category: 'linear',
+                  side: closeSide,
+                  positionSide: params.side,
+                  positionIdx: 0,
+                  qty: '0',
+                  orderLinkId: `eclose_${params.positionId}`.slice(0, 36),
+                  status: 'INTENT_PERSISTED',
+                  attemptCount: 0,
+                  nextRetryAt: Date.now(),
+                  createdAt: Date.now(),
+                  updatedAt: Date.now(),
+                  reason: params.reason,
+                };
+                await self.executeOrReconcileEmergencyClose(adapter, emergencyCloseIntent, true);
+              } catch (err) {
+                console.warn('[HoldingLifecycle] closePosition failed:', err);
+              }
+            },
           };
           try {
             const holdingUserId = (this.runtimeState.userId as string) || (await this.state.storage.get<string>('userId'));

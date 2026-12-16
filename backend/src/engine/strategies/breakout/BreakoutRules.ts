@@ -6,7 +6,7 @@ export const BREAKOUT_STRATEGY_MANIFEST = {
   classification: 'Breakout',
   riskProfile: 'Medium-High',
   supportedTimeframes: ['5m', '15m', '1h', '4h'],
-  entryTimeframes: ['5m', '15m', '1h', '4h'],
+  entryTimeframes: ['15m'],
   dataTimeframes: ['5m', '15m', '1h', '4h'],
   shadowTimeframes: ['15m'],
   minimumCandles: 35,

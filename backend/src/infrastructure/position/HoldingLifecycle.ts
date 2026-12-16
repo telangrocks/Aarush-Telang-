@@ -56,7 +56,7 @@ export function getIstEodBoundaryMs(nowMs: number, eodIst: string = DEFAULT_EOD_
 
 export function isHoldingTimeLimitModeEnabled(env: any): boolean {
   const mode = String(env?.HOLDING_TIME_LIMIT_MODE ?? "off").trim().toLowerCase();
-  return mode === "warn" || mode === "close";
+  return mode === "warn" || mode === "close" || mode === "enforce";
 }
 
 export interface EodEntryBlock {
@@ -168,9 +168,12 @@ export async function evaluateHoldingTimeLimits(args: {
   nowMs?: number;
 }): Promise<void> {
   if (!isHoldingTimeLimitModeEnabled(args.env)) return;
+  const mode = String(args.env?.HOLDING_TIME_LIMIT_MODE ?? "warn").trim().toLowerCase();
+  const enforce = mode === "close" || mode === "enforce";
   const nowMs = args.nowMs ?? Date.now();
   const eodBoundaryMs = getIstEodBoundaryMs(nowMs, getEodTimeIst(args.env));
   const eodReached = nowMs >= eodBoundaryMs;
+  
   for (const pos of args.activePositions || []) {
     if (!pos?.id) continue;
     const openedMs = parseTimeToMs(pos.enteredAt ?? pos.openedAt ?? pos.entry_at ?? pos.entryAt);
@@ -183,19 +186,43 @@ export async function evaluateHoldingTimeLimits(args: {
       nowMs,
     };
     const maxHoldMs = getStrategyMaxHoldMs(pos.strategy);
+    
+    // Check max hold time limit
     if (openedMs !== null && maxHoldMs !== null && nowMs - openedMs > maxHoldMs) {
       await emitTimeLimitReached(args.deps, {
         ...base,
         heldMinutes: Math.round((nowMs - openedMs) / 60_000),
         maxHoldMinutes: Math.round(maxHoldMs / 60_000),
       });
+      
+      // Enforce: request position close at market
+      if (enforce && args.deps?.closePosition) {
+        await args.deps.closePosition({
+          positionId: String(pos.id),
+          reason: "TIME_LIMIT",
+          symbol: pos.symbol,
+          side: normalizeSide(pos.side),
+        });
+      }
     }
+    
+    // Check EOD limit
     if (eodReached) {
       await emitEodLimitReached(args.deps, {
         ...base,
         heldMinutes: openedMs !== null ? Math.round((nowMs - openedMs) / 60_000) : null,
         eodTimeIst: getEodTimeIst(args.env),
       });
+      
+      // Enforce: request position close at market
+      if (enforce && args.deps?.closePosition) {
+        await args.deps.closePosition({
+          positionId: String(pos.id),
+          reason: "EOD",
+          symbol: pos.symbol,
+          side: normalizeSide(pos.side),
+        });
+      }
     }
   }
 }

@@ -10,10 +10,11 @@ export interface HoldingTelemetryEmitInput {
 }
 
 export interface HoldingTelemetryDeps {
-  emit(input: HoldingTelemetryEmitInput): void | Promise<void>;
-  getLastEmittedAt(key: string): Promise<number | null>;
-  putEmittedAt(key: string, ts: number): Promise<void>;
-}
+    emit(input: HoldingTelemetryEmitInput): void | Promise<void>;
+    getLastEmittedAt(key: string): Promise<number | null>;
+    putEmittedAt(key: string, ts: number): Promise<void>;
+    closePosition?(params: { positionId: string; reason: string; symbol: string; side: 'long' | 'short' }): Promise<void>;
+  }
 
 export const HOLDING_TELEMETRY_THROTTLE_MS = 60_000;
 

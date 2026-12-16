@@ -6,7 +6,7 @@ export const MOMENTUM_STRATEGY_MANIFEST = {
   author: 'System',
   requiredIndicators: ['EMA', 'RSI', 'MACD', 'ATR', 'Volume'],
   supportedTimeframes: ['5m', '15m', '1h', '4h'],
-  entryTimeframes: ['5m', '15m', '1h', '4h'],
+  entryTimeframes: ['5m'],
   dataTimeframes: ['1m', '5m', '15m', '1h', '4h'],
   shadowTimeframes: ['5m'],
   minimumCandles: 201,

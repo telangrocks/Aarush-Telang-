@@ -2,6 +2,7 @@ import { IStrategy } from '../../interfaces/IStrategy';
 import { StrategyContext } from '../../context/StrategyContext';
 import { EvaluationResult } from '../../dto/EvaluationResult';
 import { ScalperV2Config, DEFAULT_SCALPER_CONFIG } from './ScalperV2Config';
+import { SCALPER_V2_MANIFEST } from './ScalperV2Rules';
 
 import { IndicatorEngine } from '../../indicator/IndicatorEngine';
 import { ConditionEngine } from '../../condition/ConditionEngine';
@@ -41,25 +42,25 @@ function getCandleCloseTime(candle: NormalizedCandle, tf: string): number {
 
 export class ScalperV2Strategy implements IStrategy {
   public readonly manifest: StrategyManifest = {
-    id: 'ScalperV2',
-    displayName: 'Scalper V2',
+    id: SCALPER_V2_MANIFEST.id,
+    displayName: SCALPER_V2_MANIFEST.name,
     description: 'A high-frequency trend-following scalper leveraging fast EMAs and ATR-based risk management.',
-    version: '2.0.0',
-    category: 'Scalping',
+    version: SCALPER_V2_MANIFEST.version,
+    category: SCALPER_V2_MANIFEST.category,
     riskProfile: 'High',
     supportedMarkets: ['CRYPTO'],
-    supportedTimeframes: ['5m', '15m', '1h', '4h'],
-    entryTimeframes: ['5m', '15m', '1h', '4h'],
-    dataTimeframes: ['1m', '3m', '5m', '15m', '1h', '4h'],
-    shadowTimeframes: ['1m'],
-    minimumCandles: 200,
+    supportedTimeframes: SCALPER_V2_MANIFEST.supportedTimeframes as Timeframe[],
+    entryTimeframes: SCALPER_V2_MANIFEST.entryTimeframes as Timeframe[],
+    dataTimeframes: SCALPER_V2_MANIFEST.dataTimeframes as Timeframe[],
+    shadowTimeframes: SCALPER_V2_MANIFEST.shadowTimeframes as Timeframe[],
+    minimumCandles: SCALPER_V2_MANIFEST.minimumCandles,
     defaultConfiguration: DEFAULT_SCALPER_CONFIG,
     supportsLong: true,
     supportsShort: true,
     supportsPaperTrading: true,
     supportsLiveTrading: true,
     status: 'ACTIVE',
-    author: 'System',
+    author: SCALPER_V2_MANIFEST.author,
     parameters: [
       { key: 'risk_level', displayName: 'Risk Level', type: 'ENUM', defaultValue: 'Medium', isRequired: true, options: ['Low', 'Medium', 'High'] },
       { key: 'mode', displayName: 'Mode', type: 'ENUM', defaultValue: 'Aggressive', isRequired: true, options: ['Conservative', 'Moderate', 'Aggressive'] }
@@ -222,9 +223,9 @@ export class ScalperV2Strategy implements IStrategy {
     };
     const riskAssessment = this.riskEngine.evaluate(riskContext);
 
-    // 5. Signal: 5m and 15m identify short-term entry opportunities; 1h and 4h confirm broader market direction
-    const MACRO_CONFIRMATION_TIMEFRAMES: Timeframe[] = ['1h', '4h'];
-    const isEntryTimeframe = targetTimeframe === '5m' || targetTimeframe === '15m';
+    // 5. Signal: 1m identifies short-term entry opportunities; 3m/5m/15m/1h/4h confirm broader market direction
+    const MACRO_CONFIRMATION_TIMEFRAMES: Timeframe[] = ['3m', '5m', '15m', '1h', '4h'];
+    const isEntryTimeframe = targetTimeframe === '1m';
 
     let activeSignal: TradingSignal | null = null;
     const reasoning: string[] = [];

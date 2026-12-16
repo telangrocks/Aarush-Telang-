@@ -63,7 +63,7 @@ TELEMETRY_DEPLOYMENT_ENVIRONMENT = "production"
 TELEMETRY_FALLBACK_ON_ERROR = "false"
 TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR = "true"
 ENABLE_HOLDING_MANAGER = "true"
-HOLDING_TIME_LIMIT_MODE = "warn"
+HOLDING_TIME_LIMIT_MODE = "enforce"
 SHADOW_TF_ENABLED = "true"
 
 # Built-in Grafana OTLP telemetry pipeline with durable Cloudflare Queue fallback.
@@ -119,7 +119,7 @@ crons = []
 [env.staging.vars]
 ENVIRONMENT = "demo"
 ENABLE_HOLDING_MANAGER = "true"
-HOLDING_TIME_LIMIT_MODE = "warn"
+HOLDING_TIME_LIMIT_MODE = "enforce"
 SHADOW_TF_ENABLED = "true"
 SIGNAL_MANAGER_MODE = "SHADOW"
 STAGING_ISOLATION_MODE = "demo"

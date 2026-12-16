@@ -6,6 +6,11 @@ export const SCALPER_V2_MANIFEST = {
   category: 'Scalping',
   supportedExchanges: ['bybit'],
   supportedMarkets: ['CRYPTO'],
-  baseTimeframe: '5m',
-  macroTimeframes: ['15m']
+  baseTimeframe: '1m',
+  macroTimeframes: ['3m', '5m', '15m'],
+  supportedTimeframes: ['1m', '3m', '5m', '15m', '1h', '4h'],
+  entryTimeframes: ['1m'],
+  dataTimeframes: ['1m', '3m', '5m', '15m', '1h', '4h'],
+  shadowTimeframes: ['1m'],
+  minimumCandles: 200,
 };
