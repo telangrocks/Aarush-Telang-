@@ -909,6 +909,64 @@ export class TradingBot {
     }
   }
 
+  private async accumulateShadowTfCycle(
+    userId: string,
+    cycleId: string | undefined,
+    delta: { fetchCalls: number; evaluated: number; signals: number; errors: number; bybitCalls: number }
+  ): Promise<void> {
+    if (!cycleId) return;
+    const KEY = 'shadowTfCycleAcc';
+    let acc: any = null;
+    try {
+      acc = await this.state.storage.get(KEY);
+    } catch {
+      acc = null;
+    }
+    const now = Date.now();
+    if (acc && typeof acc === 'object' && acc.cycleId && acc.cycleId !== cycleId) {
+      const payload = {
+        shadowFetchCalls: typeof acc.fetchCalls === 'number' ? acc.fetchCalls : 0,
+        evaluated: typeof acc.evaluated === 'number' ? acc.evaluated : 0,
+        signals: typeof acc.signals === 'number' ? acc.signals : 0,
+        errors: typeof acc.errors === 'number' ? acc.errors : 0,
+        symbolsProcessed: typeof acc.symbols === 'number' ? acc.symbols : 0,
+        bybitProviderCallCount: typeof acc.bybitCalls === 'number' ? acc.bybitCalls : 0,
+        autoDisabled: this.shadowTfAutoDisabled,
+        shadowOnlyTimeframes: '1m,3m',
+      };
+      console.log(`[SHADOW_TF_CYCLE] cycle=${acc.cycleId} shadowFetchCalls=${payload.shadowFetchCalls} evaluated=${payload.evaluated} signals=${payload.signals} errors=${payload.errors} symbols=${payload.symbolsProcessed} bybitProviderCalls=${payload.bybitProviderCallCount} autoDisabled=${payload.autoDisabled}`);
+      try {
+        this.telemetrySink.emit({
+          userId,
+          category: 'STRATEGY',
+          component: 'TradingBot',
+          eventName: 'SHADOW_TF_CYCLE',
+          severity: 'INFO',
+          cycleId: acc.cycleId,
+          payload,
+        });
+      } catch {
+        // Telemetry failure must never affect the live cycle.
+      }
+    }
+    const next =
+      acc && typeof acc === 'object' && acc.cycleId === cycleId
+        ? acc
+        : { cycleId, fetchCalls: 0, evaluated: 0, signals: 0, errors: 0, symbols: 0, bybitCalls: 0, updatedAt: now };
+    next.fetchCalls = (typeof next.fetchCalls === 'number' ? next.fetchCalls : 0) + delta.fetchCalls;
+    next.evaluated = (typeof next.evaluated === 'number' ? next.evaluated : 0) + delta.evaluated;
+    next.signals = (typeof next.signals === 'number' ? next.signals : 0) + delta.signals;
+    next.errors = (typeof next.errors === 'number' ? next.errors : 0) + delta.errors;
+    next.symbols = (typeof next.symbols === 'number' ? next.symbols : 0) + 1;
+    next.bybitCalls = delta.bybitCalls;
+    next.updatedAt = now;
+    try {
+      await this.state.storage.put(KEY, next);
+    } catch {
+      // Storage failure degrades to no aggregation for this cycle.
+    }
+  }
+
   public getSignalLifecycleManager(): SignalLifecycleManager {
     return this.signalLifecycleManager;
   }
@@ -2165,6 +2223,27 @@ export class TradingBot {
           },
           this.env
         );
+      } else if (category === 'SAFETY' && eventName === 'SHADOW_TF_DISABLED') {
+        emitStageSpan(
+          {
+            stage: 6,
+            tier: 'TIER_1',
+            eventType: 'SHADOW_TF_DISABLED',
+            status: 'FAIL',
+            severity: 'ERROR',
+            component: String(event.component || 'TradingBot'),
+            sourceFile: 'backend/src/trading-bot.ts',
+            userId: event.userId,
+            cycleId: event.cycleId,
+            symbol: event.symbol,
+            errorCode: 'SHADOW_TF_DISABLED',
+            message: `Shadow timeframe fetching auto-disabled for ${event.symbol || 'account'}: ${String(payload.error || payload.reason || 'rate-limit/WAF')}`,
+            outputSummary: {
+              ...payload,
+            },
+          },
+          this.env
+        );
       } else if (category === 'SAFETY') {
         const gateName = String(payload.gate || eventName || 'SAFETY_GATE');
         const passed = payload.passed === true;
@@ -2303,6 +2382,47 @@ export class TradingBot {
             userId: event.userId,
             cycleId: event.cycleId,
             message: `Autonomous trading bot heartbeat (active=${Boolean(payload.isActive)}, symbols=${payload.monitoredSymbolsCount ?? 0})`,
+            outputSummary: {
+              ...payload,
+            },
+          },
+          this.env
+        );
+      } else if (category === 'STRATEGY' && eventName === 'SHADOW_TF_SIGNAL') {
+        emitStageSpan(
+          {
+            stage: 5,
+            tier: 'TIER_2',
+            eventType: 'SHADOW_TF_SIGNAL',
+            status: 'PASS',
+            severity: 'INFO',
+            component: String(event.component || 'TradingBot'),
+            sourceFile: 'backend/src/trading-bot.ts',
+            userId: event.userId,
+            cycleId: event.cycleId,
+            symbol: event.symbol,
+            strategyId: event.strategyId,
+            timeframe: typeof payload.primaryTimeframe === 'string' ? payload.primaryTimeframe : undefined,
+            message: `Shadow TF signal (discarded, shadow-only) ${String(event.strategyId || payload.strategy || 'unknown')} ${String(payload.primaryTimeframe || '')} ${String(payload.side || '')} for ${event.symbol || 'symbol'}`,
+            outputSummary: {
+              ...payload,
+            },
+          },
+          this.env
+        );
+      } else if (category === 'STRATEGY' && eventName === 'SHADOW_TF_CYCLE') {
+        emitStageSpan(
+          {
+            stage: 5,
+            tier: 'TIER_2',
+            eventType: 'SHADOW_TF_CYCLE',
+            status: 'PASS',
+            severity: payload.autoDisabled === true ? 'ERROR' : 'INFO',
+            component: String(event.component || 'TradingBot'),
+            sourceFile: 'backend/src/trading-bot.ts',
+            userId: event.userId,
+            cycleId: event.cycleId,
+            message: `Shadow TF cycle aggregate: evaluated=${payload.evaluated ?? 0} signals=${payload.signals ?? 0} errors=${payload.errors ?? 0} shadowFetchCalls=${payload.shadowFetchCalls ?? 0}`,
             outputSummary: {
               ...payload,
             },
@@ -9869,7 +9989,7 @@ export class TradingBot {
                           }
                         }
                         console.log(`[SHADOW_TF_API_CALLS] cycle=${cycleId} symbol=${currentSymbol} bybitProviderCalls=${bybitCallCounter.count} shadowFetchCalls=${shadowFetchCalls} shadowOnlyTfs=${shadowOnlyTfs.join(',')} autoDisabled=${this.shadowTfAutoDisabled} signalsLogged=${shadowSummary.signalsLogged}`);
-                        this.telemetrySink.emit({ userId, category: 'STRATEGY', component: 'TradingBot', eventName: 'SHADOW_TF_API_CALLS', severity: 'INFO', cycleId, symbol: currentSymbol, payload: { bybitProviderCallCount: bybitCallCounter.count, shadowFetchCalls, shadowOnlyTimeframes: shadowOnlyTfs.join(','), autoDisabled: this.shadowTfAutoDisabled, signalsLogged: shadowSummary.signalsLogged, evaluated: shadowSummary.evaluated, errors: shadowSummary.errors } });
+                        await this.accumulateShadowTfCycle(userId, cycleId, { fetchCalls: shadowFetchCalls, evaluated: shadowSummary.evaluated, signals: shadowSummary.signalsLogged, errors: shadowSummary.errors, bybitCalls: bybitCallCounter.count }).catch(() => {});
                       } catch (shadowErr) {
                         console.warn(`[SHADOW_TF] shadow block failed for ${currentSymbol} (live path unaffected): ${shadowErr instanceof Error ? shadowErr.message : String(shadowErr)}`);
                       }
