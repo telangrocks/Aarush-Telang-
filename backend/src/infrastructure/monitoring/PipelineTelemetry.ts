@@ -78,6 +78,7 @@ export interface TelemetryBindingEnv {
   GRAFANA_OTLP_PROTOCOL?: unknown;
   TELEMETRY_SINK_MODE?: unknown;
   TELEMETRY_DEPLOYMENT_ENVIRONMENT?: unknown;
+  STAGING_ISOLATION_MODE?: unknown;
   TELEMETRY_FALLBACK_ON_ERROR?: unknown;
   TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR?: unknown;
   ENVIRONMENT?: string;
@@ -281,6 +282,64 @@ function getOrCreateFallbackEmitter(producer: BackendProducerName): TelemetryEmi
  * Never inherits secrets, Grafana tokens, or Cloudflare Fetcher/Queue bindings from any prior
  * request or module-global state in the V8 isolate.
  */
+// Fixed-window, per-isolate staging counters. No timers or durable state are used.
+const STAGING_CONSOLE_WINDOW_MS = 60_000;
+const STAGING_CONSOLE_MAX_ERRORS = 10;
+let stagingConsoleWindow: { startedAt: number; emitted: number; suppressed: number; invalid: number } | undefined;
+
+function currentStagingConsoleWindow() {
+  const now = Date.now();
+  if (!stagingConsoleWindow || now - stagingConsoleWindow.startedAt >= STAGING_CONSOLE_WINDOW_MS) {
+    const previous = stagingConsoleWindow;
+    stagingConsoleWindow = { startedAt: now, emitted: 0, suppressed: 0, invalid: 0 };
+    if (previous && (previous.suppressed || previous.invalid)) {
+      try {
+        console.error("[staging-telemetry-summary]", JSON.stringify({
+          suppressed: previous.suppressed, invalid: previous.invalid,
+        }));
+      } catch { /* Logging must not interrupt the caller. */ }
+    }
+  }
+  return stagingConsoleWindow;
+}
+
+// The scoped emitter validates the fields needed by the staging console path.
+class StagingConsoleTelemetryEmitter extends TelemetryEmitter {
+  override emit(input: Parameters<TelemetryEmitter["emit"]>[0]): ReturnType<TelemetryEmitter["emit"]> {
+    try {
+      const window = currentStagingConsoleWindow();
+      if (!input || typeof input !== 'object' || !Number.isInteger(input.stage) ||
+          input.stage! < 1 || input.stage! > 9 ||
+          typeof input.eventType !== 'string' || !input.eventType.trim() ||
+          typeof input.component !== 'string' || !input.component.trim() ||
+          typeof input.message !== 'string' || !input.message.trim() ||
+          typeof input.status !== 'string' || !['PASS', 'WARN', 'FAIL', 'SKIPPED', 'UNKNOWN'].includes(input.status) ||
+          (input.journey !== undefined && !['SYSTEM', 'JOURNEY_A_DISCOVERY', 'JOURNEY_B_AUTONOMOUS'].includes(input.journey)) ||
+          (input.tier !== undefined && !['TIER_1', 'TIER_2', 'TIER_3'].includes(input.tier)) ||
+          (input.environment !== undefined && !['realnet', 'demo', 'unknown'].includes(input.environment)) ||
+          (input.severity !== undefined && !['INFO', 'WARNING', 'ERROR', 'CRITICAL'].includes(input.severity))) {
+        window.invalid += 1;
+        return null;
+      }
+      const event = super.emit(input);
+      if (event && (event.severity === 'ERROR' || event.severity === 'CRITICAL')) {
+        if (window.emitted >= STAGING_CONSOLE_MAX_ERRORS) {
+          window.suppressed += 1;
+        } else {
+          window.emitted += 1;
+          try {
+            console.error("[staging-telemetry]", JSON.stringify({
+              stage: event.stage, eventType: event.eventType,
+              component: event.component, severity: event.severity,
+            }));
+          } catch { /* Logging must not interrupt the caller. */ }
+        }
+      }
+      return event;
+    } catch { return null; }
+  }
+}
+
 export function createScopedTelemetryEmitter(
   producer: BackendProducerName,
   env?: TelemetryBindingEnv | null,
@@ -316,10 +375,23 @@ export function createScopedTelemetryEmitter(
     Boolean(resolvedTracker) &&
     options?.includeSelfDiagnostic !== false;
 
+  // Explicit staging worker mode is console-only. Never forward it to a
+  // remotely bound sink, even if an unrelated binding is present.
+  if (env.TELEMETRY_DEPLOYMENT_ENVIRONMENT === 'staging' && readTelemetrySinkMode(env) === 'worker') {
+    return new StagingConsoleTelemetryEmitter({
+      producer, sinkMode: 'worker', fallbackOnError: false,
+      queue: null, httpFallback: null, grafanaOtlp: null,
+      maxBufferSize: 200, maxBatchSize: 50,
+      onFlushComplete: options?.onFlushComplete,
+    });
+  }
+
   return new TelemetryEmitter({
     producer,
     queue: (env.TELEMETRY_QUEUE as TelemetryIngestBinding | undefined) ?? null,
     httpFallback: (env.MONITOR_INGEST_SERVICE as HttpIngestServiceBinding | undefined) ?? null,
+    httpFallbackUrl: env.MONITOR_INGEST_SERVICE && env.ENVIRONMENT === 'demo' && env.STAGING_ISOLATION_MODE === 'demo'
+      ? 'https://monitoring.internal/internal/ingest' : undefined,
     httpIngestSecret: readIngestSecret(env),
     grafanaOtlp: readGrafanaOtlpConfig(env),
     sinkMode: readTelemetrySinkMode(env),

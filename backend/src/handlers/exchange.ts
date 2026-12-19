@@ -3809,13 +3809,34 @@ export async function handleGetTradingBotStatus(
       new Request("http://bot/status", { method: "GET" }),
     );
 
+    if (response.status >= 500) throw new Error("Trading bot Durable Object unavailable");
+
     const data = await response.json<{ isActive: boolean; coinId: string | null; strategy: string | null }>();
     c.status(response.status as any);
     return c.json(data);
   } catch (e: unknown) {
-    const error = e as Error;
-    c.status(200);
-    return c.json({ isActive: false, coinId: null, strategy: null, message: error.message || "Bot is currently stopped" });
+    try {
+      emitBackendErrorSpan({
+        error: e,
+        eventType: "TRADING_BOT_STATUS_ERROR",
+        stage: 1,
+        component: "handleGetTradingBotStatus",
+        sourceFile: "backend/src/handlers/exchange.ts",
+      });
+    } catch {
+      // Telemetry must not prevent the unavailable response.
+    }
+    console.error("[trading-bot] status unavailable");
+    c.status(503);
+    return c.json({
+      success: false,
+      code: "SYSTEM_UNAVAILABLE",
+      state: "UNAVAILABLE",
+      isActive: null,
+      coinId: null,
+      strategy: null,
+      message: "Trading bot status is temporarily unavailable. Please try again shortly.",
+    });
   }
 }
 
@@ -3834,25 +3855,31 @@ export async function handleGetAnalysisStatus(
       new Request("http://bot/analysis-status", { method: "GET" }),
     );
 
+    if (response.status >= 500) throw new Error("Trading bot Durable Object unavailable");
+
     const data = await response.json<any>();
     c.status(response.status as any);
     return c.json(data);
   } catch (e: unknown) {
-    const error = e as Error;
-    const errMsg = error?.message || String(e);
-    emitBackendErrorSpan({
-      error: e,
-      eventType: "TRADING_BOT_ACTIVATE_ERROR",
-      stage: 1,
-      component: "handleActivateTradingBot",
-      sourceFile: "backend/src/handlers/exchange.ts",
-    });
-    console.warn(`[trading-bot] analysis-status fallback due to:`, errMsg);
-    c.status(200);
+    try {
+      emitBackendErrorSpan({
+        error: e,
+        eventType: "TRADING_BOT_ANALYSIS_STATUS_ERROR",
+        stage: 1,
+        component: "handleGetAnalysisStatus",
+        sourceFile: "backend/src/handlers/exchange.ts",
+      });
+    } catch {
+      // Telemetry must not prevent the unavailable response.
+    }
+    console.error("[trading-bot] analysis status unavailable");
+    c.status(503);
     return c.json({
-      isActive: false,
-      engineStatus: { state: "STOPPED", isRunning: false, activeStrategy: null },
-      safeMode: false,
+      success: false,
+      code: "SYSTEM_UNAVAILABLE",
+      isActive: null,
+      engineStatus: { state: "UNAVAILABLE", health: "DEGRADED", isRunning: null, activeStrategy: null },
+      safeMode: null,
       strategy: null,
       coinId: null,
       scanningProgress: 0,
@@ -3861,7 +3888,7 @@ export async function handleGetAnalysisStatus(
       nearMatches: [],
       checkpoints: [],
       logs: [],
-      message: errMsg || "Bot is currently stopped",
+      message: "Trading bot analysis status is temporarily unavailable. Please try again shortly.",
     });
   }
 }

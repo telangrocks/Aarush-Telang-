@@ -227,6 +227,23 @@ export class BybitAdapter extends BaseExchangeAdapter {
         path.startsWith('/v5/order/') ||
         path.startsWith('/v5/position/trading-stop'));
 
+    if (isOrderMutation && isPrivate) {
+      const config = this.getConfig();
+      const host = this.getHost();
+      const isDemoHost = host.includes('demo');
+      const isDemoConfig = config.environment === 'demo';
+
+      if (isDemoHost && !isDemoConfig) {
+        throw new UnifiedError(
+          'Order mutation blocked: non-demo exchange environment not allowed in staging',
+          'STAGING_ORDER_BLOCKED',
+          undefined,
+          undefined,
+          403
+        );
+      }
+    }
+
     let status = 0;
     let errText = '';
     try {

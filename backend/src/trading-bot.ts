@@ -8618,7 +8618,7 @@ export class TradingBot {
         // fetchPositions per 60s per user; the single snapshot is shared with recovery/reconcile.
         if ((this.env as any).ENABLE_HOLDING_MANAGER === 'true') {
           const holdingTelemetryDeps = {
-            emit: (input: any) => emitStageSpan({ stage: 8, tier: 'TIER_1', component: 'position-holding', ...input }),
+            emit: (input: any) => { emitStageSpan({ stage: 8, tier: 'TIER_1', component: 'position-holding', ...input }); },
             getLastEmittedAt: async (key: string) => (await this.state.storage.get<number>(key)) ?? null,
             putEmittedAt: async (key: string, ts: number) => { await this.state.storage.put(key, ts); },
           };

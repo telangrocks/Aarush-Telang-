@@ -265,7 +265,11 @@ export class BackendDiagnosticSink {
             lifecycleStage: BackendDiagnosticSink.mapToBotLifecycleStage(normalizedEvent.category, normalizedEvent.eventName),
             errorCode: (normalizedEvent.payload?.errorCode as string) || (normalizedEvent.payload?.gate as string) || undefined,
             message: `${normalizedEvent.category} - ${normalizedEvent.eventName}`,
-            evidence: normalizedEvent.payload
+            evidence: {
+              ...normalizedEvent.payload,
+              symbol: normalizedEvent.symbol || normalizedEvent.payload?.symbol,
+              strategyId: normalizedEvent.strategyId || normalizedEvent.payload?.strategyId
+            }
           },
           {
             db: this.db,
