@@ -18,7 +18,8 @@ export class SignalEngine {
     context: SignalContext,
     conditionResult: ConditionResult,
     confidenceScore: ConfidenceScore,
-    riskAssessment: RiskAssessment
+    riskAssessment: RiskAssessment,
+    rejectedReasons?: string[]
   ): TradingSignal | null {
     const tfConfidence = confidenceScore.timeframes[context.timeframe];
 
@@ -64,6 +65,7 @@ export class SignalEngine {
     const { isValid, reasoning } = this.validator.validate(tfConfidence, riskAssessment, proposedType);
 
     if (!isValid) {
+      rejectedReasons?.push(...reasoning);
       return null;
     }
 

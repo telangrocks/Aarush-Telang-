@@ -1,3 +1,4 @@
+import * as pipeline from '../../src/infrastructure/monitoring/PipelineTelemetry';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import BigNumber from 'bignumber.js';
 import { BybitAdapter } from '../../src/infrastructure/exchange/adapters/BybitAdapter';
@@ -482,7 +483,7 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
       expect(json.message).toContain('Automatic reconciliation is pending');
     });
 
-    it('F-08: Failed order intent (0 fill) authorizes safe retry attempt #2 with attemptHistory', async () => {
+    function retryRequest(missing?: 'stopLoss' | 'takeProfit') {
       const alertId = 'alert-retry-test-1';
       const targetAlert = {
         id: alertId,
@@ -490,6 +491,8 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         side: 'BUY',
         status: 'failed',
         entryPrice: 62.14,
+        stopLoss: 58.91,
+        takeProfit: 65.26,
         positionSize: 10,
         quantity: 0.16,
         strategy: 'scalper-v2',
@@ -497,6 +500,7 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
         generation: 1,
         approvalGeneration: 1,
       };
+      if (missing) Reflect.deleteProperty(targetAlert, missing);
       mockStorage.set('alerts', [targetAlert]);
       // Attempt 1 failed
       mockStorage.set(`intent:order:${alertId}`, {
@@ -518,7 +522,88 @@ describe('CryptoPulse Refurbishment F-08 through F-14 Verification', () => {
           entryIntent: 'IMMEDIATE',
         }),
       });
+      return { alertId, req };
+    }
 
+    it.each(['stopLoss', 'takeProfit'] as const)('F-08: blocks a zero-fill immediate retry lacking %s', async missing => {
+      const { req } = retryRequest(missing);
+      const response = await bot.fetch(req);
+      expect(response.status).toBe(409);
+      expect((await response.json<any>()).code).toBe('INVALID_EXECUTION_PRICE_INPUTS');
+      expect(ExchangeManager.executeIdempotentOrder).not.toHaveBeenCalled();
+    });
+
+    it.each(['simultaneous', 'after fallback lease release'])(
+      'PRD-01: only one adapter dispatch for the same intent (%s)', async timing => {
+        const { alertId, req } = retryRequest();
+        mockStorage.delete(`intent:order:${alertId}`);
+        mockStorage.get('alerts')[0].status = 'pending';
+        const duplicate = req.clone();
+        const provider = await ExchangeManager.getProvider('bybit', {} as any);
+        const create = vi.mocked(provider.createOrder);
+        const original = create.getMockImplementation()!;
+        let finish!: () => void;
+        const pending = new Promise<void>(resolve => { finish = resolve; });
+        create.mockImplementationOnce(async (...args) => {
+          await pending;
+          return original(...args);
+        });
+
+        // Wrap the real lease, including its storage transaction. Observe the actual release.
+        const acquire = (bot as any).acquireDispatchLease.bind(bot);
+        const released = vi.fn();
+        vi.spyOn(bot as any, 'acquireDispatchLease').mockImplementation(async (...args) => {
+          const release = await acquire(...args);
+          return () => { release(); released(); };
+        });
+        const first = bot.fetch(req);
+        const concurrent = timing === 'simultaneous' ? bot.fetch(duplicate) : undefined;
+        try {
+          await vi.waitFor(() => expect(released).toHaveBeenCalledTimes(1));
+          expect(create).toHaveBeenCalledTimes(1);
+          expect(mockStorage.get(`intent:order:${alertId}`)).toMatchObject({ status: 'DISPATCHED' });
+          const loser = await (concurrent ? Promise.race([first, concurrent]) : bot.fetch(duplicate));
+          expect(loser.status).toBe(409);
+          expect(await loser.json()).toMatchObject({ error: 'A trade execution is already in progress.' });
+          expect(create).toHaveBeenCalledTimes(1);
+        } finally {
+          finish();
+        }
+        const results = await Promise.all(concurrent ? [first, concurrent] : [first]);
+        const winner = results.find(r => r.status === 200);
+        expect(await winner!.json()).toMatchObject({ success: true, alertId });
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(released).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    it('emits one approval per validated attempt with the same approval ID on retry', async () => {
+      const { alertId, req } = retryRequest();
+      const retry = req.clone();
+      mockStorage.delete(`intent:order:${alertId}`);
+      mockStorage.get('alerts')[0].status = 'pending';
+      const spans = vi.spyOn(pipeline, 'emitStageSpan');
+      try {
+        vi.mocked(ExchangeManager.executeIdempotentOrder).mockRejectedValueOnce(
+          Object.assign(new Error('Exchange rejected order'), { code: 'EXCHANGE_REJECTED' })
+        );
+        const first = await bot.fetch(req);
+        expect(first.status).toBe(200);
+        expect(await first.json()).toMatchObject({ success: false, order: { code: 'EXCHANGE_REJECTED' } });
+        expect(mockStorage.get(`intent:order:${alertId}`)).toMatchObject({ status: 'FAILED', attemptNumber: 1 });
+        const second = await bot.fetch(retry);
+        expect(second.status).toBe(200);
+        const approvals = spans.mock.calls.map(([event]) => event)
+          .filter(event => event.eventType === 'EXECUTION_PRICE_VALIDATED');
+        expect(approvals.map(({ approvalId, attemptNumber }) => [approvalId, attemptNumber]))
+          .toEqual([[alertId, 1], [alertId, 2]]);
+      } finally {
+        spans.mockRestore();
+      }
+    });
+
+    it('F-08: Failed order intent (0 fill) authorizes safe retry attempt #2 with attemptHistory', async () => {
+      const { alertId, req } = retryRequest();
       const response = await bot.fetch(req);
       const json = await response.json<any>();
       expect(response.status).toBe(200);

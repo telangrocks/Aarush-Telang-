@@ -610,7 +610,7 @@ describe("Trading Bot Durable Object - Architecture v2.0", () => {
     mockStorage.set('isActive', true);
     mockStorage.set('lock:alarmGeneration', 1);
     mockStorage.set('userId', 'user-123');
-    mockStorage.set('alerts', [ { id: 'alert-1', symbol: 'BTCUSDT', positionSize: 100, quantity: 0.02, status: 'pending', source: 'AUTONOMOUS', generation: 1, approvalGeneration: 1 } ]);
+    mockStorage.set('alerts', [ { id: 'alert-1', symbol: 'BTCUSDT', strategy: 'ScalperV2_NEW', positionSize: 100, quantity: 0.02, status: 'pending', source: 'AUTONOMOUS', generation: 1, approvalGeneration: 1 } ]);
     mockStorage.set('executionAuth:alert-1', {
       grantId: 'grant-alert-1-schema',
       alertId: 'alert-1',

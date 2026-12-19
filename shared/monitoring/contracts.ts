@@ -131,6 +131,8 @@ export interface PipelineTelemetryEvent {
   stageSeq: number;
   candleDatasetId?: string;
   alertId?: string;
+  /** Stable across retries of the same approval. Pair with attemptNumber. */
+  approvalId?: string;
   intentId?: string;
   clientOrderId?: string;
   orderId?: string;

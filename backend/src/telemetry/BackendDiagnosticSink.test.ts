@@ -81,6 +81,7 @@ describe('BackendDiagnosticSink', () => {
       gate: 'SAME_SYMBOL_ACTIVE_ALERT',
       existingAlertId: 'alt-uuid-123',
       existingStatus: 'pending',
+      reason: 'redundant-reason',
       // Prohibited fields:
       balance: 10000,
       quantity: 5,
@@ -92,7 +93,6 @@ describe('BackendDiagnosticSink', () => {
       message: 'prohibited-message',
       details: 'prohibited-details',
       reasoning: ['prohibited-reason-1', 'prohibited-reason-2'],
-      reason: 'redundant-reason'
     };
 
     const filtered = sink.filterAndSanitizePayload('FINAL_DISPATCH_GATE', injectedPayload);
@@ -114,7 +114,13 @@ describe('BackendDiagnosticSink', () => {
     expect(filtered.message).toBeUndefined();
     expect(filtered.details).toBeUndefined();
     expect(filtered.reasoning).toBeUndefined();
-    expect(filtered.reason).toBeUndefined();
+    expect(filtered.reason).toBe('redundant-reason');
+    expect(sink.filterAndSanitizePayload('FINAL_DISPATCH_GATE', {
+      reason: { details: 'private-data' },
+    }).reason).toBeUndefined();
+    expect(sink.filterAndSanitizePayload('FINAL_DISPATCH_GATE', {
+      reason: 'Opposing trend Bearer abcdefghijk',
+    }).reason).toBe('Opposing trend Bearer [REDACTED]');
   });
 
   it('Test 5 — controlled error codes: arbitrary exception strings are dropped', () => {

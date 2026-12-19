@@ -3975,7 +3975,20 @@ export class TradingBot {
 
 
           const side: 'BUY' | 'SELL' = target.side || 'BUY';
-          const alertStrategy = (target.strategy || '').replace(/_NEW$/, '');
+          const alertStrategy = typeof target.strategy === 'string'
+            ? target.strategy.trim().replace(/_NEW$/, '').trim()
+            : '';
+          if (!alertStrategy) {
+            await this.logAuditEvent(userId, 'EXECUTION_REJECTED_MISSING_STRATEGY', {
+              alertId: target.id, symbol: target.symbol, timeframe: target.timeframe,
+              gateName: 'StrategyIdentity', reasonCode: 'MISSING_STRATEGY_ID',
+            });
+            return new Response(JSON.stringify({
+              success: false,
+              code: 'MISSING_STRATEGY_ID',
+              error: 'Execution rejected: missing alert strategy identity.',
+            }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+          }
           const normalizedStrategyId = StrategyRegistry.getInstance().normalizeStrategyId(alertStrategy);
 
           // Safety Gate 1: Authoritative Strategy Manifest Validation (Enforced for all alerts)
@@ -4686,18 +4699,11 @@ export class TradingBot {
               // Phase 1D Option 2A: Pre-Dispatch Live Executable Price & Effective R:R Protection (MARKET orders only)
               // Runs after hard budget/lot validation (TradeValidator) and strictly BEFORE executionSnapshot,
               // FinalDispatchSafetyGate, and WAL dispatch. Reuses already-fetched `ticker` (ask for BUY / bid for SELL,
-              // fallback last) with 0 extra exchange API calls. Existing MARKET order execution semantics remain unchanged.
+              // fallback last) with 0 extra exchange API calls.
               const effectiveValidatorOrderType: 'MARKET' | 'LIMIT' | 'TRIGGER' =
                 triggerPrice !== undefined ? 'TRIGGER' : orderType;
-              const hasAlertRiskBoundaries =
-                typeof target.stopLoss === 'number' &&
-                Number.isFinite(target.stopLoss) &&
-                target.stopLoss > 0 &&
-                typeof target.takeProfit === 'number' &&
-                Number.isFinite(target.takeProfit) &&
-                target.takeProfit > 0;
-
-              if (effectiveValidatorOrderType === 'MARKET' && hasAlertRiskBoundaries) {
+              // Let the validator reject missing protection on immediate orders, including retries.
+              if (effectiveValidatorOrderType === 'MARKET') {
                 const liveBookPrice = ExecutionPriceValidator.resolveExecutableBookPrice(ticker, targetSideEnum);
                 const liveExecPrice = liveBookPrice.price ?? currentPrice;
                 const isCustomTargetAlert =
@@ -4792,6 +4798,29 @@ export class TradingBot {
                     { status: 409, headers: { 'Content-Type': 'application/json' } }
                   );
                 }
+                emitStageSpan({
+                  stage: 6,
+                  tier: 'TIER_1',
+                  eventType: 'EXECUTION_PRICE_VALIDATED',
+                  status: 'PASS',
+                  severity: 'INFO',
+                  component: 'ExecutionPriceValidator',
+                  sourceFile: 'backend/src/trading-bot.ts',
+                  userId,
+                  symbol: orderSymbol,
+                  strategyId: target.strategy,
+                  timeframe: target.timeframe,
+                  alertId: target.id,
+                  // Alert UUID is stable. The client order ID changes on a retry.
+                  approvalId: target.id,
+                  attemptNumber: retryAttemptNumber,
+                  message: 'Market execution price validated',
+                  outputSummary: {
+                    gateName: 'ExecutionPriceValidator',
+                    gateCategory: 'EXECUTION_PRICE_PROTECTION',
+                    decision: 'ALLOW',
+                  },
+                }, this.env);
               }
 
               const qty = rulesRes.quantizedQuantity ?? 0;
@@ -9770,6 +9799,20 @@ export class TradingBot {
                     }
                   }
 
+                  // Observe omissions after ordering without inserting or reordering candidates.
+                  for (const candidate of candidatesByStrategy.values()) {
+                    if (orderedActionableResults.includes(candidate)) continue;
+                    emitStageSpan({
+                      journey: 'JOURNEY_B_AUTONOMOUS', cycleId, userId, stage: 6, tier: 'TIER_1',
+                      component: 'TradingBot', eventType: 'UNREGISTERED_STRATEGY_SKIPPED',
+                      status: 'SKIPPED', severity: 'WARNING', errorCode: 'UNREGISTERED_STRATEGY',
+                      symbol: currentSymbol, strategyId: candidate.strategyId,
+                      timeframe: candidate.metadata.targetTimeframe || candidate.metadata.signal.timeframe,
+                      message: 'Candidate has no matching strategy manifest',
+                      outputSummary: { gateName: 'StrategyRegistry', reasonCode: 'UNREGISTERED_STRATEGY', decision: 'SKIPPED' },
+                    }, this.env);
+                  }
+
                   for (const result of orderedActionableResults) {
                     if (result?.hasSignal && result.metadata?.signal) {
                       const runtimeTargetTf = result.metadata?.targetTimeframe || result.metadata?.signal?.timeframe;
@@ -10118,6 +10161,8 @@ export class TradingBot {
                             payload: {
                               passed: false,
                               gate: arbitration.gate,
+                              gateName: 'DirectionalMtfArbitrator',
+                              reasonCode: arbGate,
                               reason: arbitration.reasoning,
                               side: sig.type,
                               timeframe: targetTimeframe
@@ -10131,6 +10176,18 @@ export class TradingBot {
                           });
                           continue; // Candidate-specific failure -> falls back to next registered strategy
                         }
+
+                        emitStageSpan({
+                          journey: 'JOURNEY_B_AUTONOMOUS', cycleId, userId, stage: 6, tier: 'TIER_3',
+                          component: 'DirectionalMtfArbitrator', eventType: 'ARBITRATION_PASSED',
+                          status: 'PASS', severity: 'INFO', symbol: currentSymbol,
+                          strategyId: result.strategyId, timeframe: targetTimeframe,
+                          message: 'Candidate passed directional arbitration',
+                          outputSummary: {
+                            gateName: 'DirectionalMtfArbitrator', decision: 'ALLOW',
+                            reasonCode: arbitration.gate, reason: arbitration.reasoning,
+                          },
+                        }, this.env);
 
                         const targetEntryPrice = storedTargetEntryPrice;
                         const alertSignalPrice = sig.signalPrice || price;

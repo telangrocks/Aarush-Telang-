@@ -337,6 +337,7 @@ export function sanitizeTelemetryEvent(
     traceId: raw.traceId ? scrubSensitiveString(String(raw.traceId)).slice(0, 80) : undefined,
     stageSeq: typeof raw.stageSeq === 'number' && Number.isFinite(raw.stageSeq) ? raw.stageSeq : 0,
     candleDatasetId: raw.candleDatasetId ? scrubSensitiveString(String(raw.candleDatasetId)).slice(0, 96) : undefined,
+    approvalId: raw.approvalId ? scrubSensitiveString(String(raw.approvalId)).slice(0, 80) : undefined,
     alertId: raw.alertId ? scrubSensitiveString(String(raw.alertId)).slice(0, 80) : undefined,
     intentId: raw.intentId ? scrubSensitiveString(String(raw.intentId)).slice(0, 80) : undefined,
     clientOrderId: raw.clientOrderId ? scrubSensitiveString(String(raw.clientOrderId)).slice(0, 80) : undefined,

@@ -150,45 +150,6 @@ export class MonitoringService {
       // Handle Deduplication with Atomic Bounded-Window UPSERT
       const now = Date.now();
       const windowBucket = Math.floor(now / MonitoringService.DEDUP_WINDOW_MS);
-      const existingDedup = this.dedupCache.get(event.fingerprint);
-
-      if (existingDedup && now - existingDedup.lastSeenAt < MonitoringService.DEDUP_WINDOW_MS) {
-        // Repeated occurrence within dedup window in this isolate
-        this.totalDeduplicated++;
-        existingDedup.count++;
-        existingDedup.lastSeenAt = now;
-
-        const persistUpdate = async () => {
-          try {
-            await options.db!.prepare(
-              `UPDATE system_incidents
-               SET occurrences = occurrences + 1, last_seen_at = ?
-               WHERE fingerprint = ? AND window_bucket = ? AND status = 'UNRESOLVED'`
-            )
-              .bind(now, event.fingerprint, windowBucket)
-              .run();
-          } catch (dbErr) {
-            this.writeFailuresCount++;
-            console.warn('[MonitoringService] Dedup update failed:', dbErr);
-          }
-        };
-
-        if (options.waitUntil) {
-          options.waitUntil(persistUpdate());
-        } else {
-          await persistUpdate();
-        }
-        return;
-      }
-
-      // First time in this isolate or new window bucket
-      if (this.dedupCache.size >= MonitoringService.MAX_DEDUP_CACHE) {
-        // Prune oldest 20%
-        const keysToPrune = Array.from(this.dedupCache.keys()).slice(0, 100);
-        for (const k of keysToPrune) this.dedupCache.delete(k);
-      }
-      this.dedupCache.set(event.fingerprint, { incidentId: event.id, lastSeenAt: now, count: 1 });
-
       const persistInsert = async () => {
         try {
           const evidenceJson = event.evidence ? JSON.stringify(event.evidence) : null;
@@ -231,6 +192,48 @@ export class MonitoringService {
           console.warn('[MonitoringService] D1 incident insert failed (degrading gracefully):', dbErr);
         }
       };
+
+      const cacheKey = `${windowBucket}:${event.fingerprint}`;
+      const existingDedup = this.dedupCache.get(cacheKey);
+
+      if (existingDedup && now - existingDedup.lastSeenAt < MonitoringService.DEDUP_WINDOW_MS) {
+        // Repeated occurrence within dedup window in this isolate
+        this.totalDeduplicated++;
+        existingDedup.count++;
+        existingDedup.lastSeenAt = now;
+
+        const persistUpdate = async () => {
+          try {
+            const update = await options.db!.prepare(
+              `UPDATE system_incidents
+               SET occurrences = occurrences + 1, last_seen_at = ?
+               WHERE fingerprint = ? AND window_bucket = ? AND status = 'UNRESOLVED'`
+            )
+              .bind(now, event.fingerprint, windowBucket)
+              .run();
+            // A resolved or removed row can leave a stale cache entry.
+            if (update.meta?.changes === 0) await persistInsert();
+          } catch (dbErr) {
+            this.writeFailuresCount++;
+            console.warn('[MonitoringService] Dedup update failed:', dbErr);
+          }
+        };
+
+        if (options.waitUntil) {
+          options.waitUntil(persistUpdate());
+        } else {
+          await persistUpdate();
+        }
+        return;
+      }
+
+      // First time in this isolate or new window bucket
+      if (this.dedupCache.size >= MonitoringService.MAX_DEDUP_CACHE) {
+        // Prune oldest 20%
+        const keysToPrune = Array.from(this.dedupCache.keys()).slice(0, 100);
+        for (const k of keysToPrune) this.dedupCache.delete(k);
+      }
+      this.dedupCache.set(cacheKey, { incidentId: event.id, lastSeenAt: now, count: 1 });
 
       if (options.waitUntil) {
         options.waitUntil(persistInsert());

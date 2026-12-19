@@ -244,11 +244,12 @@ export class ScalperV2Strategy implements IStrategy {
         signalContext,
         conditionResult,
         confidenceScore,
-        riskAssessment
+        riskAssessment,
+        reasoning
       );
 
       if (!tradingSignal) {
-        reasoning.push(`No qualified signal generated on ${targetTimeframe} trigger`);
+        if (!reasoning.length) reasoning.push(`No qualified signal generated on ${targetTimeframe} trigger`);
       } else {
         reasoning.push(...tradingSignal.reasoning);
         const candidateType = tradingSignal.type;

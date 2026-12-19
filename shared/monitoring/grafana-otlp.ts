@@ -314,6 +314,8 @@ export function buildOtlpLogsPayload(
     addStr('bot_id', ev.botId);
     addStr('discovery_cycle_id', ev.discoveryCycleId);
     addStr('alert_id', ev.alertId);
+    addStr('approval_id', ev.approvalId);
+    addInt('attempt_number', ev.attemptNumber);
     addStr('intent_id', ev.intentId);
     addStr('client_order_id', ev.clientOrderId);
     addStr('order_id', ev.orderId);

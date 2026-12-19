@@ -13,6 +13,7 @@
  * - Background persistence: uses Cloudflare Durable Object state.waitUntil() or executionCtx.waitUntil().
  */
 
+import { scrubSensitiveString } from '../../../shared/monitoring/sanitizer';
 import { MonitoringService } from '../infrastructure/monitoring/MonitoringService';
 import { BotLifecycleStage } from '../infrastructure/monitoring/MonitoringEvent';
 
@@ -56,6 +57,11 @@ export const EVENT_PAYLOAD_ALLOWLIST: Record<string, readonly string[]> = {
   STRATEGY_EVALUATION: ['hasSignal', 'signalType', 'confidenceScore', 'targetTimeframe', 'errorCode'],
   MARKET_REGIME_INFO: ['regime', 'score', 'allowed', 'reason'],
   FINAL_DISPATCH_GATE: [
+    'gateName',
+    'reasonCode',
+    'reason',
+    'strategyId',
+    'symbol',
     'passed',
     'gate',
     'phase',
@@ -210,7 +216,15 @@ export class BackendDiagnosticSink {
       }
 
       // Enforce primary allowlist and secondary recursive sanitizer
-      const sanitizedPayload = this.filterAndSanitizePayload(event.eventName, event.payload || {});
+      const payload = event.payload || {};
+      const sanitizedPayload = this.filterAndSanitizePayload(event.eventName,
+        event.eventName === 'FINAL_DISPATCH_GATE' ? {
+          ...payload,
+          gateName: payload.gateName ?? event.eventName,
+          reasonCode: payload.reasonCode ?? payload.errorCode ?? payload.gate,
+          strategyId: event.strategyId ?? payload.strategyId,
+          symbol: event.symbol ?? payload.symbol,
+        } : payload);
 
       const normalizedEvent: BotTelemetryEvent = {
         id: event.id || crypto.randomUUID(),
@@ -222,8 +236,8 @@ export class BackendDiagnosticSink {
         severity: event.severity || 'INFO',
         correlationId: event.correlationId ? String(event.correlationId).slice(0, 100) : null,
         cycleId: event.cycleId ? String(event.cycleId).slice(0, 100) : null,
-        symbol: event.symbol ? String(event.symbol).slice(0, 30) : null,
-        strategyId: event.strategyId ? String(event.strategyId).slice(0, 50) : null,
+        symbol: event.symbol ? scrubSensitiveString(String(event.symbol)).slice(0, 30) : null,
+        strategyId: event.strategyId ? scrubSensitiveString(String(event.strategyId)).slice(0, 50) : null,
         durationMs: typeof event.durationMs === 'number' ? Math.round(event.durationMs) : null,
         payload: sanitizedPayload
       };
@@ -319,6 +333,10 @@ export class BackendDiagnosticSink {
     for (const key of allowedKeys) {
       if (Object.prototype.hasOwnProperty.call(rawPayload, key)) {
         const val = rawPayload[key];
+        // New diagnostic fields are text only. Never admit nested payloads through them.
+        if (eventName === 'FINAL_DISPATCH_GATE' &&
+            ['gateName', 'reasonCode', 'reason', 'strategyId', 'symbol'].includes(key) &&
+            typeof val !== 'string') continue;
         if (val !== undefined) {
           filtered[key] = val;
         }
@@ -360,7 +378,7 @@ export class BackendDiagnosticSink {
       }
 
       if (typeof value === 'string') {
-        clean[key] = value.slice(0, BackendDiagnosticSink.MAX_STRING_LENGTH);
+        clean[key] = scrubSensitiveString(value).slice(0, BackendDiagnosticSink.MAX_STRING_LENGTH);
       } else if (value !== null && typeof value === 'object') {
         if (Array.isArray(value)) {
           clean[key] = value.map((item) =>

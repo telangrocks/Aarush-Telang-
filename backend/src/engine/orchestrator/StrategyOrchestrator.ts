@@ -1,3 +1,4 @@
+import { scrubSensitiveString } from '../../../../shared/monitoring/sanitizer';
 import { EngineStateMachine } from '../state-machine/EngineStateMachine';
 import { EngineState } from '../dto/EngineState';
 import { StrategyContext } from '../context/StrategyContext';
@@ -409,6 +410,14 @@ export class StrategyOrchestrator {
         // Swallow: telemetry must not affect evaluation, signals or returned results.
       }
 
+      const reasons = result.metadata?.reasoning;
+      // Do not infer a later arbitration decision from free-form strategy text.
+      const rejection = result.metadata?.forensicTrace?.exactRejectionGate;
+      const reasonCode = result.hasSignal ? 'SIGNAL_DETECTED'
+        : rejection && rejection !== 'NONE' ? rejection : 'NO_SIGNAL_CRITERIA_MET';
+      const skipReason = !result.hasSignal && Array.isArray(reasons)
+        ? reasons.filter(item => typeof item === 'string' && item.trim()).slice(-3).reverse().join(' | ')
+        : '';
       emitStageSpan({
         journey: 'JOURNEY_B_AUTONOMOUS',
         cycleId: telemetryContext?.cycleId,
@@ -433,8 +442,13 @@ export class StrategyOrchestrator {
           side: sigType,
           confidenceScore: result.confidenceScore,
           gateCategory: 'STRATEGY',
+          gateName: 'StrategyOrchestrator',
+          reasonCode,
+          strategyId: id,
+          symbol,
+          timeframe: targetTimeframe,
           decision: result.hasSignal ? 'ALLOW' : 'SKIPPED',
-          reason: result.hasSignal ? `Signal ${sigType}` : 'NO_SIGNAL_CRITERIA_MET',
+          reason: result.hasSignal ? `Signal ${sigType}` : skipReason ? scrubSensitiveString(skipReason) : 'NO_SIGNAL_CRITERIA_MET',
         },
       });
 

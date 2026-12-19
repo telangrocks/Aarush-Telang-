@@ -418,7 +418,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       expect(res.failedEvents).toBe(0);
     });
 
-    it('preserves identical spanId and batchId across direct failure and Monitoring Worker fallback, reporting DELIVERY_FAILED (not DELIVERED)', async () => {
+    it('preserves identical spanId and batchId across direct failure and Monitoring Worker fallback, reporting STORED_FOR_FORWARDING (not DELIVERED)', async () => {
       const ExportLogsServiceRequest = buildOtlpDecoder();
       const capturedProtoBodies: Uint8Array[] = [];
       const grafanaFetch = vi.fn().mockImplementation(async (_url, init) => {
@@ -455,6 +455,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         grafanaOtlp: baseGrafanaConfig,
         sinkMode: 'grafana',
         fallbackOnError: true,
+        httpFallbackUrl: 'https://monitoring.internal/internal/ingest',
         httpFallback: { fetch: workerFetch },
         httpIngestSecret: 'test-secret',
       });
@@ -489,7 +490,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       expect(attrs1.get('batch.id')?.string_value).toBe(fallbackEnv.batchId);
 
       // CRITICAL CONTRACT: Monitoring Worker only confirmed D1 storage (Grafana is async waitUntil)
-      expect(res.deliveryStatus).toBe('DELIVERY_FAILED');
+      expect(res.deliveryStatus).toBe('STORED_FOR_FORWARDING');
       expect(res.deliveryTarget).toBe('monitoring_worker_fallback');
       expect(res.deliveryMilestone).toBe('QUEUE_ACCEPTED');
       expect(res.deliveredEvents).toBe(0);
@@ -685,7 +686,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         env
       );
 
-      expect(res.status).toBe(503);
+      expect(res.status).toBe(202);
       const json = (await res.json()) as any;
       expect(json.success).toBe(true);
       expect(json.accepted).toBe(1);
@@ -720,7 +721,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       expect(recAttrs.get('user_id')?.string_value).toBe('usr_android_stage9');
     });
 
-    it('reports DELIVERY_FAILED (delivered: false, storedInFallback: false) when direct Grafana fails and Monitoring Worker stores for async waitUntil forwarding', async () => {
+    it('reports STORED_FOR_FORWARDING (delivered: false, storedInFallback: true) when direct Grafana fails and Monitoring Worker stores for async waitUntil forwarding', async () => {
       globalThis.fetch = vi.fn().mockResolvedValue(new Response('Service Unavailable', { status: 503 })) as any;
       const workerFetch = vi.fn().mockResolvedValue(
         new Response(
@@ -741,6 +742,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
 
       const env = {
         ENVIRONMENT: 'demo',
+        STAGING_ISOLATION_MODE: 'demo',
         GRAFANA_OTLP_ENDPOINT: baseGrafanaConfig.endpoint,
         GRAFANA_INSTANCE_ID: baseGrafanaConfig.instanceId,
         GRAFANA_API_TOKEN: baseGrafanaConfig.apiToken,
@@ -765,14 +767,14 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         env
       );
 
-      expect(res.status).toBe(503);
+      expect(res.status).toBe(202);
       const json = (await res.json()) as any;
       expect(json.success).toBe(true);
       expect(json.accepted).toBe(1);
       expect(json.ids).toEqual(['spn_android_fallback_1']);
       expect(json.delivered).toBe(false);
       expect(json.storedInFallback).toBe(true);
-      expect(json.deliveryStatus).toBe('DELIVERY_FAILED');
+      expect(json.deliveryStatus).toBe('STORED_FOR_FORWARDING');
       expect(json.deliveryMilestone).toBe('QUEUE_ACCEPTED');
       expect(json.deliveryTarget).toBe('monitoring_worker_fallback');
       expect(json.deliveredCount).toBe(0);
@@ -786,6 +788,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
 
       const env = {
         ENVIRONMENT: 'demo',
+        STAGING_ISOLATION_MODE: 'demo',
         GRAFANA_OTLP_ENDPOINT: baseGrafanaConfig.endpoint,
         GRAFANA_INSTANCE_ID: baseGrafanaConfig.instanceId,
         GRAFANA_API_TOKEN: baseGrafanaConfig.apiToken,
@@ -941,7 +944,17 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it('reports DELIVERY_FAILED and DELIVERY_FAILED accurately in legacy worker-only mode', async () => {
+    it('does not route to the internal worker without explicit demo isolation', async () => {
+      const worker = vi.fn();
+      const response = await buildStage9App().fetch(makeStage9Request([{
+        schemaVersion: 2, spanId: 'spn_no_isolation', stage: 9, eventType: 'ANDROID_FCM_RECEIVED',
+        component: 'AndroidStage9Observer', status: 'PASS', message: 'No isolation',
+      }]), { ENVIRONMENT: 'demo', MONITOR_INGEST_SERVICE: { fetch: worker }, TELEMETRY_SINK_MODE: 'worker' });
+      expect(worker).not.toHaveBeenCalled();
+      expect(response.status).toBe(503);
+    });
+
+    it('reports STORED_FOR_FORWARDING and DELIVERY_FAILED accurately in legacy worker-only mode', async () => {
       const fetchSpy = vi.fn();
       globalThis.fetch = fetchSpy as any;
 
@@ -976,6 +989,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         ]),
         {
           ENVIRONMENT: 'demo',
+          STAGING_ISOLATION_MODE: 'demo',
           GRAFANA_OTLP_ENDPOINT: baseGrafanaConfig.endpoint,
           GRAFANA_INSTANCE_ID: baseGrafanaConfig.instanceId,
           GRAFANA_API_TOKEN: baseGrafanaConfig.apiToken,
@@ -984,14 +998,14 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         }
       );
 
-      expect(resOk.status).toBe(503);
+      expect(resOk.status).toBe(202);
       const jsonOk = (await resOk.json()) as any;
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(workerOk).toHaveBeenCalledTimes(1);
       expect(jsonOk.success).toBe(true);
       expect(jsonOk.delivered).toBe(false);
       expect(jsonOk.storedInFallback).toBe(true);
-      expect(jsonOk.deliveryStatus).toBe('DELIVERY_FAILED');
+      expect(jsonOk.deliveryStatus).toBe('STORED_FOR_FORWARDING');
       expect(jsonOk.deliveryTarget).toBe('monitoring_worker');
 
       const workerFail = vi.fn().mockResolvedValue(new Response('Down', { status: 503 }));
@@ -1009,6 +1023,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         ]),
         {
           ENVIRONMENT: 'demo',
+          STAGING_ISOLATION_MODE: 'demo',
           TELEMETRY_SINK_MODE: 'worker',
           MONITOR_INGEST_SERVICE: { fetch: workerFail },
         }
@@ -1187,6 +1202,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       // Request C has its own workerFetchB WITHOUT INTERNAL_INGEST_SECRET -> must NOT inherit secret_from_request_A!
       const envC = {
         ENVIRONMENT: 'demo',
+        STAGING_ISOLATION_MODE: 'demo',
         TELEMETRY_SINK_MODE: 'worker',
         MONITOR_INGEST_SERVICE: { fetch: workerFetchB },
       };
@@ -1204,7 +1220,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         message: 'Req C',
       });
       const resC = await emitterC.flushWithDetails();
-      expect(resC.deliveryStatus).toBe('DELIVERY_FAILED');
+      expect(resC.deliveryStatus).toBe('STORED_FOR_FORWARDING');
       expect(workerFetchB).toHaveBeenCalledTimes(1);
       expect(workerFetchBHeaders[0]).toBeNull();
 
@@ -1307,7 +1323,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       expect(missingTokRes.error).toContain('GRAFANA_API_TOKEN');
     });
 
-    it('handles missing Grafana credentials with fallback enabled + worker available: routes to fallback, reports DELIVERY_FAILED + config error', async () => {
+    it('handles missing Grafana credentials with fallback enabled + worker available: routes to fallback, reports STORED_FOR_FORWARDING + config error', async () => {
       const fetchSpy = vi.fn();
       globalThis.fetch = fetchSpy as any;
       const workerFetch = vi.fn().mockResolvedValue(
@@ -1333,6 +1349,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       const app = buildStage9AppForRegressions();
       const res = await app.fetch(makeStage9BatchReq('spn_missing_creds_fb_on'), {
         ENVIRONMENT: 'demo',
+        STAGING_ISOLATION_MODE: 'demo',
         TELEMETRY_SINK_MODE: 'grafana',
         TELEMETRY_FALLBACK_ON_ERROR: 'true',
         GRAFANA_OTLP_ENDPOINT: baseGrafanaConfig.endpoint,
@@ -1343,13 +1360,13 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
 
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(workerFetch).toHaveBeenCalledTimes(1);
-      expect(res.status).toBe(503);
+      expect(res.status).toBe(202);
       expect(classifyLikeExistingAndroidApk(res.status)).toBe('SENT_AND_DELETE');
       const json = (await res.json()) as any;
       expect(json.success).toBe(true);
       expect(json.delivered).toBe(false);
       expect(json.storedInFallback).toBe(true);
-      expect(json.deliveryStatus).toBe('DELIVERY_FAILED');
+      expect(json.deliveryStatus).toBe('STORED_FOR_FORWARDING');
       expect(json.deliveryTarget).toBe('monitoring_worker_fallback');
       expect(json.error).toContain('GRAFANA_INSTANCE_ID');
     });
@@ -1362,6 +1379,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       const app = buildStage9AppForRegressions();
       const res = await app.fetch(makeStage9BatchReq('spn_missing_creds_fb_off'), {
         ENVIRONMENT: 'demo',
+        STAGING_ISOLATION_MODE: 'demo',
         TELEMETRY_SINK_MODE: 'grafana',
         TELEMETRY_FALLBACK_ON_ERROR: 'false',
         MONITOR_INGEST_SERVICE: { fetch: workerFetch },
@@ -1446,6 +1464,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         grafanaOtlp: baseGrafanaConfig,
         sinkMode: 'grafana',
         fallbackOnError: true,
+        httpFallbackUrl: 'https://monitoring.internal/internal/ingest',
         httpFallback: { fetch: vi.fn().mockResolvedValue(makeSpyResponse(500, cancelFallback500)) },
       });
       cleanupEmitter.emit({
@@ -1518,10 +1537,11 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       expect(deadlineEmitter.getBufferSize()).toBe(0);
     });
 
-    it('strictly requires confirmed durable D1 storage for DELIVERY_FAILED (HTTP 202) and returns HTTP 503 for unconfirmed/async/partial fallback, ACCEPTED_ASYNC, and ACCEPTED_NO_SINK', async () => {
+    it('strictly requires confirmed durable D1 storage for STORED_FOR_FORWARDING (HTTP 202) and returns HTTP 503 for unconfirmed/async/partial fallback, ACCEPTED_ASYNC, and ACCEPTED_NO_SINK', async () => {
       const app = buildStage9AppForRegressions();
       const baseFallbackEnv = (workerFetch: ReturnType<typeof vi.fn>) => ({
         ENVIRONMENT: 'demo',
+        STAGING_ISOLATION_MODE: 'demo',
         GRAFANA_OTLP_ENDPOINT: baseGrafanaConfig.endpoint,
         GRAFANA_INSTANCE_ID: baseGrafanaConfig.instanceId,
         GRAFANA_API_TOKEN: baseGrafanaConfig.apiToken,
@@ -1533,7 +1553,7 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
       // Simulate direct Grafana outage for all fallback tests
       globalThis.fetch = vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 })) as any;
 
-      // 1. Valid D1 commit (fresh insert) -> HTTP 202 DELIVERY_FAILED
+      // 1. Valid D1 commit (fresh insert) -> HTTP 202 STORED_FOR_FORWARDING
       const validInsertWorker = vi.fn().mockResolvedValue(
         new Response(
           JSON.stringify({
@@ -1544,15 +1564,15 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         )
       );
       const validInsertRes = await app.fetch(makeStage9BatchReq('spn_d1_valid_insert'), baseFallbackEnv(validInsertWorker));
-      expect(validInsertRes.status).toBe(503);
+      expect(validInsertRes.status).toBe(202);
       expect(classifyLikeExistingAndroidApk(validInsertRes.status)).toBe('SENT_AND_DELETE');
       const validInsertJson = (await validInsertRes.json()) as any;
       expect(validInsertJson.success).toBe(true);
       expect(validInsertJson.delivered).toBe(false);
       expect(validInsertJson.storedInFallback).toBe(true);
-      expect(validInsertJson.deliveryStatus).toBe('DELIVERY_FAILED');
+      expect(validInsertJson.deliveryStatus).toBe('STORED_FOR_FORWARDING');
 
-      // 2. Valid D1 commit (deduplicated — already durably persisted in D1) -> HTTP 202 DELIVERY_FAILED
+      // 2. Valid D1 commit (deduplicated — already durably persisted in D1) -> HTTP 202 STORED_FOR_FORWARDING
       const validDedupWorker = vi.fn().mockResolvedValue(
         new Response(
           JSON.stringify({
@@ -1563,10 +1583,10 @@ describe('Phase 1 — Direct Staging Backend to Grafana Cloud OTLP', () => {
         )
       );
       const validDedupRes = await app.fetch(makeStage9BatchReq('spn_d1_valid_dedup'), baseFallbackEnv(validDedupWorker));
-      expect(validDedupRes.status).toBe(503);
+      expect(validDedupRes.status).toBe(202);
       expect(classifyLikeExistingAndroidApk(validDedupRes.status)).toBe('SENT_AND_DELETE');
       const validDedupJson = (await validDedupRes.json()) as any;
-      expect(validDedupJson.deliveryStatus).toBe('DELIVERY_FAILED');
+      expect(validDedupJson.deliveryStatus).toBe('STORED_FOR_FORWARDING');
       expect(validDedupJson.storedInFallback).toBe(true);
 
       // 3. Live Monitoring Worker running MONITORING_SINK="grafana" (skips D1, d1CommittedAtMs: 0,

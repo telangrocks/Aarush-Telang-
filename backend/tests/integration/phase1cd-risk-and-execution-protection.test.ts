@@ -362,6 +362,29 @@ describe('Phase 1C & 1D Mocked Durable Object Integration', () => {
     vi.clearAllMocks();
   });
 
+  it('reports unregistered candidates and arbitration passes without selecting the unknown strategy', async () => {
+    const bot = await buildAndActivateBot({
+      symbol: 'XRP/USDT', budgetUsdt: 25,
+      riskParameters: { riskMode: 'PERCENTAGE', stopLossPercent: 1.5, takeProfitPercent: 3 },
+    });
+    const [known] = makePercentageSignal(0.765, 1.5, 3);
+    mockExecuteCycle.mockResolvedValueOnce([known, { ...known, strategyId: 'Unlisted' }]);
+    const spans = vi.spyOn(PipelineTelemetry, 'emitStageSpan');
+    try {
+      await bot.alarm();
+      const events = spans.mock.calls.map(([span]) => span);
+      expect(events.filter(e => e.eventType === 'UNREGISTERED_STRATEGY_SKIPPED')).toEqual([
+        expect.objectContaining({ strategyId: 'Unlisted', errorCode: 'UNREGISTERED_STRATEGY' }),
+      ]);
+      expect(events.filter(e => e.eventType === 'ARBITRATION_PASSED')).toEqual([
+        expect.objectContaining({ strategyId: 'ScalperV2', status: 'PASS', timeframe: '5m' }),
+      ]);
+      expect(mockStorage.get('alerts').map((a: TradeAlert) => a.strategy)).toEqual(['ScalperV2_NEW']);
+    } finally {
+      spans.mockRestore();
+    }
+  });
+
   it('Phase 1C OFF by default: sizes alert to full $25 configured budget with unchanged behavior', async () => {
     const bot = await buildAndActivateBot({
       symbol: 'XRP/USDT',
@@ -474,6 +497,51 @@ describe('Phase 1C & 1D Mocked Durable Object Integration', () => {
     const riskRejectEvt = emittedTelemetry.find((e) => e.eventName === 'RISK_SIZING_REJECTED');
     expect(riskRejectEvt).toBeDefined();
     expect(riskRejectEvt.payload.gate).toBe('RISK_QTY_BELOW_MIN_ORDER_QTY');
+  });
+
+  it.each([
+    ['strategy', undefined, 'MISSING_STRATEGY_ID'],
+    ['strategy', '   ', 'MISSING_STRATEGY_ID'],
+    ['strategy', '_NEW', 'MISSING_STRATEGY_ID'],
+    ['stopLoss', undefined, 'INVALID_EXECUTION_PRICE_INPUTS'],
+    ['takeProfit', undefined, 'INVALID_EXECUTION_PRICE_INPUTS'],
+  ])('rejects incomplete immediate alert %s=%s before dispatch', async (field, value, expected) => {
+    const bot = await buildAndActivateBot({
+      symbol: 'XRP/USDT', budgetUsdt: 25,
+      riskParameters: { riskMode: 'PERCENTAGE', stopLossPercent: 1.5, takeProfitPercent: 3 },
+    });
+    const alert = {
+      id: 'incomplete', symbol: 'XRP/USDT', signalPrice: 1, entryPrice: 1,
+      stopLoss: 0.985, takeProfit: 1.03, positionSize: 25, requestedBudget: 25,
+      quantity: 24.9, effectiveNotional: 24.9, isExecutable: true, strategy: 'ScalperV2_NEW',
+      side: 'BUY', timestamp: new Date().toISOString(), status: 'pending', generation: 1,
+      approvalGeneration: 1, source: 'AUTONOMOUS', dispatchState: 'UNSENT',
+    };
+    mockStorage.set('alerts', [alert]);
+    (bot as any).runtimeState.alerts = [alert];
+    Reflect.set(alert, field as string, value);
+    mockAdapter.fetchTicker.mockResolvedValue({
+      symbol: alert.symbol, last: new BigNumber(1), bid: new BigNumber(0.9999), ask: new BigNumber(1.0002),
+    });
+    const res = await bot.fetch(new Request('http://bot/execute-trade', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ alertId: alert.id, approvalGeneration: 1, entryIntent: 'IMMEDIATE' }),
+    }));
+    expect(res.status).toBe(409);
+    expect((await res.json<any>()).code).toBe(expected);
+    if (expected === 'MISSING_STRATEGY_ID') {
+      const prepare = mockEnv.DB.prepare.mock;
+      const rows = prepare.calls.flatMap(([sql]: [string], index: number) => {
+        if (!sql.includes('INSERT INTO audit_log')) return [];
+        const stmt = prepare.results[index].value;
+        return stmt.run.mock.calls.length ? stmt.bind.mock.calls : [];
+      }).filter((args: any[]) => args[2] === 'EXECUTION_REJECTED_MISSING_STRATEGY');
+      expect(rows).toHaveLength(1);
+      expect(JSON.parse(rows[0][5])).toMatchObject({
+        alertId: alert.id, symbol: alert.symbol, gateName: 'StrategyIdentity', reasonCode: expected,
+      });
+    }
+    expect(mockAdapter.createOrder).not.toHaveBeenCalled();
   });
 
   it('Phase 1D MARKET rejection: returns HTTP 409, retires alert as expired, revokes grant, releases pre-reservation, and never calls createOrder', async () => {
@@ -815,6 +883,11 @@ describe('Phase 1C & 1D Mocked Durable Object Integration', () => {
       );
 
       expect(execRes.status).toBe(200);
+      const approvals = emitSpanSpy.mock.calls.filter(([span]) => span.eventType === 'EXECUTION_PRICE_VALIDATED');
+      expect(approvals).toHaveLength(1);
+      expect(approvals[0][0]).toMatchObject({
+        alertId, status: 'PASS', strategyId: 'ScalperV2_NEW', outputSummary: { decision: 'ALLOW' },
+      });
       const fillAuditCalls = emitSpanSpy.mock.calls.filter(
         ([params]) => params.eventType === 'FILL_SLIPPAGE_AUDIT'
       );

@@ -295,7 +295,7 @@ export class MomentumStrategy implements IStrategy {
       conditionRes: ConditionResult,
       confidenceSc: ConfidenceScore,
       entryCandles: NormalizedCandle[]
-    ): { isAlignedBuy: boolean; isAlignedSell: boolean } => {
+    ): { isAlignedBuy: boolean; isAlignedSell: boolean; triggerReasons?: string[] } => {
       if (
         !hasFiniteRequiredIndicators(indicatorSnap, targetTimeframe) ||
         !Number.isFinite(confidenceSc?.overallScore) ||
@@ -326,11 +326,13 @@ export class MomentumStrategy implements IStrategy {
         currentPrice: lastClose
       };
 
+      const triggerReasons: string[] = [];
       const triggerSignal = this.signalEngine.evaluate(
         evalContext,
         conditionRes,
         confidenceSc,
-        nominalRisk
+        nominalRisk,
+        triggerReasons
       );
 
       const tfTrend = conditionRes.timeframes[targetTimeframe]?.trend;
@@ -351,6 +353,7 @@ export class MomentumStrategy implements IStrategy {
       return {
         isAlignedBuy: hasBuyTrigger,
         isAlignedSell: hasSellTrigger,
+        triggerReasons,
       };
     };
 
@@ -475,11 +478,13 @@ export class MomentumStrategy implements IStrategy {
       currentPrice
     };
 
+    const rejectedReasons: string[] = [];
     let activeSignal = this.signalEngine.evaluate(
       signalContext,
       currentConditionResult,
       currentConfidenceScore,
-      realRiskAssessment
+      realRiskAssessment,
+      rejectedReasons
     );
 
     const reasoning: string[] = activeSignal ? [...activeSignal.reasoning] : [`No qualified signal generated on ${targetTimeframe} trigger`];
@@ -527,6 +532,10 @@ export class MomentumStrategy implements IStrategy {
 
     const hasSignal = activeSignal !== null && (activeSignal.type === SignalType.BUY || activeSignal.type === SignalType.SELL);
 
+    if (!hasSignal) {
+      // Report only this bar's diagnostics, never the previous alignment probe.
+      reasoning.push(...new Set([...(currentAlignment.triggerReasons ?? []), ...rejectedReasons]));
+    }
     const primaryTfConfidence = currentConfidenceScore.timeframes[targetTimeframe];
     const directionalConfidence = activeSignal?.type === SignalType.SELL
       ? (primaryTfConfidence?.shortScore ?? 0)

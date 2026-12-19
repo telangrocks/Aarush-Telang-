@@ -140,7 +140,9 @@ describe('SignalEngine', () => {
       explanation: []
     };
 
-    const signal = engine.evaluate(context, conditionResultBase, confidenceScore, riskAssessment);
+    const reasons: string[] = [];
+    const signal = engine.evaluate(context, conditionResultBase, confidenceScore, riskAssessment, reasons);
+    expect(reasons).toContain('Risk classification EXTREME is not allowed by signal rules.');
 
     expect(signal).toBeNull();
   });
