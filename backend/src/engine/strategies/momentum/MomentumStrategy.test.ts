@@ -1196,3 +1196,132 @@ describe('MomentumStrategy — 4TF Edge-Transition Confluence & Closed-Candle Se
     }
   });
 });
+
+describe('MOM-01', () => {
+  const t = 1700006400000;
+  const interval = 900000;
+
+  // Stage 1 fixture. Only the risk-boundary cases widen the final candle for ATR.
+  function fixture(sign: number, radius = 0.9, continuation = false) {
+    const bars = Array.from({ length: 220 }, (_, i) => {
+      const c = 100 + sign * (0.05 * i + Math.sin(0.4 * i + 0.7));
+      const r = i === 219 ? radius : i === 218 ? 0.6 : 0.25;
+      const openTime = t - (220 - i) * interval;
+      return { timestamp: openTime, openTime, open: c, close: c, high: c + r, low: c - r, volume: i === 219 ? 400 : 100 };
+    });
+    if (continuation) {
+      const c = bars[219].close + sign * 0.2;
+      bars.push({ timestamp: t, openTime: t, open: c, close: c, high: c + 1, low: c - 1, volume: 500 });
+    }
+    const timestamp = continuation ? t + interval : t;
+    return { timestamp, accountBalance: 10000, marketSnapshot: {
+      symbol: 'BTC/USDT', timestamp, currentPrice: bars[bars.length - 1].close, candles: { '15m': bars },
+    } } as StrategyContext;
+  }
+
+  function configured(allowed: unknown) {
+    return new MomentumStrategy({
+      ...DEFAULT_MOMENTUM_CONFIG,
+      signalRules: { minConfidenceScore: 80, allowedRiskClassifications: allowed as string[] },
+    });
+  }
+
+  it.each([['BUY', 1], ['SELL', -1]] as const)(
+    'MOM-01: LOW-only Momentum retains a qualified LOW-risk %s', (direction, sign) => {
+      const result = configured(['LOW']).evaluate(fixture(sign), '15m');
+      expect(result.hasSignal).toBe(true);
+      expect(result.metadata.signal).toMatchObject({
+        type: direction, confidenceScore: 93, riskAssessment: { riskClassification: 'LOW' },
+      });
+    }
+  );
+
+  it('MOM-01: HIGH-only Momentum permits an actual HIGH-risk qualifying edge', () => {
+    for (const sign of [1, -1]) {
+      const result = configured(['HIGH']).evaluate(fixture(sign, 30), '15m');
+      expect(result.hasSignal).toBe(true);
+      expect(result.metadata.signal).toMatchObject({
+        type: sign === 1 ? 'BUY' : 'SELL', riskAssessment: { riskClassification: 'HIGH' },
+      });
+    }
+  });
+
+  function checkRejection(allowed: string, actual: string, radius: number) {
+    for (const sign of [1, -1]) {
+      const strategy = configured([allowed]);
+      const evaluate = vi.spyOn(strategy['signalEngine'], 'evaluate');
+      const result = strategy.evaluate(fixture(sign, radius), '15m');
+      expect(result.hasSignal).toBe(false);
+      expect(evaluate.mock.calls.at(-1)?.[3].riskClassification).toBe(actual);
+      expect(evaluate.mock.results.at(-1)?.value).toBeNull();
+      // Prove the real risk vetoed a valid market edge, even when MEDIUM is disallowed.
+      expect(evaluate.mock.results[0].value?.type).toBe(sign === 1 ? 'BUY' : 'SELL');
+      expect(result.metadata.reasoning).toContain('Risk classification ' + actual + ' is not allowed by signal rules.');
+    }
+  }
+
+  it('MOM-01: HIGH-only Momentum rejects an actual LOW-risk qualifying edge', () => {
+    checkRejection('HIGH', 'LOW', 0.9);
+  });
+
+  it.each([['MEDIUM', 20], ['HIGH', 30], ['EXTREME', 50]] as const)(
+    'MOM-01: LOW-only Momentum rejects actual %s risk', (actual, radius) => {
+      checkRejection('LOW', actual, radius);
+    }
+  );
+
+  it.each([['missing', undefined], ['empty', []], ['non-array', 'LOW']] as const)(
+    'MOM-01: %s allowlist fails closed', (_, allowed) => {
+      const strategy = configured(allowed);
+      const evaluate = vi.spyOn(strategy['signalEngine'], 'evaluate');
+      const result = strategy.evaluate(fixture(1), '15m');
+      expect(evaluate.mock.calls[0][3].riskClassification).toBe('MEDIUM');
+      expect(evaluate.mock.results[0].value).toBeNull();
+      expect(result.hasSignal).toBe(false);
+      expect(result.metadata.signal).toBeNull();
+    }
+  );
+
+  it('MOM-01: an unrecognised first classification cannot open the preliminary gate', () => {
+    const strategy = configured(['UNKNOWN', 'LOW']);
+    const evaluate = vi.spyOn(strategy['signalEngine'], 'evaluate');
+    const result = strategy.evaluate(fixture(1), '15m');
+    expect(evaluate.mock.calls[0][3].riskClassification).toBe('MEDIUM');
+    expect(evaluate.mock.results[0].value).toBeNull();
+    expect(evaluate.mock.results.at(-1)?.value?.type).toBe(SignalType.BUY);
+    expect(result.hasSignal).toBe(false);
+    expect(result.metadata.signal).toBeNull();
+  });
+
+  it('MOM-01: first permitted entry is used unless MEDIUM is present', () => {
+    for (const allowed of [['HIGH', 'LOW'], ['LOW', 'HIGH'], ['HIGH', 'MEDIUM', 'LOW']]) {
+      const strategy = configured(allowed);
+      const evaluate = vi.spyOn(strategy['signalEngine'], 'evaluate');
+      strategy.evaluate(fixture(1), '15m');
+      const expected = allowed.includes('MEDIUM') ? 'MEDIUM' : allowed[0];
+      expect(evaluate.mock.calls.map(call => call[3].riskClassification)).toEqual([expected, expected, 'LOW']);
+    }
+  });
+
+  it('MOM-01: default Momentum BUY and SELL outputs identical to baseline', async () => {
+    const { createHash } = await import('node:crypto');
+    // SHA-256 of each full serialized evaluation at 3b8a2c9, in BUY / SELL order.
+    expect([1, -1].map(sign => {
+      const result = new MomentumStrategy().evaluate(fixture(sign), '15m');
+      return createHash('sha256').update(JSON.stringify(result)).digest('hex');
+    })).toEqual([
+      '54f4bd862a88e8eb0f2957b55f05d565172387a7082ef05f70a319afcfb09539',
+      '739ec1cd4cf3b29831b7a1f57142d71f24fcbc1f5ba68ea67cc52741237493f4',
+    ]);
+  });
+
+  it('MOM-01: LOW-only continuation does not emit a second entry', () => {
+    for (const sign of [1, -1]) {
+      const strategy = configured(['LOW']);
+      expect(strategy.evaluate(fixture(sign), '15m').hasSignal).toBe(true);
+      const next = strategy.evaluate(fixture(sign, 0.9, true), '15m');
+      expect(next.hasSignal).toBe(false);
+      expect(next.metadata.reasoning.join(' ')).toContain('CONTINUATION');
+    }
+  });
+});
