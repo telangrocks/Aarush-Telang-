@@ -1,0 +1,139 @@
+name = "crypto-pulse-backend"
+main = "src/index.ts"
+# 2024-09-23: first date where bare `crypto` (without `node:` prefix) resolves
+# to the Node.js built-in in the Workers runtime.
+compatibility_date = "2024-09-23"
+# Enable Node.js built-ins (crypto, stream, etc.) required by bignumber.js and backend utilities.
+compatibility_flags = ["nodejs_compat"]
+# Pin the account so Wrangler does not call /memberships to auto-discover it.
+# Narrowly scoped API tokens cannot list memberships, which otherwise fails
+# `wrangler deploy` with "Authentication error [code: 10000]".
+account_id = "0ea8292ec77cc8fabb1bdc1b73127a19"
+# Skip Wrangler telemetry network calls in CI.
+send_metrics = false
+
+# Explicit Frankfurt placement to ensure Worker executes in EU (bypasses Bybit CloudFront US geo-block)
+[placement]
+region = "aws:eu-central-1"
+
+# Workers AI binding — used to call Moonshot AI "Kimi K3" (moonshotai/kimi-k3)
+# via env.AI.run(...). Workers AI is enabled on all Cloudflare plans by default.
+[ai]
+binding = "AI"
+
+# Bind D1 Database
+[[d1_databases]]
+binding = "DB"
+database_name = "crypto_pulse_db"
+database_id = "15f49e2f-08bf-4dc5-8ec5-0860429fc0c4"
+preview_database_id = "15f49e2f-08bf-4dc5-8ec5-0860429fc0c4"
+# Location of the D1 schema migration files applied via `wrangler d1 migrations apply`.
+migrations_dir = "migrations"
+
+[durable_objects]
+bindings = [
+  { name = "TRADING_BOTS", class_name = "TradingBot" },
+  { name = "PUBLIC_MARKET_COORDINATOR", class_name = "PublicMarketDataCoordinator" },
+  { name = "RISK_ACCOUNT_COORDINATOR", class_name = "RiskAccountCoordinator" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TradingBot"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["PublicMarketDataCoordinator"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["RiskAccountCoordinator"]
+
+# Observability configuration
+[observability]
+enabled = true
+head_sampling_rate = 0.1
+
+# Read-only discovery of existing Bybit positions. Trading remains inactive unless explicitly authorized.
+[triggers]
+crons = ["* * * * *"]
+
+# Plain-text environment variables
+[vars]
+# Shared owner-reviewed calibration. Release authorization is required before deployment.
+ADAPTIVE_LINEAR_RISK_SETTINGS = '{"approvalReference":"owner-validation-v1","ownershipModel":"verified-generation-v1","data":{"product":"linear","fallbackRoundTripFeeRate":0.0024,"slippageRate":0.0015,"configuredMaxRisk":null,"cacheMs":15000,"maxMarkets":128},"calculation":{"maxQuoteAgeMs":15000,"decision":{"version":"linear-adaptive-v1","pivotRadius":2,"noiseHorizonBars":3,"noiseQuantile":0.8}},"monitor":{"pageSize":10,"maxPagesPerRun":2,"concurrency":2},"maxSnapshotAgeMs":30000}'
+ENVIRONMENT = "production"
+SIGNAL_MANAGER_MODE = "SHADOW"
+TELEMETRY_SINK_MODE = "grafana"
+GRAFANA_OTLP_PROTOCOL = "http/protobuf"
+TELEMETRY_DEPLOYMENT_ENVIRONMENT = "production"
+TELEMETRY_FALLBACK_ON_ERROR = "false"
+TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR = "true"
+
+# Built-in Grafana OTLP telemetry pipeline with durable Cloudflare Queue fallback.
+# Direct OTLP/HTTP protobuf delivery is primary; failed batches fall back to
+# TELEMETRY_QUEUE and are replayed by this Worker's queue() consumer with DLQ protection.
+# All telemetry paths are strictly fail-open (trading never depends on telemetry).
+[[queues.producers]]
+binding = "TELEMETRY_QUEUE"
+queue = "cryptopulse-telemetry-production"
+
+[[queues.consumers]]
+queue = "cryptopulse-telemetry-production"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 5
+dead_letter_queue = "cryptopulse-telemetry-production-dlq"
+
+# ---------------------------------------------------------------------------
+# ISOLATED STAGING (Cloudflare Free plan only). Never shares production D1, DO state or secrets.
+# Secrets (wrangler secret put --env staging): JWT_SECRET, ENCRYPTION_KEY, RESEND_API_KEY,
+# ALLOWED_ORIGINS, ADMIN_API_KEY, INTERNAL_INGEST_SECRET. No exchange credentials are configured.
+# ---------------------------------------------------------------------------
+[env.staging]
+name = "crypto-pulse-backend-staging"
+workers_dev = true
+
+[env.staging.ai]
+binding = "AI"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "crypto_pulse_db_staging"
+database_id = "7ac1114e-0a10-4ae6-a96e-30788dc953f7"
+migrations_dir = "migrations"
+
+[env.staging.durable_objects]
+bindings = [
+  { name = "TRADING_BOTS", class_name = "TradingBot" },
+  { name = "PUBLIC_MARKET_COORDINATOR", class_name = "PublicMarketDataCoordinator" },
+  { name = "RISK_ACCOUNT_COORDINATOR", class_name = "RiskAccountCoordinator" }
+]
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["TradingBot"]
+
+[[env.staging.migrations]]
+tag = "v2"
+new_sqlite_classes = ["PublicMarketDataCoordinator"]
+
+[[env.staging.migrations]]
+tag = "v3"
+new_sqlite_classes = ["RiskAccountCoordinator"]
+
+[env.staging.triggers]
+crons = []
+
+[env.staging.vars]
+ENVIRONMENT = "demo"
+ENABLE_HOLDING_MANAGER = "true"
+SIGNAL_MANAGER_MODE = "SHADOW"
+STAGING_ISOLATION_MODE = "demo"
+TELEMETRY_SINK_MODE = "grafana"
+GRAFANA_OTLP_PROTOCOL = "http/protobuf"
+TELEMETRY_DEPLOYMENT_ENVIRONMENT = "staging"
+TELEMETRY_FALLBACK_ON_ERROR = "false"
+TELEMETRY_QUEUE_FALLBACK_ON_GRAFANA_ERROR = "false"
+
+

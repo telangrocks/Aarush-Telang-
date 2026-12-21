@@ -1,0 +1,100 @@
+import { D1PositionHoldingRepository } from "./PositionHoldingRepository";
+
+export interface ReconcileInput {
+  env: any;
+  activePositions: any[];
+  bybitPositions: any[]; // complete snapshot; must not be partial
+  paginationComplete: boolean;
+}
+
+export async function reconcileHoldingPositions(input: ReconcileInput): Promise<void> {
+  const { env, activePositions, bybitPositions, paginationComplete } = input;
+  if (env?.ENABLE_HOLDING_MANAGER !== "true") return;
+  if (!paginationComplete) {
+    console.warn("[HoldingRecon] incomplete pagination; skipping cycle");
+    return;
+  }
+  const repo = new D1PositionHoldingRepository(env.DB);
+
+  // Group internal by composite key
+  const groups = new Map<string, any[]>();
+  for (const p of activePositions || []) {
+    const key = `${p.category || "linear"}|${p.symbol}|${p.side}|${p.positionIdx ?? ""}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(p);
+  }
+
+  for (const [key, members] of groups) {
+    const candidates = (bybitPositions || []).filter(
+      (b) => `${b.category || "linear"}|${b.symbol}|${b.side}|${b.positionIdx ?? ""}` === key,
+    );
+    if (candidates.length !== 1) {
+      for (const m of members) {
+        await repo.upsertState({
+          id: String(m.id),
+          strategyId: String(m.strategy || "unknown"),
+          entryTimeframe: m.entryTimeframe ?? null,
+          openedAt: typeof m.openedAt === "number" ? m.openedAt : null,
+          filledQty: Number(m.quantity || 0),
+          remainingQty: Number(m.remainingQty ?? m.quantity ?? 0),
+          status: "RECONCILING",
+          exitPriority: null,
+          exitReason: null,
+          exitIntentId: null,
+          clientOrderId: null,
+          stale: true,
+          symbol: m.symbol ?? null,
+          side: m.side ?? null,
+          category: m.category ?? null,
+          positionIdx: m.positionIdx ?? null,
+        });
+      }
+      console.warn(`[HoldingRecon] ambiguous/missing match for ${key} (${candidates.length} candidates)`);
+      continue;
+    }
+    const bybit = candidates[0];
+    const totalInternal = members.reduce((s, m) => s + Number(m.remainingQty ?? m.quantity ?? 0), 0);
+    const exchangeQty = Number(bybit.size?.toNumber ? bybit.size.toNumber() : bybit.size || 0);
+    if (totalInternal <= 0 || exchangeQty <= 0) {
+      for (const m of members) {
+        await repo.markStale(String(m.id), true);
+      }
+      continue;
+    }
+    const ratio = Math.min(1, exchangeQty / totalInternal);
+    for (const m of members) {
+      const allocated = Number(m.remainingQty ?? m.quantity ?? 0) * ratio;
+      await repo.upsertState({
+        id: String(m.id),
+        strategyId: String(m.strategy || "unknown"),
+        entryTimeframe: m.entryTimeframe ?? null,
+        openedAt: typeof m.openedAt === "number" ? m.openedAt : null,
+        filledQty: Number(m.quantity || 0),
+        remainingQty: allocated,
+        status: "HOLDING",
+        exitPriority: null,
+        exitReason: null,
+        exitIntentId: null,
+        clientOrderId: null,
+        stale: ratio < 1,
+        symbol: m.symbol ?? null,
+        side: m.side ?? null,
+        category: m.category ?? null,
+        positionIdx: m.positionIdx ?? null,
+      });
+    }
+    if (ratio < 1) {
+      console.warn(`[HoldingRecon] partial closure detected for ${key} ratio=${ratio}`);
+    }
+  }
+
+  // Orphan detection
+  for (const b of bybitPositions || []) {
+    const key = `${b.category || "linear"}|${b.symbol}|${b.side}|${b.positionIdx ?? ""}`;
+    const hasInternal = [...groups.keys()].includes(key);
+    if (!hasInternal) {
+      await repo.insertOrphan(String(b.symbol) + "|" + String(b.side), "unknown");
+      console.warn(`[HoldingRecon] orphan detected ${key}`);
+    }
+  }
+}
